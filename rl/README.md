@@ -1346,3 +1346,40 @@ state, RNG and demonstration buffer, and retains the cumulative student ledger.
 It starts fresh native episodes; it does not recover a partially collected PPO
 rollout, live input history or an interrupted teacher coroutine. `resume.json`
 records the restored policy identity and counters before further collection.
+
+### Teacher Advice On Student Decisions
+
+Use `train_cross_teaching --mode alternating --student-teacher` for online
+supervision of the actual student's states. Keep the matching training and
+`danger_tokens.yaml` observation configuration and select a new output directory.
+This mode is distinct from the preserved teacher-selfplay baseline. Do not pass
+`--live-teacher-frames`, `--demonstrations` or the old `--bc-updates` episode cap.
+
+The student samples and executes every command. At each real 4F decision,
+an independent Marisa teacher provides a candidate command on the pre-action
+state. Between decisions its observation memory updates every native frame and
+its coroutine is reconciled against existing native input/action feedback.
+Rejecting advice invalidates that short plan, not the episode's observation
+memory. Unsupported or untrusted advice is masked, never replaced with neutral.
+The primitive mask covers representability and disabled cards, not all native
+move/cancel legality. The teacher reuses the already authorized shared native
+context; the neural actor still receives the unchanged 3539-wide encoding.
+
+PPO collection never updates weights or executes teacher actions. After each
+complete PPO rollout has been trained, Actor-only BC processes every valid
+advice row in shuffled minibatches, including the final short batch. Configure
+`--bc-batch-size` and `--bc-epochs-per-rollout` (default one full pass), not a
+four-update episode limit. `--bc-coef`, `--bc-final-coef` and learning rate remain
+explicit, independent settings; equal initial/final coefficients disable decay.
+Only fresh student rollouts follow BC. Critic-exclusive parameters are excluded
+from BC, but a shared feature encoder can change.
+
+`student-teacher-decisions.jsonl` distinguishes student action, teacher advice,
+character/seat, frame, validity and source. `student-teacher-updates.jsonl` records
+valid samples, actual optimizer steps, NLL and accuracy before PPO, after PPO and
+after BC. Frame receipts are retained in `student-teacher-frames.jsonl`.
+Coverage is not accuracy; teacher agreement is not demonstrated battle strength.
+Phase bundles retain supervision counters and sampler state. Resume starts fresh
+native/Lua episodes; pending labels from an unfinished rollout are reported but
+not trained or replayed on resume. An online-teacher bundle requires the explicit
+`--student-teacher` flag when restored.

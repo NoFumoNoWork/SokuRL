@@ -59,10 +59,14 @@ def restore_training(manifest,view,device,identity,args):
     import json as _json
     # JSON manifests serialize tuples as lists; compare canonical JSON values.
     identity=_json.loads(_json.dumps(identity))
+    algorithm=PPO
+    if getattr(args,'student_teacher',False):
+        from soku_rl.rl.command_supervision import StudentTeacherPPO
+        algorithm=StudentTeacherPPO
     def loader(path,env,device):
-        model=PPO.load(path,env=env,device=device,rollout_buffer_class=DurationRolloutBuffer,
+        model=algorithm.load(path,env=env,device=device,rollout_buffer_class=DurationRolloutBuffer,
                        rollout_buffer_kwargs={},force_reset=True)
-        if type(model) is not PPO or model.action_space.n!=155:
+        if type(model) is not algorithm or model.action_space.n!=155:
             raise ValueError('matching155-action PPO required')
         return model
     model,bc,state=restore_bundle(manifest,view,device,identity,args.bc_coef,args.bc_learning_rate,
@@ -73,6 +77,8 @@ def restore_training(manifest,view,device,identity,args):
         raise ValueError('resume mode/game quota/cycle accounting mismatch')
     if args.student_games and state['student_games_completed']>=args.student_games:
         raise ValueError('resume game quota already completed')
+    if 'online_supervision' in state and not getattr(args,'student_teacher',False):
+        raise ValueError('online teacher checkpoint requires explicit --student-teacher')
     return model,bc,state
 
 
@@ -122,8 +128,13 @@ def main():
     parser.add_argument('--seed',required=True,type=int)
     parser.add_argument('--student-games',type=int)
     parser.add_argument('--resume',type=Path)
+    parser.add_argument('--student-teacher',action='store_true',help='4F advice on student states; BC after each PPO rollout')
+    parser.add_argument('--bc-epochs-per-rollout',type=int,default=1)
     args=parser.parse_args()
-    if args.student_games is not None and (args.student_games<1 or args.mode!='alternating' or not args.live_teacher_frames):
+    if args.student_teacher and (args.mode!='alternating' or args.live_teacher_frames or args.demonstrations
+            or args.bc_updates or args.bc_epochs_per_rollout<1):
+        raise ValueError('student teacher uses alternating mode, epochs per rollout, no selfplay/demo/update cap')
+    if args.student_games is not None and (args.student_games<1 or args.mode!='alternating' or not (args.live_teacher_frames or args.student_teacher)):
         raise ValueError('student game quota requires live cross teaching')
     if args.cycles<1 or args.decisions_per_cycle<1 or args.bc_updates<0 or args.bc_batch_size<1:
         raise ValueError('explicit positive rollout/cycle/batch budgets required')
@@ -132,7 +143,7 @@ def main():
     if args.live_teacher_frames and (args.mode!='alternating' or not 16<=args.live_teacher_frames<=7200
             or args.teacher_episodes_per_cycle<1):
         raise ValueError('bounded live teacher episodes require alternating mode')
-    if args.mode!='ppo' and ((args.demonstrations is None and not args.live_teacher_frames) or args.bc_updates<1):
+    if not args.student_teacher and args.mode!='ppo' and ((args.demonstrations is None and not args.live_teacher_frames) or args.bc_updates<1):
         raise ValueError('BC modes require actual teacher demonstrations and update quota')
     out=args.output.resolve()
     if out.exists() or not out.is_relative_to(ROOT/'rl/runs'):raise ValueError('new project-local run required')
@@ -161,11 +172,22 @@ def main():
             'No policy-strength claim without independent held-out evaluation.',
             'Boundary checkpoints restart native episodes; no in-flight Lua/rollout restore.'])
     began=time.perf_counter();torch.set_num_threads(int(cfg['rl']['cpu_threads']))
+    supervisor=None
     try:
         with game_view(cfg,out,'student',args.seed,num_envs=count) as (raw,interface,backend):
             raw.player='balanced';raw.opponents=[OriginalGodPolicy(package,'00_reimu_main.ai')]
             raw.env=TeacherInputAdapter(raw.env)
-            view=DangerCommandView(raw,interface,package,special_slots=obs['special_slots'],danger=obs['danger'])
+            supervisor=None
+            algorithm=PPO
+            if args.student_teacher:
+                from soku_rl.rl.command_supervision import StudentCommandTeacher,SupervisedDangerView,StudentTeacherPPO
+                supervisor=StudentCommandTeacher(package,teacher,interface,seed=args.seed,
+                    batch_size=args.bc_batch_size,epochs=args.bc_epochs_per_rollout,out=out)
+                view=SupervisedDangerView(raw,interface,package,supervisor=supervisor,
+                    special_slots=obs['special_slots'],danger=obs['danger'])
+                algorithm=StudentTeacherPPO
+            else:
+                view=DangerCommandView(raw,interface,package,special_slots=obs['special_slots'],danger=obs['danger'])
             policy_kwargs=ppo.pop('policy_kwargs');policy_kwargs.update(features_extractor_class=DangerTokenFeatures,
                 features_extractor_kwargs=dict(special_slots=obs['special_slots'],danger=obs['danger'],**obs['features']))
             for name in ('mask_card_actions','shared_native_context'):ppo.pop(name,None)
@@ -182,11 +204,16 @@ def main():
                     policy_hash=parameter_hash(model.policy),bc_updates=bc.updates,
                     ppo_decisions=model.num_timesteps,ppo_epochs=model._n_updates),indent=2),encoding='utf-8')
             else:
-                model=PPO('MlpPolicy',view,device=cfg['device'],seed=args.seed,
+                model=algorithm('MlpPolicy',view,device=cfg['device'],seed=args.seed,
                     policy_kwargs=policy_kwargs,rollout_buffer_class=DurationRolloutBuffer,**ppo)
                 bc=ActorBC(model,args.bc_coef,args.bc_learning_rate)
             model.set_logger(configure(str(out/'scalars'),['csv']))
             report['initial_parameters']=parameter_hash(model.policy)
+            if supervisor is not None:
+                model.command_supervision=(supervisor,bc)
+                if resumed is not None and 'online_supervision' in resumed:
+                    supervisor.restore_state(resumed['online_supervision'])
+                report['teacher_mode']='STUDENT_STATE_4F_ADVICE_1F_RECONCILIATION_BC_AFTER_EACH_PPO_ROLLOUT'
             rows=None
             live=None
             if args.live_teacher_frames:
@@ -197,7 +224,7 @@ def main():
                     live.buffer=resumed['demonstrations']
                     live.rng.bit_generator.state=resumed['sampler_rng']
                 report['teacher_mode']='LIVE_SELFPLAY_INCREMENTAL_BC_BEFORE_EACH_STUDENT_PPO'
-            elif args.mode!='ppo':
+            elif args.mode!='ppo' and not args.student_teacher:
                 x,y,report['demonstrations']=demonstration_rows(args.demonstrations,package,view.danger_layout,1)
                 teacher_conditions=json.loads((args.demonstrations/'report.json').read_text())['conditions']
                 if (teacher_conditions['episode']!=cfg['episode'] or
@@ -242,21 +269,29 @@ def main():
                         batches.append((torch.as_tensor(rows[0][index],device=model.device),
                                         torch.as_tensor(rows[1][index],device=model.device)))
                 frames=view.native_frames.copy();start=time.perf_counter()
+                online_start=len(supervisor.updates) if supervisor is not None else 0
                 student_before=parameter_hash(model.policy)
-                result=teaching_cycle(model,bc,mode='ppo' if live is not None else args.mode,cycle=cycle,
+                result=teaching_cycle(model,bc,mode='ppo' if live is not None or supervisor is not None else args.mode,cycle=cycle,
                     ppo_decisions=args.decisions_per_cycle,bc_batches=batches,callback=student_callback)
                 result.update(cycle=cycle,bc_coefficient=bc.coefficient,
                     native_frames=(view.native_frames-frames).tolist(),wall_seconds=time.perf_counter()-start,
                     teacher_episodes=teacher_episodes,student_policy_before=student_before,
                     student_policy_after=parameter_hash(model.policy))
+                if supervisor is not None:
+                    updates=supervisor.updates[online_start:]
+                    result.update(online_bc_rollouts=updates,
+                        online_bc_updates=sum(u['bc_updates'] for u in updates),
+                        online_bc_sample_presentations=sum(u['sample_presentations'] for u in updates))
                 report['cycles'].append(result)
                 report['student_games_completed']=len(student_callback.episodes)
+                if supervisor is not None:report['online_supervision']=supervisor.report()
                 (out/'progress.json').write_text(json.dumps(dict(cycles=cycle+1,
                     student_games_completed=len(student_callback.episodes),student_games_target=args.student_games)),encoding='utf-8')
                 state=dict(next_cycle=cycle+1,mode=args.mode,
                     student_games_completed=len(student_callback.episodes),student_games_target=args.student_games,
                     student_episodes=student_callback.episodes,native_frames=view.native_frames.tolist())
                 if live is not None:state.update(demonstrations=live.buffer,sampler_rng=live.rng.bit_generator.state)
+                if supervisor is not None:state['online_supervision']=supervisor.save_state()
                 save_bundle(out/f'cycle-{cycle:04d}',model,bc,state,identity)
                 if args.student_games is not None and len(student_callback.episodes)>=args.student_games:break
             if args.student_games is not None and len(student_callback.episodes)<args.student_games:
@@ -267,6 +302,7 @@ def main():
     except BaseException as error:
         report.update(status='BLOCKED' if str(error).startswith('BLOCKED:') else 'FAIL',error=repr(error));raise
     finally:
+        if supervisor is not None:report['online_supervision']=supervisor.report()
         report['wall_seconds']=time.perf_counter()-began
         (out/'report.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
 
