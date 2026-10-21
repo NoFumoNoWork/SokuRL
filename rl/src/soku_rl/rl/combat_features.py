@@ -25,9 +25,13 @@ class CombatPrivilegedFeatures(PrivilegedFeatures):
         self.register_buffer("combat_indices", torch.tensor(indices), persistent=False)
         self.register_buffer("combat_scales", torch.tensor(list(FIGHTER_SCALES.values())), persistent=False)
 
-    def frame_context(self, frames):
+    def frame_context(self, frames, player_width=None):
         # Encoded players are already in own/opponent order for the observer.
-        values = frames[:, self.combat_indices] * 4294967296. + frames[:, self.combat_indices + 1] * 65536.
+        indices = self.combat_indices
+        if player_width is not None:
+            indices = torch.tensor([[(len(WORLD_NAMES) + seat * player_width + FIGHTER_NAMES.index(name)) * 2
+                for name in FIGHTER_SCALES] for seat in (0, 1)], device=frames.device)
+        values = frames[:, indices] * 4294967296. + frames[:, indices + 1] * 65536.
         scaled = values / self.combat_scales
         fields = {name: index for index, name in enumerate(FIGHTER_SCALES)}
         own, opponent = scaled[:, 0], scaled[:, 1]

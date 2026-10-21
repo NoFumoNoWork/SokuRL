@@ -46,16 +46,19 @@ class TakeoverSchedule:
 
 
 class Demonstrations:
-    def __init__(self, capacity, max_bytes):
+    def __init__(self, capacity, max_bytes, action_count=90):
         if type(capacity) is not int or capacity<1 or type(max_bytes) is not int or max_bytes<1:
             raise ValueError('positive demonstration bounds required')
         self.capacity,self.max_bytes=capacity,max_bytes
+        if type(action_count) is not int or action_count < 1:
+            raise ValueError('positive action vocabulary required')
+        self.action_count=action_count
         self.rows=deque();self.bytes=0;self.next_id=0;self.evicted=0
 
     def add(self, observation, action, *, actor_source, valid, context):
         if actor_source!='teacher' or not valid:
             return False
-        if type(action) is not int or not 0<=action<90:
+        if type(action) is not int or not 0<=action<getattr(self,'action_count',90):
             raise ValueError('representable teacher action required')
         packed=PackedObservation.pack(observation)
         if len(packed.content)>self.max_bytes:
@@ -119,7 +122,9 @@ def load_student(path, env, device):
     This is not a network migration. Loading via PPO selects upstream train(),
     and ordinary packed storage prevents old expert queries during rollout.add.
     """
-    model=PPO.load(path,env=env,device=device,rollout_buffer_class=PackedRolloutBuffer,
+    from soku_rl.rl.frame_decisions import FrameDecisionView, DurationRolloutBuffer
+    buffer_class=DurationRolloutBuffer if isinstance(env,FrameDecisionView) else PackedRolloutBuffer
+    model=PPO.load(path,env=env,device=device,rollout_buffer_class=buffer_class,
                    rollout_buffer_kwargs={})
     if type(model) is not PPO or model.action_space.n!=90:
         raise ValueError('ordinary categorical90 PPO required')
@@ -149,14 +154,14 @@ def save_bundle(directory, model, bc, state, identity):
     return directory/'manifest.json'
 
 
-def restore_bundle(manifest_path, env, device, identity, coefficient, learning_rate):
+def restore_bundle(manifest_path, env, device, identity, coefficient, learning_rate, *, model_loader=load_student):
     path=Path(manifest_path);manifest=json.loads(path.read_text())
     if manifest['schema']!=1 or manifest['identity']!=identity:
         raise ValueError('checkpoint identity/contract mismatch')
     for name,expected in manifest['files'].items():
         if Path(name).name!=name or digest(path.parent/name)!=expected:
             raise ValueError('checkpoint hash mismatch')
-    model=load_student(path.parent/'student.zip',env,device)
+    model=model_loader(path.parent/'student.zip',env,device)
     bc=ActorBC(model,coefficient,learning_rate)
     # Trusted project-local bundle only, not an arbitrary downloaded pickle.
     data=torch.load(path.parent/'state.pt',map_location='cpu',weights_only=False)

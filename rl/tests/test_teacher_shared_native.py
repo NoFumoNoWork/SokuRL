@@ -71,6 +71,25 @@ def test_common_tensor_exact_flags_skills_boxes_objects_and_redaction():
     assert SharedNativeContract().report()['additional_reaction_frames']==0
 
 
+def test_compact_transport_preserves_tensor_and_teacher_semantics(monkeypatch):
+    from soku_rl.env.observation.shared_native import SharedFrame
+    from soku_rl.rl.danger_tokens import DangerBuilder,DangerLayout
+    native=native_example();public=public_example(native)
+    monkeypatch.delenv('SOKURL_COMPACT_OBSERVATION',raising=False)
+    full=assemble_shared(public,native,public_frame=0)
+    expected=decode_shared(full,schema=SCHEMA)
+    monkeypatch.setenv('SOKURL_COMPACT_OBSERVATION','32')
+    compact=assemble_shared(public,native,public_frame=0)
+    assert isinstance(compact,SharedFrame) and decode_shared(compact,schema=SCHEMA)==expected
+    assert compact.public.nbytes==1832*4 and full.nbytes>compact.public.nbytes
+    layout=DangerLayout(64)
+    a=DangerBuilder(layout).build(public,expected,segment=1,control=(0,0,0,0))
+    b=DangerBuilder(layout).build(compact[:1832],decode_shared(compact,schema=SCHEMA),segment=1,control=(0,0,0,0))
+    np.testing.assert_array_equal(a,b)
+    with pytest.raises(ValueError):compact[1832:]
+    with pytest.raises(ValueError):decode_shared(compact,schema='unknown')
+
+
 def test_private_keys_future_deck_and_unknown_annotations_cannot_leak():
     original=native_example();changed=copy.deepcopy(original)
     changed.players[1]['keys']=(1000,)*10

@@ -192,6 +192,9 @@ class Episode:
                         "outcome": outcome,
                         "decision_frames": self.config.decision_frames,
                         "latency_frames": self.config.latency_frames,
+                        **({'compact':time_step.diagnostics['compact']}
+                           if 'compact' in time_step.diagnostics else {}),
+                        **({'hp':time_step.diagnostics['hp']} if 'hp' in time_step.diagnostics else {}),
                         **({'combat_reward_parts':time_step.diagnostics['combat_reward_parts'][seat]}
                            if 'combat_reward_parts' in time_step.diagnostics else {}),
                         **({'combat_reward_summary':self.reward.totals[seat].copy()}

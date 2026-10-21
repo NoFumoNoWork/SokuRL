@@ -11,6 +11,7 @@ from .memory_schema import (FIGHTER_NAMES, FIGHTER_WIDTH, MAX_BOXES, MAX_OBJECTS
 class PrivilegedObservation:
     world: dict
     players: tuple
+    coverage: object = None
 
 
 def write_entity(target, offset, entity, names):

@@ -82,6 +82,11 @@ class OpponentMixtureVecEnv(VecEnv):
 
     def _stack(self):
         values = [self.observations[i][AGENTS[self.players[i]]] for i in range(self.num_envs)]
+        from soku_rl.env.observation.shared_native import SharedFrame
+        if any(isinstance(value, SharedFrame) for value in values):
+            if not all(isinstance(value, SharedFrame) for value in values):
+                raise ValueError('mixed compact/full frame transport')
+            return values
         if isinstance(self.observation_space, spaces.Dict):
             return {key: np.stack([value[key] for value in values]) for key in self.observation_space.spaces}
         return np.stack(values)

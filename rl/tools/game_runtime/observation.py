@@ -82,7 +82,16 @@ class ObservationReader:
         if shared_teacher_context:
             from game_runtime.privileged import SharedCurrentReader, ProcessMemory
             try:
-                self.shared_reader = SharedCurrentReader(ProcessMemory(pid))
+                self.compact = os.environ.get('SOKURL_COMPACT_OBSERVATION', '0') != '0'
+                if self.compact:
+                    from sokurl_platform.compact_observation import CompactClient
+                    from soku_rl.env.observation.privileged import PrivilegedObservation
+                    self.shared_reader = CompactClient(pid, PrivilegedObservation)
+                    if os.environ.get('SOKURL_COMPACT_VERIFY') == '1':
+                        self.reference_reader = SharedCurrentReader(ProcessMemory(pid))
+                        self.resources.append(self.reference_reader)
+                else:
+                    self.shared_reader = SharedCurrentReader(ProcessMemory(pid))
                 self.resources.append(self.shared_reader)
             except BaseException:
                 self.close()
@@ -111,11 +120,20 @@ class ObservationReader:
         if self.shared_teacher_context:
             from soku_rl.env.observation.shared_native import sanitize_native
             native = self.shared_reader.observe(raw, bridge)
+            if hasattr(self, 'reference_reader'):
+                reference = self.reference_reader.observe(raw, bridge)
+                if any(a.world != b.world or a.players != b.players for a,b in zip(native,reference)):
+                    raise RuntimeError('compact/reference native observation mismatch')
             after = bridge.snapshot()
             if (after.run_state_name != 'PAUSED' or after.game_frame != raw.frameId or
                     after.latest.segmentId != raw.segmentId):
                 raise RuntimeError('paired observation advanced during capture')
             result.diagnostics['shared_native_context'] = tuple(sanitize_native(o) for o in native)
+            if getattr(self, 'compact', False):
+                result.diagnostics['compact'] = self.shared_reader.last.copy()
+                result.diagnostics['hash'] = (f'{raw.stateHash:016X}'
+                    if self.shared_reader.last['hash_valid'] else None)
+                result.diagnostics['hash_valid'] = self.shared_reader.last['hash_valid']
         if self.mode == 'animation':
             # Events stay outside encoded policy observations and the old reward.
             result.diagnostics['combat_events'] = self.combat_events.observe(raw)

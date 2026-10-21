@@ -4,6 +4,42 @@ Policy observations/history, rewards, opponents, training and evaluation over
 the original-engine SokuRL Platform. RL uses sokurl_platform; it does not contain
 another game engine, private memory reader or copy of the native scheduler.
 
+## Experimental Source-Intent Commands
+
+The opt-in `smoke_command_intents` entry checks a separate command policy over
+the existing 1F Platform environment. It is not the default 90-key PPO policy.
+The student selects every 4 native frames; Platform's `CommandPlayer` executes
+the selected input program every frame. The 86-choice catalog contains movement,
+single attacks/motions, open button holds, CONTINUE and RELEASE, not preset combos.
+Candidate inputs are not a complete engine-legality mask; acceptance remains native.
+
+The god-AI adapter records reviewed Lua helper-entry parameters and call sites.
+Finite input timing is generated from pinned original Lua helpers and compiled
+through Platform's `compile_input_frames`, not rewritten as per-character code.
+Unsupported charge/compound recipes and uncertain input consumption are masked.
+BC uses executed command choices/verified plan continuation; teacher data never
+enters ordinary PPO Actor ratios or on-policy Critic targets.
+
+Use `config/smoke_command_intents.yaml` with explicit
+`SOKURL_TAKEOVER_TRAINING_CONFIG` and `SOKURL_TAKEOVER_STUDENT_CHECKPOINT` paths
+inside an existing approved exclusive Bridge deployment/CPU configuration session:
+
+```powershell
+.\.venv\python.exe -B rl/run.py smoke_command_intents `
+  --config rl/config/smoke_command_intents.yaml --output rl/runs/<new-run>
+```
+
+The source must be the existing shared-native 90-key checkpoint. Migration copies
+the encoders/hidden Actor layers/Critic, initializes a new command Actor head and
+fresh optimizers, and preserves the original file. New inputs are 39,702 values:
+39,698 compact fields plus four observable executor-context values. Object overflow
+fails explicitly. Load new checkpoints with
+`soku_rl.rl.intent_commands.load_command_student`; it verifies vocabulary, timing,
+encoder and pinned Lua source metadata. They are not old-model continuations.
+
+Bounded tests establish wiring and parameter updates, not policy strength,
+all-command acceptance, long-run resume or a finished dynamic-takeover trainer.
+
 ## Install Beside Platform
 
 Obtain the complete rl/ folder from the RL branch and place it into an already
@@ -1140,3 +1176,173 @@ offsets or hashes to bypass a mismatch. Snapshot/compiled/runtime data are not
 inputs to this registry, and original scripts are never modified on disk.
 Only the generator's text identity normalizes CRLF to LF for Git-checkout
 portability; original Lua/API bytes and condition hashes remain strictly exact.
+
+### Command-intent PPO and teacher BC (opt-in)
+
+`train_command_takeover` uses a separate, versioned 155-command Actor head:
+movement/D, normal taps, source-timed motion inputs, explicit holds, paired
+direction/button taps, CONTINUE and RELEASE. It does not submit whole combos.
+The policy chooses every four native frames; Platform's CommandPlayer executes
+each individual frame and can be interrupted. The unchanged raw90 PPO route
+remains available. Old raw90 or prototype86 command heads cannot be silently
+loaded as the new policy. Migration preserves the encoders/hidden Actor/Critic,
+but initializes a NEW command Actor head and fresh optimizers.
+
+```powershell
+$env:SOKURL_TAKEOVER_TRAINING_CONFIG = 'rl/runs/YOUR-SOURCE/config.yaml'
+$env:SOKURL_TAKEOVER_STUDENT_CHECKPOINT = 'rl/runs/YOUR-SOURCE/final.zip'
+.\.venv\python.exe -B rl/run.py train_command_takeover `
+  --config rl/config/train_command_takeover.yaml --output rl/runs/NEW-command-run
+```
+
+Use the existing restore-verified Bridge deployment procedure before invoking
+this entry, just as for `train_takeover`. The source configuration must provide
+the approved shared-native/world observation and teacher package, original CPU
+opponent, Clear/cards-disabled settings and zero-latency 1F environment. The
+validated native CPU fresh-reset role is Marisa left versus Reimu right; two
+instances do not imply that original CPU-left/balanced seating is supported.
+Compact observations retain 64 native objects per player, fail explicitly on
+overflow and do not reduce upstream native capture/transport costs.
+
+Each cycle uses pure-student PPO, an optional full teacher episode, Actor-only
+BC updates, then an independent student evaluation. Only independent results
+update the dynamic takeover probability; BC weight is independent. Native
+frames, PPO decisions/updates and teacher phases are counted separately. GAE
+uses actual decision durations; gamma must remain 1 for summed intra-decision
+rewards. Teacher frames never enter the PPO rollout or Critic targets.
+
+Each completed phase creates a hash-checked bundle. To resume, use the SAME
+configuration/source versions and a new output directory:
+
+```powershell
+.\.venv\python.exe -B rl/run.py train_command_takeover `
+  --config rl/config/train_command_takeover.yaml --output rl/runs/NEW-resumed-run `
+  --resume rl/runs/OLD-command-run/checkpoint-0002/manifest.json
+```
+
+Recovery is at completed-phase boundaries, with a fresh native episode; it is
+not mid-frame or live-Lua restoration. Bundles retain Actor/Adam, Actor-BC SGD,
+demonstrations, evaluation history and RNG state. Unsupported source recipes or
+unproven consumption mask BC only, not PPO. The opt-in source adapter preserves
+the pinned scripts' unassigned `enemy_cahr` as Lua nil, never aliases it to
+`enemy_char`. Charged helpers hold until a later choice releases/replaces them;
+no duration, move acceptance or complete engine-legal action table is invented.
+
+### Experimental danger-token cross teaching
+
+The opt-in `danger_patch_tokens_v1` observation uses 24 spatial 64-dimensional
+tokens from a 3x16x24 rectangular attack-risk map, fighter/resource/history
+features and separately retained unclassified objects. With 64 object-summary
+slots per player its input has 3,539 float32 values. Object overflow is an error,
+not silent truncation. This compresses the model input, not the upstream native
+capture/IPC. The old observation checkpoints are not compatible and are never
+partially loaded. Forecasts use past positions only and are not damage probabilities.
+
+`collect_cross_teaching` runs two independent original Lua god-AI actors through
+the existing native input path. It records consumed inputs and masks ambiguous
+or unrepresentable 155-command labels. Exact input matching is not proof that a
+move was accepted. Both viewpoints share the student's 4F observation cadence.
+
+Inside the existing restore-verified Bridge session, supply an explicit resolved
+training YAML with shared-native/world observations, original reward settings,
+Marisa learner, Reimu opponent, Clear/cards-disabled and a positive even instance
+count. No ignored historical configuration is automatically selected:
+
+```powershell
+.\.venv\python.exe -B rl/run.py collect_cross_teaching `
+  --config PATH_TO_RESOLVED_TRAINING.yaml --output rl/runs/NEW-teacher --frames 1024
+
+.\.venv\python.exe -B rl/run.py train_cross_teaching `
+  --config PATH_TO_RESOLVED_TRAINING.yaml --observation rl/config/danger_tokens.yaml `
+  --output rl/runs/NEW-student --mode alternating `
+  --demonstrations rl/runs/NEW-teacher --decisions-per-cycle 512 --cycles 1 `
+  --bc-updates 2 --seed 73921
+```
+
+The demonstration path contains `report.json` and `demonstrations.npz`.
+The three modes are `ppo`, `bc_then_ppo` and `alternating`. Pure PPO does not
+require demonstrations. Decision budgets must be exact multiples of
+`n_steps * num_envs`; native-frame counts are reported separately. BC uses only
+the learner character's verified labels, after data SHA/schema/condition checks.
+`--bc-coef`, `--bc-final-coef`, `--bc-updates` and `--bc-batch-size` are independent
+controls. The coefficient interpolates over cycles; no opponent win-rate schedule
+is implied. Every phase uses the same Actor; teacher rows never enter PPO or
+Critic targets. Checkpoints use existing phase-boundary bundles; this entry does
+not yet expose a resume CLI or resume live Lua/native states.
+
+Short native tests establish execution and parameter updates only. The current
+teacher prefix is movement dominated, its CONTINUE/source-hold mapping is
+incomplete, and predictive-map or combat-strength superiority is not established.
+Do not make this schema the default or start a long run on that evidence alone.
+
+### Live selfplay BC cycles
+
+`train_cross_teaching --mode alternating --live-teacher-frames 7200` runs
+full original Lua god-AI policies against each other before every student PPO
+phase. It is the existing full-source Lua host, not execution inside the original
+AI DLL. Teacher actors own both input streams; no student action enters selfplay.
+After an 8F input-verification delay, the collector can update the same student's
+Actor at acknowledged, paused native-frame boundaries. Teacher samples never
+enter its PPO rollout or Critic targets. Both source views and actual consumed
+keys are retained, including unmappable frames.
+
+For an explicit resolved two-instance configuration, inside the same deployment
+wrapper used above:
+
+```powershell
+.\.venv\python.exe -B rl/run.py train_cross_teaching `
+  --config PATH_TO_RESOLVED_TRAINING.yaml --observation rl/config/danger_tokens.yaml `
+  --output rl/runs/NEW-live-cross --mode alternating --live-teacher-frames 7200 `
+  --teacher-episodes-per-cycle 1 --decisions-per-cycle 512 --cycles 2 `
+  --bc-updates 4 --bc-batch-size 32 --bc-new-labels 32 --bc-interval-frames 128 `
+  --bc-attack-fraction 0.5 --bc-coef 0.1 --bc-final-coef 0.05 --seed 73921
+```
+
+The decision quota still must match `n_steps * num_envs`. `--bc-updates` caps
+updates per teacher episode, not the total dataset size. Stored demonstrations
+are reused across cycles and retained in boundary bundles. Each batch samples
+without replacement and needs at least one verified attack label; if fewer
+attacks than the requested fraction exist, the report records the actual count.
+Past 8F own-input history and target inputs must agree with native consumption;
+otherwise the label is masked, without deleting simulation frames.
+
+Cached label recipes are generated by the existing command executor and tested
+against its full reference execution; they are not hand-written game rules.
+CONTINUE with unproven prior context, complete charge duration and off-grid
+command starts remain conservative exclusions.
+
+For a Bridge build with Compact Observation ABI 2, explicitly enable
+`SOKURL_COMPACT_OBSERVATION=32` (or `48`) and `SOKURL_COMPACT_FAST=1` before
+launching the worker. This path requires shared animation context, Clear and
+cards disabled. It captures known fields in the native process, avoids the full
+padded shared tensor in the parent, and produces the default danger grid at 4F
+boundaries. The student's tensor/network and 155-command contract are unchanged.
+Teacher lists remain complete up to the existing 1024 bound; 32/48 overflow is
+reported, not silently truncated. Student summaries retain the 64-slot fallback.
+Legacy animation/raw overflow beyond 64 remains an explicit error.
+
+Set `SOKURL_COMPACT_VERIFY=1` only for validation: it adds legacy process reads
+and Python danger-field comparison, so it must not be used for throughput claims.
+The 0F channel represents current attack-box coverage, not a native hit predicate.
+4F/8F channels are approximate past-motion projections, not recovered projectile
+spawn/update semantics. Unknown trajectories stay live-corrected; no unverified
+trajectory templates are enabled. The original 64-object diagnostic ABI remains
+12; diagnostic mode is the default. Checkpoint history/trace/recording retain full
+hashes, and fast consumers must respect the separate hash-validity metadata.
+
+`train_cross_teaching --student-games N` counts complete student-only episodes,
+not teacher games or decisions. A finite `--cycles` limit remains mandatory.
+Every actual completion is logged in `student-episodes.jsonl`; simultaneous
+terminals can exceed the target by at most `num_envs - 1`, explicitly reported.
+Reaching the quota can discard the final partial PPO rollout, never reuse it
+after BC. Phase bundles include the game ledger and native-frame counters;
+recovery is a fresh-episode phase boundary, not an in-flight Lua/game restore.
+
+To continue a cross-teaching run, add `--resume <cycle-directory>/manifest.json`
+and choose a new output directory. Keep the original configuration, observation
+contract, teacher identity, total `--student-games` quota and cycle limit.
+The loader verifies bundle hashes and contracts, restores Actor/PPO/BC optimizer
+state, RNG and demonstration buffer, and retains the cumulative student ledger.
+It starts fresh native episodes; it does not recover a partially collected PPO
+rollout, live input history or an interrupted teacher coroutine. `resume.json`
+records the restored policy identity and counters before further collection.

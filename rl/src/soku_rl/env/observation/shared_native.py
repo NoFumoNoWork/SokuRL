@@ -5,6 +5,7 @@ changes capture timing. Zero redaction slots are padding, not observed key/deck
 values; every teacher access to these channels must be denied explicitly.
 """
 from dataclasses import dataclass
+import os
 
 import numpy as np
 
@@ -60,7 +61,23 @@ def sanitize_native(observation):
         if len(result['keys'])!=10: raise ValueError('invalid own input-counter width')
         result['objects']=tuple(_entity(obj,OBJECT_NAMES) for obj in player['objects'])
         players.append(result)
-    return PrivilegedObservation({key:observation.world[key] for key in WORLD_NAMES},tuple(players))
+    return PrivilegedObservation({key:observation.world[key] for key in WORLD_NAMES},tuple(players),
+        coverage=getattr(observation,'coverage',None))
+
+
+@dataclass(frozen=True)
+class SharedFrame:
+    """Internal opt-in transport only; never an SB3 policy tensor/checkpoint schema."""
+    public: np.ndarray
+    native: object
+
+    def __getitem__(self, key):
+        # Existing controllers use only the public prefix or decode_shared.
+        if not isinstance(key, slice) or key.start not in (None, 0) or key.stop != PUBLIC_FEATURES or key.step not in (None, 1):
+            raise ValueError('compact frame must be decoded explicitly')
+        return self.public
+
+    def copy(self): return SharedFrame(self.public.copy(), self.native)
 
 
 def assemble_shared(public, native, *, public_frame):
@@ -71,6 +88,8 @@ def assemble_shared(public, native, *, public_frame):
     if type(public_frame) is not int or public_frame<0 or native.world['frame']!=public_frame:
         raise ValueError('public/native frame mismatch; do not pair stale captures')
     _validate_alignment(public,native)
+    if os.environ.get('SOKURL_COMPACT_OBSERVATION', '0') != '0':
+        return SharedFrame(public, sanitize_native(native))
     result=np.concatenate((public,encode_privileged(sanitize_native(native))))
     if result.shape!=(SHARED_FEATURES,): raise ValueError('shared observation shape mismatch')
     return result
@@ -79,6 +98,12 @@ def assemble_shared(public, native, *, public_frame):
 def decode_shared(values, *, schema):
     if schema!=SCHEMA:
         raise ValueError('explicit shared observation version required')
+    if isinstance(values, SharedFrame):
+        _validate_alignment(values.public, values.native)
+        for seat, player in enumerate(values.native.players):
+            if any(player['deck']) or (seat == 1 and any(player['keys'])):
+                raise ValueError('private compact channels were not redacted')
+        return values.native
     if (not isinstance(values,np.ndarray) or values.dtype!=np.float32 or
             values.shape!=(SHARED_FEATURES,) or not np.isfinite(values).all()):
         raise ValueError('invalid shared current-state tensor')
