@@ -1,5 +1,6 @@
 """Owned process, reset and frame scheduling with caller-supplied observers."""
 import ctypes
+import logging
 from sokurl_platform import sokurl
 from sokurl_platform.bridge_shared import BridgeClient, FRAME_RING_CAPACITY, wait_for_steps
 from sokurl_platform.frames import FRAME_SIZE, drain_frames_into, wait_for_frame_zero
@@ -8,6 +9,7 @@ from sokurl_platform.match import MatchConfig
 RESET_METHODS = {"image": "process_restart", "state": "native_scene_reload",
     "diagnostic_state": "native_scene_reload", "privileged_state": "native_scene_reload",
     "animation": "native_scene_reload"}
+logger = logging.getLogger(__name__)
 
 class EngineBatch:
     def __init__(self, launch_timeout):
@@ -86,7 +88,18 @@ class EngineBatch:
                     detail = f"live_scene={live[0]} live_mode={live[1]} characters={live[2:4]}"
                 except OSError as read_error:
                     detail = f"live process read failed: {read_error!r}"
-                raise TimeoutError(f"{error}; {detail}") from error
+                logger.warning("Reset timed out for slot %s PID %s; restarting this instance once: %s; %s",
+                               slot, pid, error, detail)
+                self._close_slots({slot})
+                try:
+                    replacement = self._launch_slots({slot: seeds[slot]})
+                except Exception as restart_error:
+                    raise RuntimeError(f"slot {slot} PID {pid}: reset timed out ({error}; {detail}); "
+                                       f"single process restart failed: {restart_error}") from restart_error
+                logger.warning("Reset recovered for slot %s: PID %s -> %s, seed %s",
+                               slot, pid, self.processes[slot].pid, seeds[slot])
+                states.update(replacement)
+                continue
             self.frames[slot] = 0
             states[slot] = self._observe(slot, raw, 0)
         self.active.update(seeds)
