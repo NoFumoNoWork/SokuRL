@@ -1383,3 +1383,9 @@ Phase bundles retain supervision counters and sampler state. Resume starts fresh
 native/Lua episodes; pending labels from an unfinished rollout are reported but
 not trained or replayed on resume. An online-teacher bundle requires the explicit
 `--student-teacher` flag when restored.
+
+To explicitly add a new game budget to a resumed campaign, use
+`--resume <manifest.json> --additional-student-games 100` instead of
+`--student-games`. The target becomes the saved completed-game count plus 100;
+the previous quota, completed count and new target are written to `resume.json`.
+Without this explicit extension, changing the saved total quota is rejected.

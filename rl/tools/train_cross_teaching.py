@@ -71,7 +71,16 @@ def restore_training(manifest,view,device,identity,args):
         return model
     model,bc,state=restore_bundle(manifest,view,device,identity,args.bc_coef,args.bc_learning_rate,
                                 model_loader=loader)
-    if (state['mode']!=args.mode or state['student_games_target']!=args.student_games
+    additional=getattr(args,'additional_student_games',None)
+    if additional is not None:
+        if additional<1 or args.student_games is not None or not state['student_games_target']:
+            raise ValueError('additional games require a positive explicit extension without total quota')
+        args.student_games=state['student_games_completed']+additional
+        if args.student_games<=state['student_games_target']:
+            raise ValueError('additional games must extend the saved total quota')
+        state['budget_extension']=dict(previous_target=state['student_games_target'],
+            completed=state['student_games_completed'],additional=additional,target=args.student_games)
+    if (state['mode']!=args.mode or (additional is None and state['student_games_target']!=args.student_games)
             or state['student_games_completed']!=len(state['student_episodes'])
             or not 0<=state['next_cycle']<args.cycles):
         raise ValueError('resume mode/game quota/cycle accounting mismatch')
@@ -127,10 +136,16 @@ def main():
     parser.add_argument('--bc-attack-fraction',type=float,default=.5)
     parser.add_argument('--seed',required=True,type=int)
     parser.add_argument('--student-games',type=int)
+    parser.add_argument('--additional-student-games',type=int,
+                        help='Explicit resume extension: completed games plus this many new games')
     parser.add_argument('--resume',type=Path)
     parser.add_argument('--student-teacher',action='store_true',help='4F advice on student states; BC after each PPO rollout')
     parser.add_argument('--bc-epochs-per-rollout',type=int,default=1)
     args=parser.parse_args()
+    if args.additional_student_games is not None and (args.resume is None
+            or args.additional_student_games<1 or args.student_games is not None
+            or args.mode!='alternating' or not (args.live_teacher_frames or args.student_teacher)):
+        raise ValueError('additional games require live alternating resume and no total quota')
     if args.student_teacher and (args.mode!='alternating' or args.live_teacher_frames or args.demonstrations
             or args.bc_updates or args.bc_epochs_per_rollout<1):
         raise ValueError('student teacher uses alternating mode, epochs per rollout, no selfplay/demo/update cap')
@@ -198,6 +213,7 @@ def main():
                 model,bc,resumed=restore_training(args.resume,view,cfg['device'],identity,args)
                 report['resume']=dict(manifest=str(args.resume.resolve()),sha256=sha(args.resume),
                     next_cycle=resumed['next_cycle'],student_games_completed=resumed['student_games_completed'],
+                    student_games_target=args.student_games,budget_extension=resumed.get('budget_extension'),
                     boundary='completed phase; fresh native episodes, no live Lua/input history restored')
                 report['limits'][0]='Matching checkpoint restored; original checkpoint remains read-only.'
                 (out/'resume.json').write_text(json.dumps(dict(**report['resume'],

@@ -50,8 +50,28 @@ def test_boundary_resume_restores_actor_optimizers_rng_and_counts(tmp_path):
         args.student_games=200
         with pytest.raises(ValueError,match='accounting mismatch'):
             restore_training(tmp_path/'saved/manifest.json',env,'cpu',identity,args)
+        args.student_games=None
+        args.additional_student_games=100
+        extended,extended_bc,extension=restore_training(tmp_path/'saved/manifest.json',env,'cpu',identity,args)
+        assert args.student_games==127
+        assert extension['budget_extension']==dict(previous_target=100,completed=27,additional=100,target=127)
+        assert parameter_hash(extended.policy)==expected
+        assert extended_bc.updates==bc.updates
+        assert extension['student_games_completed']==27
+        args.additional_student_games=None
         args.student_games=100
         with pytest.raises(ValueError,match='identity/contract mismatch'):
             restore_training(tmp_path/'saved/manifest.json',env,'cpu',{'schema':'wrong'},args)
+        completed=dict(state,student_games_completed=100,
+                       student_episodes=[{'number':i+1} for i in range(100)])
+        save_bundle(tmp_path/'completed',model,bc,completed,identity)
+        with pytest.raises(ValueError,match='already completed'):
+            restore_training(tmp_path/'completed/manifest.json',env,'cpu',identity,args)
+        args.student_games=None;args.additional_student_games=100
+        final,final_bc,extension=restore_training(tmp_path/'completed/manifest.json',env,'cpu',identity,args)
+        assert args.student_games==200
+        assert parameter_hash(final.policy)==expected
+        assert final_bc.updates==bc.updates
+        assert extension['student_games_completed']==100
     finally:
         env.close()
