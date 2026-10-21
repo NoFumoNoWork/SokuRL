@@ -9,9 +9,11 @@ import torch
 
 class SelfplayStudentObserver:
     """No input/step interface. Delayed verified labels train every row once."""
-    def __init__(self,model,bc,*,batch_size=32,character=1,out=None):
+    def __init__(self,model,bc,*,batch_size=32,character=1,out=None,delays=1,tolerance=2):
         if type(batch_size) is not int or batch_size<1:raise ValueError('positive BC batch required')
         self.model,self.bc,self.batch_size,self.character=model,bc,batch_size,character
+        if delays not in (1,4) or tolerance not in (0,1,2):raise ValueError('versioned delay/tolerance required')
+        self.delays,self.tolerance=delays,tolerance
         self.out=Path(out) if out is not None else None
         self.counts=Counter();self.updates=[];self.attack_labels=0
         from soku_rl.policy.god.command_intents import intent_catalog
@@ -66,7 +68,11 @@ class SelfplayStudentObserver:
             if type(action) is not int or not 0<=action<len(probabilities):raise ValueError('invalid executed command')
             self.counts['valid_labels']+=1;self.counts['correct']+=int(prediction==action)
             row['prediction_nll']=-float(np.log(max(float(probabilities[action]),1e-30)))
-            entry=self.catalog[action]
+            entry=self.catalog[action//self.delays]
+            self.counts['command_correct']+=int(prediction//self.delays==action//self.delays)
+            self.counts['timing_tolerant_correct']+=int(prediction//self.delays==action//self.delays
+                and abs(prediction%self.delays-action%self.delays)<=self.tolerance
+                and prediction%self.delays in label.get('allowed_delays',range(self.delays)))
             attack=entry['kind'] in ('source','hold','source_hold') and entry['name'][-1] in 'ABC'
             self.attack_labels+=int(attack);self.queue.append((values,action,label.copy()))
             if len(self.queue)>=self.batch_size:self._flush()
@@ -78,7 +84,15 @@ class SelfplayStudentObserver:
         self._guard();rows=self.queue
         x=torch.as_tensor(np.stack([r[0] for r in rows]),device=self.model.device)
         y=torch.as_tensor([r[1] for r in rows],device=self.model.device,dtype=torch.long)
-        result=self.bc.step(x,y)
+        if self.delays==4:
+            from soku_rl.rl.delayed_commands import tolerance_actions
+            acceptable=tolerance_actions(y,self.tolerance)
+            for i,r in enumerate(rows):
+                allowed=r[2].get('allowed_delays',range(4))
+                for d in range(4):
+                    if d not in allowed:acceptable[i,d]=-1
+            result=self.bc.step(x,y,acceptable_actions=acceptable)
+        else:result=self.bc.step(x,y)
         result.update(sample_presentations=len(rows),label_frames=[r[2]['frame'] for r in rows],
             teacher_only=True,episode=self.serial,available_frame=max(r[2]['available_frame'] for r in rows))
         self.updates.append(result);self.counts['sample_presentations']+=len(rows)
@@ -94,7 +108,10 @@ class SelfplayStudentObserver:
 
     def state(self):
         if self.pending or self.queue:raise ValueError('observer checkpoint requires completed teacher phase')
-        return dict(counts=dict(self.counts),episode=self.serial,attack_labels=self.attack_labels)
+        return dict(counts=dict(self.counts),episode=self.serial,attack_labels=self.attack_labels,
+                    delays=self.delays,tolerance=self.tolerance)
 
     def restore(self,state):
+        if state.get('delays',1)!=self.delays or state.get('tolerance',2)!=self.tolerance:
+            raise ValueError('observer delay/tolerance contract mismatch')
         self.counts=Counter(state['counts']);self.serial=state['episode'];self.attack_labels=state['attack_labels']

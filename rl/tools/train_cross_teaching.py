@@ -66,7 +66,7 @@ def restore_training(manifest,view,device,identity,args):
     def loader(path,env,device):
         model=algorithm.load(path,env=env,device=device,rollout_buffer_class=DurationRolloutBuffer,
                        rollout_buffer_kwargs={},force_reset=True)
-        if type(model) is not algorithm or model.action_space.n!=155:
+        if type(model) is not algorithm or model.action_space.n!=(620 if getattr(args,'delayed_intents',False) else 155):
             raise ValueError('matching155-action PPO required')
         return model
     model,bc,state=restore_bundle(manifest,view,device,identity,args.bc_coef,args.bc_learning_rate,
@@ -144,8 +144,10 @@ def main():
     parser.add_argument('--student-teacher',action='store_true',help='4F advice on student states; BC after each PPO rollout')
     parser.add_argument('--teacher-observer',action='store_true',
                         help='Single process: original selfplay with 4F student predictions/BC, then student PPO')
+    parser.add_argument('--delayed-intents',action='store_true',help='Source-entry labels and620command/delay actions')
     parser.add_argument('--bc-epochs-per-rollout',type=int,default=1)
     args=parser.parse_args()
+    if args.delayed_intents and not args.teacher_observer:raise ValueError('delayed intents require teacher selfplay observer')
     if args.teacher_observer and (args.mode!='alternating' or not args.live_teacher_frames
             or args.student_teacher or args.demonstrations or args.bc_updates):
         raise ValueError('teacher observer requires live selfplay alternating mode, no advice/demo/update cap')
@@ -210,12 +212,19 @@ def main():
                     special_slots=obs['special_slots'],danger=obs['danger'])
                 algorithm=StudentTeacherPPO
             else:
-                view=DangerCommandView(raw,interface,package,special_slots=obs['special_slots'],danger=obs['danger'])
+                view_class=DangerCommandView
+                if args.delayed_intents:
+                    from soku_rl.rl.delayed_commands import DelayedDangerView
+                    view_class=DelayedDangerView
+                view=view_class(raw,interface,package,special_slots=obs['special_slots'],danger=obs['danger'])
             policy_kwargs=ppo.pop('policy_kwargs');policy_kwargs.update(features_extractor_class=DangerTokenFeatures,
                 features_extractor_kwargs=dict(special_slots=obs['special_slots'],danger=obs['danger'],**obs['features']))
             for name in ('mask_card_actions','shared_native_context'):ppo.pop(name,None)
             identity=dict(observation=view.observation_contract(),commands=command_contract(obs['special_slots']),
                 teacher=package.fingerprint,config_sha256=sha(args.config),observation_sha256=sha(args.observation))
+            if args.delayed_intents:
+                from soku_rl.rl.delayed_commands import delayed_contract
+                identity['commands']=delayed_contract(obs['special_slots'])
             resumed=None
             if args.resume is not None:
                 model,bc,resumed=restore_training(args.resume,view,cfg['device'],identity,args)
@@ -243,7 +252,8 @@ def main():
             if args.live_teacher_frames:
                 if args.teacher_observer:
                     from soku_rl.rl.selfplay_observer import SelfplayStudentObserver
-                    live=SelfplayStudentObserver(model,bc,batch_size=args.bc_batch_size,out=out)
+                    live=SelfplayStudentObserver(model,bc,batch_size=args.bc_batch_size,out=out,
+                        delays=4 if args.delayed_intents else 1)
                     if resumed is not None and 'selfplay_observer' in resumed:live.restore(resumed['selfplay_observer'])
                     report['teacher_mode']='SINGLE_PROCESS_SELFPLAY_STUDENT_4F_PREDICTION_INCREMENTAL_BC_THEN_STUDENT_PPO'
                 else:
@@ -285,7 +295,8 @@ def main():
                             frames=args.live_teacher_frames,seed=args.seed+100000+cycle*args.teacher_episodes_per_cycle+episode,
                             package=package,on_label=live,layout=view.danger_layout,
                             on_decision=live.predict if args.teacher_observer else None,
-                            session=(raw,interface,backend) if args.teacher_observer else None)
+                            session=(raw,interface,backend) if args.teacher_observer else None,
+                            source_intents=args.delayed_intents)
                         if args.teacher_observer:
                             live.finish_episode()
                             # Teacher stepping/reset invalidates the old environment observation,

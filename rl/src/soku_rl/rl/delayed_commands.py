@@ -1,0 +1,137 @@
+"""Explicit 620-choice contract: command*4+0..3 native-frame trigger delay."""
+import copy
+import math
+import numpy as np
+import torch
+from gymnasium import spaces
+from stable_baselines3 import PPO
+
+from soku_rl.rl.danger_commands import DangerCommandView
+from soku_rl.rl.intent_commands import IntentController,command_contract
+from soku_rl.policy.god.command_intents import SourceCommandCompiler,intent_catalog
+
+DELAYS=4
+
+def encode(command,delay):
+    if type(command) is not int or not 0<=command<len(intent_catalog()) or type(delay) is not int or not 0<=delay<4:
+        raise ValueError('explicit155command and0..3Fdelay required')
+    return command*4+delay
+
+def decode(action):
+    if type(action) is not int or not 0<=action<620:raise ValueError('explicit620action required')
+    return divmod(action,4)
+
+def delayed_contract(slots=64):
+    return dict(base=command_contract(slots),schema='source_intent_delay_4f_v1',actions=620,
+        encoding='command*4+delay',delays=[0,1,2,3],waiting='previous executor continues; idle stays neutral',
+        labels='original helper entry, not native acceptance',timing_tolerance=2)
+
+class DelayedController(IntentController):
+    def reset(self):
+        super().reset();self.pending=None;self.delay_events=[]
+
+    def select(self,index,state):
+        command,delay=decode(index)
+        self.pending=None
+        if not delay or self.catalog[command]['kind']=='continue':
+            return super().select(command,state)
+        self.pending=dict(command=command,due=state['frame']+delay,start=dict(state))
+        self.delay_events.append(dict(command=command,selected=state['frame'],due=self.pending['due'],status='PENDING'))
+
+    def tick(self,state):
+        if self.pending:
+            p=self.pending;s=p['start']
+            reason=('SEGMENT_CHANGED' if state['segment']!=s['segment'] else
+                'FACING_CHANGED' if state['facing']!=s['facing'] else
+                'INTERRUPTED' if 50<=state['action']<200 and state['action']!=s['action'] else None)
+            if reason:
+                self.delay_events[-1].update(status='CANCELLED',reason=reason);self.pending=None
+            elif state['frame']>=p['due']:
+                self.pending=None;super().select(p['command'],state)
+                self.delay_events[-1].update(status='TRIGGERED',frame=state['frame'])
+        return super().tick(state)
+
+class DelayedDangerView(DangerCommandView):
+    def __init__(self,venv,interface,package,**kwargs):
+        super().__init__(venv,interface,package,**kwargs)
+        self.controllers=[DelayedController(SourceCommandCompiler(package)) for _ in range(self.num_envs)]
+        self.action_space=spaces.Discrete(620)
+
+    def observation_contract(self):
+        return dict(super().observation_contract(),action_contract='source_intent_delay_4f_v1')
+
+def migrate_delay_student(source,env):
+    """Explicit new head/optimizer; preserve155command marginals and all other weights."""
+    if source.action_space.n!=155 or env.action_space.n!=620 or source.observation_space!=env.observation_space:
+        raise ValueError('explicit matching155->620 migration only')
+    kwargs=dict(learning_rate=source.learning_rate,n_steps=source.n_steps,batch_size=source.batch_size,
+        n_epochs=source.n_epochs,gamma=source.gamma,gae_lambda=source.gae_lambda,clip_range=source.clip_range,
+        ent_coef=source.ent_coef,vf_coef=source.vf_coef,max_grad_norm=source.max_grad_norm,
+        policy_kwargs=copy.deepcopy(source.policy_kwargs),rollout_buffer_class=source.rollout_buffer_class,
+        device=source.device,seed=source.seed)
+    target=PPO(source.policy_class,env,**kwargs)
+    old=source.policy.state_dict();new=target.policy.state_dict()
+    for name,value in old.items():
+        if name=='action_net.weight':value=value.repeat_interleave(4,dim=0)
+        elif name=='action_net.bias':value=value.repeat_interleave(4,dim=0)-math.log(4)
+        if name not in new or new[name].shape!=value.shape:raise ValueError('unmapped model parameter: '+name)
+        new[name]=value.clone()
+    target.policy.load_state_dict(new,strict=True)
+    target.num_timesteps=source.num_timesteps;target._n_updates=source._n_updates
+    target.delayed_action_contract=delayed_contract()
+    return target
+
+def tolerance_actions(actions,tolerance=2):
+    if tolerance not in (0,1,2):raise ValueError('bounded0..2F tolerance required')
+    offsets=torch.arange(4,device=actions.device)[None,:]
+    cmd=actions[:,None]//4;delay=actions[:,None]%4
+    return torch.where((offsets-delay).abs()<=tolerance,cmd*4+offsets,-1)
+
+def source_window_label(window,seat,final):
+    """Future entry is a TARGET only; observation remains immutable at window[0]."""
+    start=window[0]['frame'];catalog=intent_catalog();names={e['name']:i for i,e in enumerate(catalog)}
+    base=dict(valid=False,action=None,reason='UNKNOWN_SOURCE_INTENT',frame=start,available_frame=final['frame'],
+              label_source='ORIGINAL_EXECUTED_HELPER_ENTRY',accepted=None)
+    first=window[0]['states'][seat]
+    base['allowed_delays']=[d for d in range(4) if all(
+        r['states'][seat]['segment']==first['segment'] and r['states'][seat]['facing']==first['facing']
+        and not (50<=r['states'][seat]['action']<200 and r['states'][seat]['action']!=first['action'])
+        for r in window[:d+1])]
+    all_entries=[e for r in window for e in r['source_intents'][seat]]
+    if any(e['choice'] is None and (e['helper'].startswith('lvr')
+            or e['helper'] in ('command','key_event','key_event2')) for e in all_entries):
+        return dict(base,reason='UNSUPPORTED_SOURCE_HELPER_NOT_MOVEMENT')
+    entries=[e for e in all_entries if e['choice'] is not None]
+    meaningful=[e for e in entries if catalog[e['choice']]['kind'] in ('source','source_hold','hold')]
+    if not meaningful:
+        movements={(e['frame'],e['choice']):e for e in entries if catalog[e['choice']]['kind']=='movement'}
+        if len({e['choice'] for e in movements.values()})>1:
+            return dict(base,reason='MULTIPLE_DIRECTION_CHANGES_WITHIN_ONE_DECISION')
+        meaningful=list(movements.values())[:1]
+    if len(meaningful)>1:return dict(base,reason='MULTIPLE_SOURCE_STARTS_WITHIN_ONE_DECISION')
+    if meaningful:
+        e=meaningful[0];delay=e['frame']-start;command=e['choice']
+        states=[r['states'][seat] for r in window[:delay+1]]
+        first=states[0]
+        if any(s['segment']!=first['segment'] or s['facing']!=first['facing']
+               or (50<=s['action']<200 and s['action']!=first['action']) for s in states):
+            return dict(base,reason='INTERRUPTED_BEFORE_SOURCE_ENTRY')
+        return dict(base,valid=True,action=encode(command,delay),command=command,delay=delay,
+            reason='ORIGINAL_SOURCE_ENTRY',entry=e)
+    if any(r['helper_active'][seat] for r in window):
+        return dict(base,valid=True,action=encode(names['CONTINUE'],0),command=names['CONTINUE'],delay=0,
+                    reason='ORIGINAL_HELPER_CONTINUES')
+    if (any(r.get('helper_unknown',[False,False])[seat] for r in window)
+            or any(e['choice'] is None and (e['helper'].startswith('lvr')
+                or e['helper'] in ('command','key_event','key_event2')) for e in all_entries)):
+        return dict(base,reason='UNSUPPORTED_SOURCE_HELPER_NOT_MOVEMENT')
+    # Only direction/D holds are represented from current actually submitted keys.
+    # Complex attack sequences NEVER use template reverse matching here.
+    keys=window[0]['consumed'][seat]
+    if not any(keys[2:5]) and not any(keys[6:]):
+        from sokurl_platform.command_input import DIRECTIONS
+        facing=window[0]['states'][seat]['facing']
+        direction=next(d for d,p in DIRECTIONS.items() if p==(keys[0]*facing,keys[1]))
+        command=names[f'{direction}'+('D' if keys[5] else 'move')]
+        return dict(base,valid=True,action=encode(command,0),command=command,delay=0,reason='CURRENT_DIRECTION_HOLD')
+    return base

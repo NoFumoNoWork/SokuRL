@@ -18,6 +18,7 @@ from soku_rl.env.encoding import AGENTS,decode_action
 from soku_rl.env.observation.shared_native import SCHEMA,PUBLIC_FEATURES,decode_shared
 from soku_rl.policy.god.package import ScriptPackage
 from soku_rl.policy.god.command_intents import SourceCommandCompiler
+from soku_rl.rl.intent_commands import IntentController
 from soku_rl.rl.danger_tokens import DangerBuilder,DangerLayout
 from soku_rl.rl.cross_teaching import OriginalGodPolicy,step_native_commands,executed_command_label,consumption_mismatch
 
@@ -30,7 +31,7 @@ def state(native,segment):
         action=int(p['act']),hitstop=int(p['hitstop']),frame_flags=int(p['fflags']))
 
 
-def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,on_decision=None,session=None):
+def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,on_decision=None,session=None,source_intents=False):
     """Original source selfplay; labels arrive after an8F verification delay.
 
     on_label runs while the native game is paused after step acknowledgement.
@@ -65,11 +66,17 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
             raw.seed(seed)
             raw.reset();learning=raw.env
             builders=[DangerBuilder(layout) for _ in (0,1)]
+            shadow=[IntentController(compiler) for _ in (0,1)] if source_intents else None
             observations=raw.observations[0]
             current=[decode_shared(observations[a],schema=SCHEMA) for a in AGENTS]
             characters=[int(n.players[0]['char']) for n in current]
             if sorted(characters)!=[0,1]:raise ValueError('Reimu/Marisa required')
             actors=[OriginalGodPolicy(package,('00_reimu_main.ai','01_marisa_main.ai')[c]).spawn(seed+seat) for seat,c in enumerate(characters)]
+            if source_intents:
+                from soku_rl.policy.god.executed_intents import RecordedGodActor
+                from soku_rl.policy.god.shared_native import SharedNativeAPI
+                for seat,actor in enumerate(actors):
+                    actor.actor=RecordedGodActor(actor.actor.policy,seed+seat,api_type=SharedNativeAPI)
             report['characters']=characters
             report['actor_identities']=[dict(seat=s,character=c,seed=seed+s,
                 script=actors[s].actor.policy.script,fingerprint=actors[s].actor.policy.fingerprint) for s,c in enumerate(characters)]
@@ -85,13 +92,22 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
                     before.append(state(n,segment));states[seat].append(before[-1])
                     # Match the deployed student's 4F motion-estimator cadence.
                     features.append(builders[seat].build(observations[AGENTS[seat]][:PUBLIC_FEATURES],n,
-                        segment=segment,control=(0,0,0,0)) if f%4==0 else None)
+                        segment=segment,control=shadow[seat].context() if shadow else (0,0,0,0)) if f%4==0 else None)
                 report['seconds']['observation']+=time.perf_counter()-observed_at
                 if f%4==0 and on_decision is not None:
                     for seat in (0,1):
                         on_decision(dict(frame=f,seat=seat,character=characters[seat]),features[seat])
                 queried_at=time.perf_counter()
                 proposed=[actor.act(observations[a]).command for actor,a in zip(actors,AGENTS)]
+                source_entries=([actor.actor.intents(tuple(decode_action(p).inputs))
+                    for actor,p in zip(actors,proposed)] if source_intents else None)
+                if shadow:
+                    for seat,entries in enumerate(source_entries):
+                        for entry in entries:
+                            if entry['choice'] is not None:shadow[seat].select(entry['choice'],before[seat])
+                            elif entry['helper'].startswith('lvr') or entry['helper'] in ('command','key_event','key_event2'):
+                                shadow[seat].reset()
+                        shadow[seat].tick(before[seat]) # reference executor only; returned keys are DISCARDED
                 report['seconds']['teacher_query']+=time.perf_counter()-queried_at
                 stepped_at=time.perf_counter()
                 result=step_native_commands(learning,{0:dict(zip(AGENTS,proposed))})
@@ -109,22 +125,35 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
                 report['proposal_consumption_mismatches']+=sum(not x for x in agrees)
                 records.append(dict(frame=f,states=before,observations=features,proposed=proposed,consumed=[samples[s] for s in (0,1)],
                     proposal_consumed=agrees,events=events,actor_source='teacher',student_executor_context='fresh virtual executor; unproven CONTINUE excluded'))
+                if source_intents:
+                    records[-1].update(source_intents=source_entries,
+                        helper_active=[actor.actor.active_choice(tuple(decode_action(p).inputs)) is not None
+                                       for actor,p in zip(actors,proposed)],
+                        helper_unknown=[bool(actor.actor.stack) and actor.actor.active_choice(tuple(decode_action(p).inputs)) is None
+                                        for actor,p in zip(actors,proposed)])
                 if f%4==0 and os.environ.get('SOKURL_COMPACT_VERIFY')=='1':
                     records[-1]['coverage_geometry']=[dict(origin=(n.players[0]['x'],n.players[0]['y']),
                         facing=n.players[0]['dir'],objects=[dict(address=o['address'],action=o['act'],
                             age=o['frame'],boxes=o['attackarea']) for o in n.players[1]['objects']]) for n in current]
                 current=[decode_shared(observations[a],schema=SCHEMA) for a in AGENTS]
+                if shadow:
+                    for seat in (0,1):shadow[seat].observe(events,seat,state(current[seat],segment))
                 report['frames']=f+1
-                start=f-7
+                start=f-(3 if source_intents else 7)
                 if start>=0 and start%4==0:
                     window=records[start:f+1]
                     for seat in (0,1):
                         final=state(current[seat],segment)
                         matched_at=time.perf_counter()
-                        label=executed_command_label(compiler,states[seat][start:f+1]+[final],
-                            [r['consumed'][seat] for r in window],[r['events'] for r in window],seat=seat)
+                        if source_intents:
+                            from soku_rl.rl.delayed_commands import source_window_label
+                            label=source_window_label(window,seat,final)
+                            label['input_consumption_verified']=all(r['proposal_consumed'][seat] for r in window)
+                        else:
+                            label=executed_command_label(compiler,states[seat][start:f+1]+[final],
+                                [r['consumed'][seat] for r in window],[r['events'] for r in window],seat=seat)
                         report['seconds']['label_matching']+=time.perf_counter()-matched_at
-                        mismatch=consumption_mismatch(records,start,seat)
+                        mismatch=None if source_intents else consumption_mismatch(records,start,seat)
                         if mismatch:label.update(valid=False,action=None,reason=mismatch)
                         label.update(frame=start,available_frame=final['frame'],seat=seat,character=characters[seat])
                         label['attack_input_frames']=sum(any(r['consumed'][seat][2:5]) for r in window)
@@ -150,6 +179,11 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
             limits=['Fresh-virtual-executor labels only; not a complete CONTINUE/hold mapper.',
                     'Single bounded game prefix is not a train/validation split or independent game evaluation.'])
         report['seconds']['incremental_bc_callback']=report['label_callback_seconds']
+        if source_intents:
+            report.update(label_contract='source_intent_delay_4f_v1',teacher_lead_frames=4,
+                executor_context='read-only public executor tracking past observed helper calls; NEVER game input',
+                limits=['Source intention, submission and native acceptance are separate facts.',
+                        'Multiple starts in one4Fwindow and unknown helpers are masked.'])
         np.savez_compressed(out/'demonstrations.npz',observations=np.asarray(valid_obs,np.float32).reshape(-1,layout.width),actions=np.asarray(valid_actions,np.int64))
         report['data_sha256']=hashlib.sha256((out/'demonstrations.npz').read_bytes()).hexdigest()
         return report

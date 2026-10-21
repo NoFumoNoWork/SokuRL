@@ -90,7 +90,7 @@ class ActorBC:
         self.optimizer=torch.optim.SGD(self.parameters,lr=learning_rate,momentum=0.,weight_decay=0.)
         self.updates=0
 
-    def step(self, observations, actions):
+    def step(self, observations, actions, *, acceptable_actions=None):
         if self.coefficient==0:
             return dict(updated=False,nll=None)
         self.model.policy.set_training_mode(True)
@@ -100,7 +100,21 @@ class ActorBC:
         if not self.model.policy.share_features_extractor:
             critic.extend(self.model.policy.vf_features_extractor.parameters())
         before=[p.detach().clone() for p in critic]
-        log_prob=self.model.policy.get_distribution(observations).log_prob(actions)
+        distribution=self.model.policy.get_distribution(observations)
+        if acceptable_actions is None:
+            log_prob=distribution.log_prob(actions)
+        else:
+            if (acceptable_actions.ndim!=2 or len(acceptable_actions)!=len(actions)
+                    or acceptable_actions.dtype!=torch.long
+                    or not (acceptable_actions>=0).any(dim=1).all()
+                    or not (acceptable_actions==actions[:,None]).any(dim=1).all()
+                    or (acceptable_actions>=self.model.action_space.n).any()):
+                raise ValueError('nonempty bounded acceptable-action sets required')
+            logits=distribution.distribution.logits
+            alternatives=logits.gather(1,acceptable_actions.clamp_min(0))
+            log_prob=torch.logsumexp(alternatives.masked_fill(acceptable_actions<0,-torch.inf),dim=1)
+            # Partial credit for near timing, with an exact-target tie breaker.
+            log_prob=(log_prob+distribution.log_prob(actions))*.5
         nll=-log_prob.mean()
         if not torch.isfinite(nll):
             raise RuntimeError('non-finite teacher-executed BC loss')

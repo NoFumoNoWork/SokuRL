@@ -189,7 +189,7 @@ class IntentSourceTeacher(ContinuousSourceTeacher):
         if hasattr(self, 'intent_stack'):
             self.intent_stack.clear()
 
-    def map_entry(self, entry, candidate_keys=None):
+    def map_entry(self, entry, candidate_keys=None, *, strict_program=True):
         helper, args = entry['helper'], entry['arguments']
         if helper=='key_on' and len(args)==1 and args[0] in (4,5,6):
             key=int(args[0])
@@ -223,8 +223,7 @@ class IntentSourceTeacher(ContinuousSourceTeacher):
                 direction=next(d for d,pair in DIRECTIONS.items() if pair==axes)
                 name=f'tap{direction}D'+'ABC'[combo[1]-4]
                 choice=self.by_name[name]
-                source=self.compiler.frames(helper,combo,entry['facing'],entry['is_dir_front'],entry['requested'])
-                if source!=self.compiler.canonical_frames(self.catalog[choice],entry['facing']):
+                if strict_program and self.compiler.frames(helper,combo,entry['facing'],entry['is_dir_front'],entry['requested'])!=self.compiler.canonical_frames(self.catalog[choice],entry['facing']):
                     return None,'INITIAL_KEYS_CHANGE_COMMAND_PROGRAM'
                 return choice,'SOURCE_ENTRY_AND_EXECUTOR_PROGRAM_MATCH'
             pair=next(((d,b) for d,b in (args,args[::-1]) if d in directions and b in (4,5,6,7)),None)
@@ -235,12 +234,11 @@ class IntentSourceTeacher(ContinuousSourceTeacher):
             direction=next(k for k,v in DIRECTIONS.items() if v==(x*entry['facing'],y))
             name=f'tap{direction}'+ 'ABCD'[b-4]
             choice=self.by_name[name]
-            source=self.compiler.frames(helper,(d,b),entry['facing'],entry['is_dir_front'],entry['requested'])
-            if source!=self.compiler.canonical_frames(self.catalog[choice],entry['facing']):
+            if strict_program and self.compiler.frames(helper,(d,b),entry['facing'],entry['is_dir_front'],entry['requested'])!=self.compiler.canonical_frames(self.catalog[choice],entry['facing']):
                 return None,'INITIAL_KEYS_CHANGE_COMMAND_PROGRAM'
             return choice,'SOURCE_ENTRY_AND_EXECUTOR_PROGRAM_MATCH'
         elif helper == 'key_event' and len(args) == 1 and args[0] in (4, 5, 6):
-            if any(entry['requested'][4:]):
+            if strict_program and any(entry['requested'][4:]):
                 return None, 'OTHER_BUTTON_ALREADY_HELD'
             k = entry['requested']
             axes = ((k[3]-k[2])*entry['facing'], k[1]-k[0])
@@ -251,6 +249,7 @@ class IntentSourceTeacher(ContinuousSourceTeacher):
         else:
             return None, 'UNSUPPORTED_HOLD_RAW_OR_COMPOUND_INPUT'
         index = self.by_name[name]
+        if not strict_program:return index,'SOURCE_ENTRY_INTENT_NOT_NATIVE_ACCEPTANCE'
         parameter = None if helper in ('lvr66','lvr44') else int(args[0])
         source = self.compiler.frames(helper, parameter, entry['facing'],
                                       entry['is_dir_front'], entry['requested'])

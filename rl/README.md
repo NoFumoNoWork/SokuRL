@@ -1386,6 +1386,49 @@ not trained or replayed on resume. An online-teacher bundle requires the explici
 
 ### Single-process teacher selfplay with a student observer
 
+For source-level supervision with subframe scheduling, add **`--delayed-intents`**
+to `--teacher-observer`. This is an explicit new 620-action contract:
+`action = original_command_id * 4 + delay`, where the original 155 command IDs
+are unchanged and delay is 0, 1, 2 or 3 native frames. The public command executor
+starts at the selected frame; an existing program continues during the wait,
+otherwise input stays neutral. Reset, segment/facing changes and reaction entry
+cancel a pending trigger. CONTINUE does not restart a command. All 4F rewards and
+actual execution durations still pass through the existing PPO duration buffer.
+
+During teacher selfplay, the original GodActor coroutines remain in control.
+A read-only Lua wrapper records top-level input-helper entries, arguments,
+source lines and frame numbers; coroutine-local nesting avoids labeling the
+`key_event` inside `lvr623` as a second attack. Source intent is mapped directly,
+without requiring its future keys to equal a fresh input template. Native input
+consumption and accepted-action events remain separate evidence, not synonyms
+for an intent. Unknown helpers are masked, never reclassified as neutral.
+
+The student's pre-action observation at `t` is retained while the teacher advances
+through `[t,t+3]`. A helper entered at `t+2` labels `(command, delay=2)` for that
+saved observation. Supervision is released at `t+4`. Future helper entries are
+targets only; no future state/keys are inserted into the student's input. Multiple
+incompatible starts within one decision, unknown plans and incomplete final
+windows remain explicit exclusions. Teacher and student still alternate in ONE
+game process, with BC confined to teacher phases and PPO to student phases.
+The existing four executor-context features track a read-only reference of the
+public command executor using PAST recorded entries and feedback. They are not
+zeroed while teaching CONTINUE, and its generated keys are never sent to TH123.
+This is an input-program tracker, not a second game or a gameplay simulator.
+
+BC gives partial credit to timing within +/-2F for the SAME command, excluding
+delays crossing observed segment/facing/reaction boundaries. Its loss is half
+exact-target NLL plus half acceptable-set NLL, retaining an exact-timing learning
+signal. Logs separately count exact, command-only and timing-tolerant matches.
+This is not proof that every tolerated timing is legal in the original game;
+native acceptance and successful chaining must still be evaluated separately.
+
+Old 155-action checkpoints cannot be loaded silently into the new contract.
+`migrate_delay_student(source, env)` explicitly expands each Actor row into four,
+preserving command probability marginals and all encoder/Critic weights. It
+initializes a NEW optimizer and must save to a new checkpoint. Original files
+remain read-only. Normal new-model training and strict phase-boundary resume use
+the versioned 620-action manifest automatically.
+
 The intended cross-teaching protocol uses `--teacher-observer`, not
 `--student-teacher` (which is a different, student-state-advice experiment).
 Use a training config with `num_envs: 1`. One TH123 instance is shared by both
