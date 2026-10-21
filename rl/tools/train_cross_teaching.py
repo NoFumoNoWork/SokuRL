@@ -88,6 +88,8 @@ def restore_training(manifest,view,device,identity,args):
         raise ValueError('resume game quota already completed')
     if 'online_supervision' in state and not getattr(args,'student_teacher',False):
         raise ValueError('online teacher checkpoint requires explicit --student-teacher')
+    if 'selfplay_observer' in state and not getattr(args,'teacher_observer',False):
+        raise ValueError('selfplay observer checkpoint requires explicit --teacher-observer')
     return model,bc,state
 
 
@@ -140,8 +142,13 @@ def main():
                         help='Explicit resume extension: completed games plus this many new games')
     parser.add_argument('--resume',type=Path)
     parser.add_argument('--student-teacher',action='store_true',help='4F advice on student states; BC after each PPO rollout')
+    parser.add_argument('--teacher-observer',action='store_true',
+                        help='Single process: original selfplay with 4F student predictions/BC, then student PPO')
     parser.add_argument('--bc-epochs-per-rollout',type=int,default=1)
     args=parser.parse_args()
+    if args.teacher_observer and (args.mode!='alternating' or not args.live_teacher_frames
+            or args.student_teacher or args.demonstrations or args.bc_updates):
+        raise ValueError('teacher observer requires live selfplay alternating mode, no advice/demo/update cap')
     if args.additional_student_games is not None and (args.resume is None
             or args.additional_student_games<1 or args.student_games is not None
             or args.mode!='alternating' or not (args.live_teacher_frames or args.student_teacher)):
@@ -158,7 +165,7 @@ def main():
     if args.live_teacher_frames and (args.mode!='alternating' or not 16<=args.live_teacher_frames<=7200
             or args.teacher_episodes_per_cycle<1):
         raise ValueError('bounded live teacher episodes require alternating mode')
-    if not args.student_teacher and args.mode!='ppo' and ((args.demonstrations is None and not args.live_teacher_frames) or args.bc_updates<1):
+    if not args.student_teacher and not args.teacher_observer and args.mode!='ppo' and ((args.demonstrations is None and not args.live_teacher_frames) or args.bc_updates<1):
         raise ValueError('BC modes require actual teacher demonstrations and update quota')
     out=args.output.resolve()
     if out.exists() or not out.is_relative_to(ROOT/'rl/runs'):raise ValueError('new project-local run required')
@@ -168,7 +175,8 @@ def main():
     if obs['control']['decision_frames']!=4 or obs['ordinary_keys']:
         raise ValueError('this entry requires unchanged4F and unclassified-object retention')
     count=int(cfg['num_envs']);ppo=copy.deepcopy(cfg['rl']['ppo'])
-    if count<2 or count%2 or args.decisions_per_cycle%(int(ppo['n_steps'])*count):
+    if ((count!=1 if args.teacher_observer else count<2 or count%2)
+            or args.decisions_per_cycle%(int(ppo['n_steps'])*count)):
         raise ValueError('balanced seats and exact whole PPO rollouts required')
     if (cfg['runtime'].get('fixed_weather')!='clear' or not cfg['runtime'].get('cards_disabled')
             or int(cfg['algorithm']['matchups']['learner']['character'])!=1):
@@ -233,13 +241,19 @@ def main():
             rows=None
             live=None
             if args.live_teacher_frames:
-                live=LiveBCObserver(model,bc,batch_size=args.bc_batch_size,new_rows=args.bc_new_labels,
-                    interval_frames=args.bc_interval_frames,max_updates=args.bc_updates,
-                    attack_fraction=args.bc_attack_fraction,seed=args.seed)
-                if resumed is not None:
-                    live.buffer=resumed['demonstrations']
-                    live.rng.bit_generator.state=resumed['sampler_rng']
-                report['teacher_mode']='LIVE_SELFPLAY_INCREMENTAL_BC_BEFORE_EACH_STUDENT_PPO'
+                if args.teacher_observer:
+                    from soku_rl.rl.selfplay_observer import SelfplayStudentObserver
+                    live=SelfplayStudentObserver(model,bc,batch_size=args.bc_batch_size,out=out)
+                    if resumed is not None and 'selfplay_observer' in resumed:live.restore(resumed['selfplay_observer'])
+                    report['teacher_mode']='SINGLE_PROCESS_SELFPLAY_STUDENT_4F_PREDICTION_INCREMENTAL_BC_THEN_STUDENT_PPO'
+                else:
+                    live=LiveBCObserver(model,bc,batch_size=args.bc_batch_size,new_rows=args.bc_new_labels,
+                        interval_frames=args.bc_interval_frames,max_updates=args.bc_updates,
+                        attack_fraction=args.bc_attack_fraction,seed=args.seed)
+                    if resumed is not None:
+                        live.buffer=resumed['demonstrations']
+                        live.rng.bit_generator.state=resumed['sampler_rng']
+                    report['teacher_mode']='LIVE_SELFPLAY_INCREMENTAL_BC_BEFORE_EACH_STUDENT_PPO'
             elif args.mode!='ppo' and not args.student_teacher:
                 x,y,report['demonstrations']=demonstration_rows(args.demonstrations,package,view.danger_layout,1)
                 teacher_conditions=json.loads((args.demonstrations/'report.json').read_text())['conditions']
@@ -269,7 +283,15 @@ def main():
                         first_update=len(live.updates);attack_before=live.attack_labels
                         teacher_report=collect_episode(cfg,out/f'teacher-{cycle:04d}-{episode:03d}',
                             frames=args.live_teacher_frames,seed=args.seed+100000+cycle*args.teacher_episodes_per_cycle+episode,
-                            package=package,on_label=live,layout=view.danger_layout)
+                            package=package,on_label=live,layout=view.danger_layout,
+                            on_decision=live.predict if args.teacher_observer else None,
+                            session=(raw,interface,backend) if args.teacher_observer else None)
+                        if args.teacher_observer:
+                            live.finish_episode()
+                            # Teacher stepping/reset invalidates the old environment observation,
+                            # not any on-policy rollout: its PPO epochs have already completed.
+                            model._last_obs=None
+                            raw.seed(args.seed+cycle)
                         teacher_report=dict(frames=teacher_report['frames'],complete_episode=teacher_report['complete_episode'],
                             valid_labels=teacher_report['valid_labels'],candidate_labels=teacher_report['candidate_labels'],
                             attack_labels=live.attack_labels-attack_before,updates=live.updates[first_update:],
@@ -277,7 +299,7 @@ def main():
                             wall_seconds=teacher_report['wall_seconds'],policy_before=before,
                             policy_after=parameter_hash(model.policy))
                         if bc.coefficient>0 and len(live.updates)==first_update:
-                            raise RuntimeError('BLOCKED: live selfplay produced no attack-containing BC update')
+                            raise RuntimeError('BLOCKED: live selfplay produced no BC update')
                         teacher_episodes.append(teacher_report)
                 if rows is not None:
                     for _ in range(args.bc_updates):
@@ -306,7 +328,11 @@ def main():
                 state=dict(next_cycle=cycle+1,mode=args.mode,
                     student_games_completed=len(student_callback.episodes),student_games_target=args.student_games,
                     student_episodes=student_callback.episodes,native_frames=view.native_frames.tolist())
-                if live is not None:state.update(demonstrations=live.buffer,sampler_rng=live.rng.bit_generator.state)
+                if live is not None:
+                    if args.teacher_observer:
+                        state['selfplay_observer']=live.state()
+                        report['selfplay_observer']=live.state()
+                    else:state.update(demonstrations=live.buffer,sampler_rng=live.rng.bit_generator.state)
                 if supervisor is not None:state['online_supervision']=supervisor.save_state()
                 save_bundle(out/f'cycle-{cycle:04d}',model,bc,state,identity)
                 if args.student_games is not None and len(student_callback.episodes)>=args.student_games:break

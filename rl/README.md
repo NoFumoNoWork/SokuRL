@@ -1384,6 +1384,43 @@ native/Lua episodes; pending labels from an unfinished rollout are reported but
 not trained or replayed on resume. An online-teacher bundle requires the explicit
 `--student-teacher` flag when restored.
 
+### Single-process teacher selfplay with a student observer
+
+The intended cross-teaching protocol uses `--teacher-observer`, not
+`--student-teacher` (which is a different, student-state-advice experiment).
+Use a training config with `num_envs: 1`. One TH123 instance is shared by both
+phases: the two original Lua teachers control every native frame of selfplay;
+the Marisa student predicts on the pre-input observation every 4F without
+submitting its prediction. Exact executed-command labels are verified later,
+then used for incremental Actor-only BC. Every valid new row is trained once,
+including the last partial batch; no attack quota or four-update limit applies.
+Ambiguous commands, unproven consumption and the unverified ending tail are
+masked, never replaced by neutral actions. Prediction accuracy uses probabilities
+computed before the teacher executed that window, not after the BC update.
+
+```powershell
+.\.venv\python.exe -B rl/run.py train_cross_teaching `
+  --config <single-instance-training.yaml> --observation rl/config/danger_tokens.yaml `
+  --output rl/runs/NEW-selfplay-observer --mode alternating --teacher-observer `
+  --live-teacher-frames 7200 --teacher-episodes-per-cycle 1 `
+  --bc-batch-size 32 --bc-coef .1 --bc-final-coef .1 --bc-learning-rate .001 `
+  --cycles 2 --decisions-per-cycle 4096 --seed 73921
+```
+
+Use the existing reversible Bridge session wrapper when the required Bridge is
+not already deployed. The example does not deploy a DLL. The teacher phase never
+calls `model.learn`; only the following student-vs-original-teacher phase collects
+on-policy PPO data. The process is not duplicated for an observer game. After
+selfplay, the student observation/controller/history is reset before fresh PPO
+collection; no prior rollout is reused after BC. BC shares the Actor/encoder but
+does not update Critic-exclusive heads or PPO Adam state. Selfplay does not count
+toward `--student-games`. Completed-phase bundles retain observer counters and
+the same student's weights/optimizers; live teacher coroutines are not restored.
+`observer-decisions.jsonl`, `observer-labels.jsonl`, `observer-updates.jsonl` and
+each teacher's frame records distinguish predictions, actual consumed inputs,
+delayed validity and updates. Labels still use the conservative existing exact
+command matcher: this is not full coverage of all continuous/charged commands.
+
 To explicitly add a new game budget to a resumed campaign, use
 `--resume <manifest.json> --additional-student-games 100` instead of
 `--student-games`. The target becomes the saved completed-game count plus 100;

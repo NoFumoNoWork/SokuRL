@@ -8,6 +8,7 @@ import pickle
 import time
 import copy
 import os
+from contextlib import nullcontext
 
 import numpy as np
 from omegaconf import OmegaConf
@@ -29,7 +30,7 @@ def state(native,segment):
         action=int(p['act']),hitstop=int(p['hitstop']),frame_flags=int(p['fflags']))
 
 
-def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None):
+def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,on_decision=None,session=None):
     """Original source selfplay; labels arrive after an8F verification delay.
 
     on_label runs while the native game is paused after step acknowledgement.
@@ -59,7 +60,9 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None):
     report['compact']=dict(frames=0,hash_computed=0,payload_bytes=0,overflow_frames=0)
     began=time.perf_counter()
     try:
-        with game_view(cfg,out,'selfplay',seed) as (raw,interface,backend):
+        with (game_view(cfg,out,'selfplay',seed) if session is None else nullcontext(session)) as (raw,interface,backend):
+            if raw.num_envs!=1:raise ValueError('teacher selfplay requires exactly one game instance')
+            raw.seed(seed)
             raw.reset();learning=raw.env
             builders=[DangerBuilder(layout) for _ in (0,1)]
             observations=raw.observations[0]
@@ -84,6 +87,9 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None):
                     features.append(builders[seat].build(observations[AGENTS[seat]][:PUBLIC_FEATURES],n,
                         segment=segment,control=(0,0,0,0)) if f%4==0 else None)
                 report['seconds']['observation']+=time.perf_counter()-observed_at
+                if f%4==0 and on_decision is not None:
+                    for seat in (0,1):
+                        on_decision(dict(frame=f,seat=seat,character=characters[seat]),features[seat])
                 queried_at=time.perf_counter()
                 proposed=[actor.act(observations[a]).command for actor,a in zip(actors,AGENTS)]
                 report['seconds']['teacher_query']+=time.perf_counter()-queried_at
