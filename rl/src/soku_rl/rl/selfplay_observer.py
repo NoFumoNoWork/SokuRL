@@ -8,9 +8,10 @@ import torch
 
 
 class SelfplayStudentObserver:
-    """No input/step interface. Delayed verified labels train every row once."""
-    def __init__(self,model,bc,*,batch_size=32,character=1,out=None,delays=1,tolerance=2):
-        if type(batch_size) is not int or batch_size<1:raise ValueError('positive BC batch required')
+    """No game control. Each valid aligned label immediately updates the Actor."""
+    def __init__(self,model,bc,*,batch_size=1,character=1,out=None,delays=1,tolerance=2):
+        if type(batch_size) is not int or batch_size!=1:
+            raise ValueError('selfplay observer requires batch_size=1: one update per valid prediction')
         self.model,self.bc,self.batch_size,self.character=model,bc,batch_size,character
         if delays not in (1,4) or tolerance not in (0,1,2):raise ValueError('versioned delay/tolerance required')
         self.delays,self.tolerance=delays,tolerance
@@ -36,6 +37,7 @@ class SelfplayStudentObserver:
 
     def predict(self,context,observation):
         if context['character']!=self.character:return
+        if self.queue:raise RuntimeError('previous valid prediction must update before the next prediction')
         self._guard();frame=context['frame'];key=(context['seat'],frame)
         if frame%4 or key in self.pending or key in self.resolved:raise ValueError('unique 4F pre-action decision required')
         values=np.array(observation,dtype=np.float32,copy=True)
@@ -67,6 +69,7 @@ class SelfplayStudentObserver:
             action=label['action']
             if type(action) is not int or not 0<=action<len(probabilities):raise ValueError('invalid executed command')
             self.counts['valid_labels']+=1;self.counts['correct']+=int(prediction==action)
+            self.counts['per_label_valid_labels']+=1
             row['prediction_nll']=-float(np.log(max(float(probabilities[action]),1e-30)))
             entry=self.catalog[action//self.delays]
             self.counts['command_correct']+=int(prediction//self.delays==action//self.delays)
@@ -75,13 +78,14 @@ class SelfplayStudentObserver:
                 and prediction%self.delays in label.get('allowed_delays',range(self.delays)))
             attack=entry['kind'] in ('source','hold','source_hold') and entry['name'][-1] in 'ABC'
             self.attack_labels+=int(attack);self.queue.append((values,action,label.copy()))
-            if len(self.queue)>=self.batch_size:self._flush()
+            self._flush()
         else:self.counts['invalid:'+label['reason']]+=1
         self._write('observer-labels.jsonl',row)
 
     def _flush(self):
         if not self.queue:return
         self._guard();rows=self.queue
+        if len(rows)!=1:raise RuntimeError('per-prediction BC must never accumulate a mini-batch')
         x=torch.as_tensor(np.stack([r[0] for r in rows]),device=self.model.device)
         y=torch.as_tensor([r[1] for r in rows],device=self.model.device,dtype=torch.long)
         if self.delays==4:
@@ -95,6 +99,8 @@ class SelfplayStudentObserver:
         else:result=self.bc.step(x,y)
         result.update(sample_presentations=len(rows),label_frames=[r[2]['frame'] for r in rows],
             teacher_only=True,episode=self.serial,available_frame=max(r[2]['available_frame'] for r in rows))
+        self.counts['per_label_optimizer_updates']+=int(result['updated'])
+        self.counts['per_label_zero_coefficient_skips']+=int(not result['updated'])
         self.updates.append(result);self.counts['sample_presentations']+=len(rows)
         self.queue=[];self._guard();self._write('observer-updates.jsonl',result)
 
@@ -109,7 +115,7 @@ class SelfplayStudentObserver:
     def state(self):
         if self.pending or self.queue:raise ValueError('observer checkpoint requires completed teacher phase')
         return dict(counts=dict(self.counts),episode=self.serial,attack_labels=self.attack_labels,
-                    delays=self.delays,tolerance=self.tolerance)
+                    delays=self.delays,tolerance=self.tolerance,update_cadence='each_valid_label',batch_size=1)
 
     def restore(self,state):
         if state.get('delays',1)!=self.delays or state.get('tolerance',2)!=self.tolerance:

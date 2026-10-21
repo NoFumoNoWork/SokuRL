@@ -127,10 +127,10 @@ def main():
     parser.add_argument('--decisions-per-cycle',required=True,type=int)
     parser.add_argument('--cycles',required=True,type=int)
     parser.add_argument('--bc-updates',type=int,default=0)
-    parser.add_argument('--bc-batch-size',type=int,default=64)
+    parser.add_argument('--bc-batch-size',type=int,default=None)
     parser.add_argument('--bc-learning-rate',type=float,default=.001)
     parser.add_argument('--bc-coef',type=float,default=.1)
-    parser.add_argument('--bc-final-coef',type=float,default=0.)
+    parser.add_argument('--bc-final-coef',type=float,default=None)
     parser.add_argument('--live-teacher-frames',type=int,default=0)
     parser.add_argument('--teacher-episodes-per-cycle',type=int,default=1)
     parser.add_argument('--bc-new-labels',type=int,default=32)
@@ -147,6 +147,10 @@ def main():
     parser.add_argument('--delayed-intents',action='store_true',help='Source-entry labels and620command/delay actions')
     parser.add_argument('--bc-epochs-per-rollout',type=int,default=1)
     args=parser.parse_args()
+    if args.bc_batch_size is None:args.bc_batch_size=1 if args.teacher_observer else 64
+    if args.bc_final_coef is None:args.bc_final_coef=args.bc_coef if args.teacher_observer else 0.
+    if args.teacher_observer and args.bc_batch_size!=1:
+        raise ValueError('teacher observer updates each valid prediction; --bc-batch-size must be1')
     if args.delayed_intents and not args.teacher_observer:raise ValueError('delayed intents require teacher selfplay observer')
     if args.teacher_observer and (args.mode!='alternating' or not args.live_teacher_frames
             or args.student_teacher or args.demonstrations or args.bc_updates):
@@ -291,6 +295,8 @@ def main():
                     for episode in range(args.teacher_episodes_per_cycle):
                         live.begin_episode();before=parameter_hash(model.policy)
                         first_update=len(live.updates);attack_before=live.attack_labels
+                        labels_before=live.valid_labels
+                        predictions_before=live.counts['predictions'] if args.teacher_observer else None
                         teacher_report=collect_episode(cfg,out/f'teacher-{cycle:04d}-{episode:03d}',
                             frames=args.live_teacher_frames,seed=args.seed+100000+cycle*args.teacher_episodes_per_cycle+episode,
                             package=package,on_label=live,layout=view.danger_layout,
@@ -304,13 +310,21 @@ def main():
                             model._last_obs=None
                             raw.seed(args.seed+cycle)
                         teacher_report=dict(frames=teacher_report['frames'],complete_episode=teacher_report['complete_episode'],
-                            valid_labels=teacher_report['valid_labels'],candidate_labels=teacher_report['candidate_labels'],
+                            valid_labels=live.valid_labels-labels_before,
+                            collected_valid_labels_all_seats=teacher_report['valid_labels'],
+                            candidate_labels=teacher_report['candidate_labels'],
                             attack_labels=live.attack_labels-attack_before,updates=live.updates[first_update:],
+                            bc_optimizer_updates=sum(int(u['updated']) for u in live.updates[first_update:]),
                             label_callback_seconds=teacher_report['label_callback_seconds'],
                             wall_seconds=teacher_report['wall_seconds'],policy_before=before,
                             policy_after=parameter_hash(model.policy))
                         if bc.coefficient>0 and len(live.updates)==first_update:
                             raise RuntimeError('BLOCKED: live selfplay produced no BC update')
+                        if args.teacher_observer:
+                            teacher_report.update(student_predictions=live.counts['predictions']-predictions_before,
+                                                  bc_update_cadence='each_valid_label')
+                            if bc.coefficient>0 and teacher_report['bc_optimizer_updates']!=teacher_report['valid_labels']:
+                                raise RuntimeError('BLOCKED: valid learner predictions and BC optimizer steps differ')
                         teacher_episodes.append(teacher_report)
                 if rows is not None:
                     for _ in range(args.bc_updates):

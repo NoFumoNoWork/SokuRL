@@ -1386,6 +1386,19 @@ not trained or replayed on resume. An online-teacher bundle requires the explici
 
 ### Single-process teacher selfplay with a student observer
 
+**Teacher observation uses one optimizer step per valid prediction, immediately
+when its aligned label arrives.** Its BC batch size is fixed at1; larger values
+are rejected, not silently accumulated. At4F decisions, the label for obs_t arrives
+at t+4 and updates the Actor BEFORE the next prediction. Invalid labels remain
+masked. Thus775valid labels produce775BCoptimizersteps when the configured BC
+coefficient is positive, not25steps of32samples. A zero coefficient is an explicit
+disabled-update case and is logged separately. The teacher-observer CLI defaults
+to constant `bc_coef` (no implicit decay to zero); explicit schedules remain
+available. This changes update intensity, not game inputs, actions or PPO rewards.
+Teacher-phase summaries count `valid_labels` for the learner character only and
+record `bc_optimizer_updates` separately; `collected_valid_labels_all_seats` is
+the collector's two-character total, not the learner's training-sample count.
+
 For source-level supervision with subframe scheduling, add **`--delayed-intents`**
 to `--teacher-observer`. This is an explicit new 620-action contract:
 `action = original_command_id * 4 + delay`, where the original 155 command IDs
@@ -1435,8 +1448,8 @@ Use a training config with `num_envs: 1`. One TH123 instance is shared by both
 phases: the two original Lua teachers control every native frame of selfplay;
 the Marisa student predicts on the pre-input observation every 4F without
 submitting its prediction. Exact executed-command labels are verified later,
-then used for incremental Actor-only BC. Every valid new row is trained once,
-including the last partial batch; no attack quota or four-update limit applies.
+then immediately used for its own Actor-only BC optimizer step. There is no
+mini-batch accumulation, attack quota or four-update limit.
 Ambiguous commands, unproven consumption and the unverified ending tail are
 masked, never replaced by neutral actions. Prediction accuracy uses probabilities
 computed before the teacher executed that window, not after the BC update.
@@ -1446,7 +1459,7 @@ computed before the teacher executed that window, not after the BC update.
   --config <single-instance-training.yaml> --observation rl/config/danger_tokens.yaml `
   --output rl/runs/NEW-selfplay-observer --mode alternating --teacher-observer `
   --live-teacher-frames 7200 --teacher-episodes-per-cycle 1 `
-  --bc-batch-size 32 --bc-coef .1 --bc-final-coef .1 --bc-learning-rate .001 `
+  --bc-batch-size 1 --bc-coef .1 --bc-final-coef .1 --bc-learning-rate .001 `
   --cycles 2 --decisions-per-cycle 4096 --seed 73921
 ```
 
