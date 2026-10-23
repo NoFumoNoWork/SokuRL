@@ -4,6 +4,27 @@ Policy observations/history, rewards, opponents, training and evaluation over
 the original-engine SokuRL Platform. RL uses sokurl_platform; it does not contain
 another game engine, private memory reader or copy of the native scheduler.
 
+## Command Console
+
+From the prepared workspace root, run `./rl/tools/command_panel.ps1` in PowerShell.
+The standalone panel lists existing `th123.exe` processes. Refresh the list and
+attach read-only to view the existing Bridge state. It does not launch a game,
+deploy a DLL, change game files or close the selected game. A compatible
+SokuRLBridge must already be loaded; there is no automatic injection fallback.
+
+`Take frame control` requires explicit confirmation and enabled native input
+counters. The current input console controls Marisa P1 versus neutral Reimu P2.
+It uses the reviewed source command recipes and Platform's frame-driven player.
+An unfinished input program cannot be overwritten; held inputs have an explicit
+release button. Input-program completion is not proof of native move acceptance.
+Detach/close releases held inputs and restores the prior Run/Pause state without
+terminating the game. Do not take control of an active training worker.
+
+The left input history records verified consumed keys during frame control;
+read-only mode does not drain the native event stream or invent input history.
+Logs go to a fresh `rl/runs/command-panel-*` directory. `-Smoke` performs a short
+disconnected UI check without starting or attaching to a game.
+
 ## Experimental Source-Intent Commands
 
 The opt-in `smoke_command_intents` entry checks a separate command policy over
