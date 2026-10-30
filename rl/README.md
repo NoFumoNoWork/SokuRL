@@ -4,6 +4,107 @@ Policy observations/history, rewards, opponents, training and evaluation over
 the original-engine SokuRL Platform. RL uses sokurl_platform; it does not contain
 another game engine, private memory reader or copy of the native scheduler.
 
+## Current Status And Entry Points
+
+This section reports the reviewed local working copy, including uncommitted
+training tools. This documentation-only commit does not publish that complete
+implementation or its external datasets; a checkout of this commit alone is not
+a reproducible training release. The CLI examples below require that working copy.
+
+The latest reviewed experiment uses a 1481-dimensional observation, a shared
+LSTM-256 PPO policy, 63 character-masked command actions and a decision every
+4 native frames. Attack programs keep exclusive executor ownership; movement
+can be interrupted. The original 90-action/1F policies and older BC variants
+remain separate contracts. Checkpoints are not interchangeable across them.
+
+The completed pipeline is original-Lua mirror games -> native settlement and
+execution labels -> causal feature export -> recorded-state BC -> student-only
+PPO with a recorded guard-BC anchor. The corpus split is 569 training games,
+74 validation games and 77 sealed test games. The sealed split was not used for
+model selection in this campaign. Recurrent histories preserve episode boundaries.
+A validated complete PPO stage can be continued with its policy, Adam state,
+guard optimizer and counters; this is not arbitrary mid-stage/native-state recovery.
+
+### Latest Reviewed Results
+
+The bounded campaign stopped at 200 cumulative student training games (32+68+100).
+No 500-game stage was started. Training/restore checks passed, but stronger combat
+performance has not been established. Each checkpoint below uses the same eight
+world seeds and both seats: 16 frozen evaluation games, all zero wins.
+
+| Checkpoint | HP damage/game | Fixed-history hit-followup accuracy | Guard accuracy |
+| --- | ---: | ---: | ---: |
+| Protected BC | 2149.125 | 82.28% | 79.98% |
+| PPO32 | 3460.000 | 82.58% | 82.36% |
+| PPO100 | 3205.813 | 79.57% | 83.09% |
+| PPO200 | 2734.500 | 52.57% | 83.31% |
+
+Accuracy is measured on identical causal validation histories, not on the
+checkpoints' different self-generated battles. Combat damage confidence intervals
+remain wide; PPO32 is the best observed mean, not a proven superior policy.
+Selective attack/followup retention loss is supported. Observation insufficiency
+and poor opportunity creation have not been isolated as causes. No residual/KL
+retention change or further training has been launched.
+
+Original BC and reviewed PPO checkpoints have hash-verified, read-only local
+copies. Models, datasets and detailed reports are external/local resources, not
+included in the RL branch. Same-drive copies are not off-device backups.
+
+### Use And Review
+
+- [Installation](#install-beside-platform): place this module beside Platform.
+- [Configuration and validation](#configure-and-validate): prepare dependencies
+  and use the reversible deployment workflow before any native execution.
+- [Checkpoint recordings](#record-and-watch-checkpoint-battles): inspect battles.
+- `train_hit_guard`: recorded branch BC and bounded student PPO stages.
+- `review_guard_stage`: fixed causal validation and saved paired evaluation review.
+- `audit_guard_context`: offline analysis of previously recorded actual PPO
+  observations, actions and public events; it performs no policy updates.
+
+Run these commands from a prepared workspace to inspect their actual arguments:
+
+```powershell
+.\.venv\python.exe -B rl/run.py train_hit_guard --help
+.\.venv\python.exe -B rl/run.py review_guard_stage --help
+.\.venv\python.exe -B rl/run.py audit_guard_context --help
+```
+
+The current review tools expect the hash-verified local feature/label corpus and
+protected model provenance. A fresh source checkout does not include those files.
+Use a new output directory for every execution; do not overwrite an old run.
+
+### Evidence And Limits
+
+In an existing local workspace, start with
+`rl/runs/recent-results-docs-20261030/index.json` and `summary.txt`. The authoritative
+200-game decision and analysis are in `rl/runs/ppo200-gate-20261029/`; recorded-state
+analysis is in `rl/runs/ppo200-context-20261029/`. These paths are local evidence,
+not downloadable assets bundled with the source branch.
+
+Native HP and Hit-count Combo ledgers were reconciled. Some projectile source
+links remain `CREATOR_CANDIDATE`: in the audited 100-game stage they cover
+21.13% of damaging-hit HP. Do not promote those root joins into verified
+independent-attack or exact per-technique damage attribution. The campaign's
+HP/terminal reward does not use the disabled Combo/CH technical bonuses.
+Unmatched commands do not prove rejection; action-state hints are not a complete
+FREE/CANCEL legality table.
+
+Existing two-instance Reset validation measured 36-40ms warm resets after an
+initial 5.516s startup. This is a historical bounded test, not a guarantee for all
+roles, replay modes or reset providers. Warm Reset, initial startup and branch
+restoration are different operations; their timings do not imply the same speedup
+for an entire training game. Training and feature-export modes can use different
+initialization paths; native replay exports retain their own consistency checks.
+
+## Historical And Experimental Profiles
+
+The sections below preserve earlier interfaces and reproduction notes. They are
+not the current campaign schedule or permission to restart old collection/training.
+In particular, the old capped state-pool pilot and Lua-helper decision collector
+are separate from the latest settled-contact/actual-execution training labels.
+Use each profile's explicit configuration and checkpoint contract; do not combine
+old defaults with the current 1481/63 recurrent models.
+
 ## Command Console
 
 From the prepared workspace root, run `./rl/tools/command_panel.ps1` in PowerShell.
