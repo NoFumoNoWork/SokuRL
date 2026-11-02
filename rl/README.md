@@ -4,7 +4,104 @@ Policy observations/history, rewards, opponents, training and evaluation over
 the original-engine SokuRL Platform. RL uses sokurl_platform; it does not contain
 another game engine, private memory reader or copy of the native scheduler.
 
-## Current Status And Entry Points
+## Position-History BC Experiments (2026-11-02)
+
+This WIP snapshot preserves the position-history adapters, preparation tools,
+training drivers and focused tests. The drivers also import local training
+dependencies such as `train_hit_guard`, `recurrent_action63`, `combat_branch_bc`
+and `settlement_labels` that are not all published in this Git tree. A clean
+checkout of this snapshot is therefore not a complete training release.
+Models, source recordings, feature stores and run reports remain external assets.
+
+Two experiments start independently from the same protected BC2100 weights:
+
+| Variant | Actor observation | Position branch | Connection |
+| --- | ---: | --- | --- |
+| Before LSTM | 1511 = 1481 + 30 | MLP 30 -> 64 -> 128 | Add to spatial features before Actor LSTM-256 |
+| Actor residual | 1506 = 1481 + 25 | MLP 25 -> 64 -> 128 | Add after Actor MLP-128, before the 63-action head |
+
+The first variant uses positions at 0, -6, -12, -24, -36 and -60 native frames.
+Each sample contains both players' x/y coordinates and one validity bit per time:
+24 coordinates plus 6 bits. The Actor residual uses only the five past times:
+20 coordinates plus 5 bits. Its new branch does not receive current coordinates;
+existing current-state features and the original BC residual remain unchanged.
+Both encoders use two Linear layers with GELU between them and a zero-initialized
+output layer. Their initial action probabilities match the source policy.
+
+Positions come from the existing verified all-frame feature export. The adapter
+rejoins all four 4F phases and both seats, checks frame/seat alignment, normalizes
+coordinates by 1280 and preserves the original label masks and sequence order.
+Missing history at the beginning of a bout has zero values and explicit validity
+bits. History never crosses a bout boundary or reads future frames. These two
+experiments differ in connection location and inclusion of current positions;
+their comparison cannot isolate connection location alone.
+
+The shared training protocol uses 569 training recordings, 74 fixed validation
+recordings and 16 fixed training probes. The 77 sealed recordings are not used.
+Pass one trains only the new history encoder; pass two also trains the original
+Actor LSTM and policy head. The spatial encoder, original current-state residual
+and Critic remain frozen. A fresh SGD optimizer uses learning rates 0.003 for the
+history branch and 0.0001 for the Actor, with the existing gradient norm cap 0.5.
+The original trusted target-set BC losses for general choices, hit followups and
+blocked-string anchors are retained. No value targets or new waiting labels are
+added.
+
+Both runs complete two passes without validation early stopping or a minimum
+improvement threshold. Scheduled validation selects the checkpoint with the
+lowest actual macro NLL across the three supervision groups; the final checkpoint
+is also retained. This does not add weight decay, Dropout or another loss.
+An earlier 100-recording attempt stopped during history-only warmup and selected
+the unchanged initialization. Its outputs are preserved separately.
+
+With the required local dependency and dataset artifacts prepared, the root
+entry points are:
+
+```powershell
+.\.venv\python.exe -B rl/run.py prepare_position_history `
+  --output rl/runs/position-history-bc-prep-20261102/data
+
+.\.venv\python.exe -B rl/run.py train_position_history_bc `
+  --output rl/runs/history-control-example `
+  --history-learning-rate 0.003 --complete-warmup --no-early-stopping
+
+.\.venv\python.exe -B rl/run.py train_position_actor_residual_bc `
+  --output rl/runs/history-actor-residual-example `
+  --history-learning-rate 0.003 --complete-warmup --no-early-stopping
+```
+
+Output directories must be new. The current preparation/data/source paths are
+explicit local constants in these WIP tools; an arbitrary dataset cannot be
+substituted by changing only `--output`. Add `--smoke` for a one-training-recording,
+one-validation-recording check. Focused tests also require the protected source
+checkpoint and the recorded observation fixture in their documented local paths.
+
+Checkpoints use separate `position_history_actor_bc1511_v1` and
+`position_actor_past_residual_bc1506_v1` contracts. They save Actor weights, SGD
+state, source hashes and progress. They cannot be loaded as legacy 1481D PPO
+checkpoints. Mid-run restart and live history-enabled PPO deployment remain
+unverified; do not silently substitute another model or zero-fill live history.
+
+At the recorded in-progress snapshot, the control had processed 1114 of 1138
+recordings and the Actor residual 662 of 1138. Their best validation macro NLLs
+were 0.85315 and 0.85822, from the common initial 0.88479; overall accuracy was
+72.60% and 72.84%, from 72.34%. The unequal progress prevents a final ranking.
+CPU/CUDA identity, gradient, frozen-parameter and save/restore checks passed;
+each adapter also passed a real one-recording, 102-update smoke. Neither new
+variant has a completed native combat comparison, so these metrics do not
+establish stronger play.
+
+For context, the completed scalar-gate pilot kept the old state residual frozen.
+Its C50 + 50-game result was 4033.75 damage/game versus 4055.25 for the historical
+C100 on the same eight evaluation games, with zero wins for both. The gate stayed
+near one. That supports comparable small-sample performance, not a learned-gate
+advantage. The position-history experiments above address a different question.
+
+Local evidence: `rl/runs/position-history-bc-retry-20261102/`,
+`rl/runs/position-actor-residual-bc-20261102/`, and
+`rl/runs/residual-gate-20261101/C50-gate50/`.
+
+
+## Earlier Reviewed Baseline (2026-10-30)
 
 This section reports the reviewed local working copy, including uncommitted
 training tools. This documentation-only commit does not publish that complete
