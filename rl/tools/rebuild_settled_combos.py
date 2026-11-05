@@ -28,7 +28,7 @@ ASSETS = [
     ('platform/native/SokuRLBridge/CombatCapture.cpp', 'Existing damage-point and post-resolver capture', (96, 167)),
     ('platform/src/sokurl_platform/combat_capture.py', 'Existing named-field event decoder', (92, 100)),
     ('rl/src/soku_rl/env/input_lineage.py', 'Old generated native_combo_id, comparison only', (144, 177)),
-    ('SokuSim/refs/TagSoku/src/main.cpp', 'Mod-specific counter use, NOT original engine implementation', (1180, 1197)),
+    ('third_party/TagSoku/src/main.cpp', 'Mod-specific counter use, NOT original engine implementation', (1180, 1197)),
 ]
 
 
@@ -290,7 +290,7 @@ def main():
         code_evidence.append(dict(path=str(path.relative_to(ROOT)), sha256=sha(path)))
     refs = {}
     for key, repo in [('RL', ROOT), ('SokuLib', ROOT / 'third_party/SokuMods/SokuLib'),
-                      ('TagSoku', ROOT / 'SokuSim/refs/TagSoku')]:
+                      ('TagSoku', ROOT / 'third_party/TagSoku')]:
         refs[key] = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
     started = time.perf_counter()
     tasks = [(g, args.dataset.resolve().parent, output) for g in games]
