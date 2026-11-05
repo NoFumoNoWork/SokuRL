@@ -58,3 +58,9 @@ AGENTS_*.md
 .vscode/
 .DS_Store
 Thumbs.db
+
+/platform/runs/
+
+/platform/reports/
+
+/platform/docs/

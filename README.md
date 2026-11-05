@@ -17,6 +17,24 @@ separate; legacy `platform` and `RL` branches are retained as historical source
 lines. Current integrated development is on `codex/unified-platform-rl`.
 Game installations, datasets, weights and local evidence do not belong in Git.
 
+## Platform Layout
+
+| Path | Purpose |
+| --- | --- |
+| `platform/src/sokurl_platform/` | Canonical Python SDK implementation |
+| `platform/native/` | Win32 Bridge and optional x64 HostBench source |
+| `platform/tools/` | Compatibility CLI/import facades and deployment helper |
+| `platform/scripts/` | Existing build/bootstrap/verification entries |
+| `platform/config/`, `patches/`, `scenarios/` | Runtime contracts and reusable setup |
+| `platform/tests/` | Offline tests and small self-contained fixtures |
+| `platform/build/` | Local CMake workspaces and retained DLLs; not source |
+| `platform/runs/`, `logs/`, `reports/` | Local diagnostic evidence and collection metadata |
+
+The current Bridge is `platform/build/bridge/Release/SokuRLBridge.dll`.
+Generated outputs, private games and local documents are excluded from Git.
+Historical replay-selection metadata stays at the paths used by its audit tools;
+cleanup does not move runtime dependencies or introduce directory links.
+
 ## Requirements
 
 - Windows and a legally supplied TH123 1.10a installation.
