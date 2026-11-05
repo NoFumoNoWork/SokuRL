@@ -13,30 +13,30 @@ from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from soku_rl.env.observation.danger_field import DangerConfig,ObservedMotion,attack_coverage
 from soku_rl.env.observation.animation import frame_width,HISTORY_OFFSETS
 from soku_rl.env.observation.shared_native import PUBLIC_FEATURES, _validate_alignment
-
-SCHEMA='danger_patch_tokens_v1'
-NUMERIC=('x','y','xspeed','yspeed','hp','rei','rmax','rei_stop','hitstop','timestop',
-         'rate','combo','dam','limit','speed_power','attack_power','defense_power','air','win_count','obj_n')
-CATEGORIES=('char','act','act_block','frame')
-ARRAYS=(('cards',10),('skills',16),('special',28))
-FIGHTER_WIDTH=len(NUMERIC)+len(CATEGORIES)+64+sum(n for _,n in ARRAYS)
-SPECIAL_WIDTH=14
-HISTORY_WIDTH=8*29+64
+from soku_rl.rl.combat_context import STATE_NAMES, combat_state_features
+from soku_rl.rl.danger_contract import (SCHEMA, NUMERIC, CATEGORIES, ARRAYS,
+                                        FIGHTER_WIDTH, SPECIAL_WIDTH, HISTORY_WIDTH)
 
 
 @dataclass(frozen=True)
 class DangerLayout:
     special_slots: int = 16
     config: DangerConfig = field(default_factory=DangerConfig)
+    combat_state: bool = False
+    current_only: bool = False
 
     def __post_init__(self):
-        if type(self.special_slots) is not int or not 1<=self.special_slots<=1024:raise ValueError('explicit special-object capacity')
+        if type(self.combat_state) is not bool:raise ValueError('explicit combat-state opt-in required')
+        if type(self.current_only) is not bool:raise ValueError('explicit current-only opt-in required')
+        if self.current_only and (self.special_slots!=0 or not self.combat_state):
+            raise ValueError('current-only requires zero object slots and explicit combat state')
+        if type(self.special_slots) is not int or not (0 if self.current_only else 1)<=self.special_slots<=1024:raise ValueError('explicit special-object capacity')
         if self.config.rows%4 or self.config.columns%4:raise ValueError('4x4 spatial patches required')
 
     @property
     def map_width(self):return len(self.config.horizons)*self.config.rows*self.config.columns
     @property
-    def context_width(self):return HISTORY_WIDTH+2*FIGHTER_WIDTH+7+4+4
+    def context_width(self):return (8 if self.current_only else HISTORY_WIDTH)+2*FIGHTER_WIDTH+7+4+4+(len(STATE_NAMES) if self.combat_state else 0)
     @property
     def width(self):return self.context_width+2*self.special_slots*SPECIAL_WIDTH+self.map_width
 
@@ -85,7 +85,9 @@ class DangerBuilder:
         if native.world['frame']!=frame:raise ValueError('integer frame required')
         motion=self.motion.update(native.players,frame,segment)
         old=public[:8*frame_width(16,True)].reshape(8,-1)
-        history=np.concatenate([np.concatenate((r[:20],r[180:185],r[185:189])) for r in old]+[public[-64:]])
+        history=(finite_float32([p['dir'] for p in native.players]+old[-1,7:10].tolist()+old[-1,17:20].tolist())
+                 if self.layout.current_only else
+                 np.concatenate([np.concatenate((r[:20],r[180:185],r[185:189])) for r in old]+[public[-64:]]))
         own=native.players[0];boxes=[];velocities=[];special=[];unknown=0;total=0
         for seat,p in enumerate(native.players):
             if p['obj_n']!=len(p['objects']):raise ValueError('incomplete native object view')
@@ -96,7 +98,7 @@ class DangerBuilder:
                 if seat==1:
                     total+=len(geometry);unknown+=int(bool(geometry) and not known)
                     boxes.extend(geometry);velocities.extend([velocity]*len(geometry))
-                if (int(p['char']),int(obj['act'])) not in self.ordinary:
+                if not self.layout.current_only and (int(p['char']),int(obj['act'])) not in self.ordinary:
                     retained.append(finite_float32((1,seat,obj['x'],obj['y'],*velocity.astype(np.float32),int(known),
                         obj['act'],obj['act_block'],obj['frame'],obj['hitstop'],len(geometry),
                         max((abs(b[2]-b[0]) for b in geometry),default=0),
@@ -122,6 +124,8 @@ class DangerBuilder:
         control=np.asarray(control,np.float32)
         if not np.isfinite(control).all():raise ValueError('non-finite executor context')
         context=np.concatenate((history,*[fighter_vector(p) for p in native.players],world,control,status))
+        if self.layout.combat_state:
+            context=np.concatenate((context,combat_state_features(native.players,control)))
         out=np.concatenate((context,np.asarray(special).reshape(-1),risk.reshape(-1))).astype(np.float32)
         if out.shape!=(self.layout.width,) or not np.isfinite(out).all():raise ValueError('compact schema assembly error')
         return out
@@ -129,8 +133,8 @@ class DangerBuilder:
 
 class DangerTokenFeatures(BaseFeaturesExtractor):
     """4x4 patches span all time channels; no map CNN or single map summary."""
-    def __init__(self,observation_space,special_slots=16,width=64,heads=4,features_dim=128,danger=None):
-        self.layout=DangerLayout(special_slots,DangerConfig(**danger) if danger is not None else DangerConfig())
+    def __init__(self,observation_space,special_slots=16,width=64,heads=4,features_dim=128,danger=None,combat_state=False,current_only=False):
+        self.layout=DangerLayout(special_slots,DangerConfig(**danger) if danger is not None else DangerConfig(),combat_state,current_only)
         if observation_space.shape!=(self.layout.width,) or width%heads:raise ValueError('explicit danger-token checkpoint contract')
         super().__init__(observation_space,features_dim)
         self.context=nn.Sequential(nn.Linear(self.layout.context_width,width),nn.LayerNorm(width),nn.GELU())
@@ -145,11 +149,16 @@ class DangerTokenFeatures(BaseFeaturesExtractor):
         self.spatial=nn.TransformerEncoder(layer,2,enable_nested_tensor=False)
         self.output=nn.Sequential(nn.Linear(width,features_dim),nn.Tanh())
         scale=np.ones(self.layout.context_width,np.float32)
-        start=HISTORY_WIDTH
+        start=8 if current_only else HISTORY_WIDTH
         for seat in (0,1):
             at=start+seat*FIGHTER_WIDTH
             scale[at:at+len(NUMERIC)]=np.asarray([1280,1280,20,20,10000,5000,5000,120,60,60,100,20,10000,100,1,1,1,1,2,64])
             scale[at+len(NUMERIC):at+len(NUMERIC)+len(CATEGORIES)]=[19,2048,256,7200]
+        if current_only:
+            scale[:8]=[1,1,256,256,7200,256,256,7200]
+            world=start+2*FIGHTER_WIDTH
+            scale[world:world+7]=[7200,7200,20,20,1000,20,20]
+            scale[world+11:world+15]=[1024,128,128,128]
         self.register_buffer('context_scale',torch.from_numpy(scale),persistent=False)
         self.register_buffer('special_scale',torch.tensor([1,1,1280,1280,20,20,1,2048,256,7200,60,16,1280,1280]),persistent=False)
 
@@ -157,8 +166,9 @@ class DangerTokenFeatures(BaseFeaturesExtractor):
         if observations.shape[-1]!=self.layout.width:raise ValueError('danger-token input width mismatch')
         n=len(observations);a=self.layout.context_width;b=a+2*self.layout.special_slots*SPECIAL_WIDTH
         context=self.context(observations[:,:a]/self.context_scale)[:,None]+self.roles.weight[0]
-        fighter=observations[:,HISTORY_WIDTH:HISTORY_WIDTH+2*FIGHTER_WIDTH].reshape(n,2,FIGHTER_WIDTH)
-        fighter_scale=self.context_scale[HISTORY_WIDTH:HISTORY_WIDTH+2*FIGHTER_WIDTH].reshape(2,FIGHTER_WIDTH)
+        start=8 if self.layout.current_only else HISTORY_WIDTH
+        fighter=observations[:,start:start+2*FIGHTER_WIDTH].reshape(n,2,FIGHTER_WIDTH)
+        fighter_scale=self.context_scale[start:start+2*FIGHTER_WIDTH].reshape(2,FIGHTER_WIDTH)
         fighter=self.fighter(fighter/fighter_scale)+self.roles.weight[3:5]
         special=observations[:,a:b].reshape(n,2*self.layout.special_slots,SPECIAL_WIDTH)
         config=self.layout.config

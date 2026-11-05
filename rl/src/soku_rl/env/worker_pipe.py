@@ -53,3 +53,10 @@ class WorkerBackend(WorkerConnection):
 
     def step(self, actions):
         return self.request("step", actions)
+
+    def save_branch(self,slot):
+        return self.request('save_branch',slot)
+
+    def restore_branch(self,slot):
+        return self.request('restore_branch',slot)
+

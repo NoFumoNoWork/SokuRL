@@ -1,0 +1,20 @@
+schema: danger_combat_context_v1
+combat_state: true
+special_slots: 64
+ordinary_keys: []
+danger:
+  rows: 16
+  columns: 24
+  horizons: [0, 4, 8]
+  x_extent: [-640, 640]
+  y_extent: [-240, 720]
+  halo: 24
+  swept: true
+features:
+  width: 64
+  heads: 4
+  features_dim: 128
+control:
+  existing_contract: source_command_intent_4f_v3
+  decision_frames: 4
+  native_execution_frames: 1

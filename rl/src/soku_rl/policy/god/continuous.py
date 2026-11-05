@@ -29,10 +29,13 @@ class ExecutionReceipt:
     """One completed frame, supplied by a separately validated native adapter.
 
     Synthetic fixtures must not be described as native proof. accepted is an
-    independently attributed native action acceptance, NOT key equality.
+    independently attributed native action acceptance, NOT key equality or
+    proof that a particular motion/skill succeeded (see adapter intent evidence).
     poll_index is a historical name for a contiguous verified receipt ordinal.
     A live adapter must retain actual native scope/order IDs separately; this
     field must not be presented as an EXE or REP input-consumption counter.
+    V2 sample_index is a distinct acquisition-proof ordinal. A matching sample
+    advances an input plan, not consumed/parser/acceptance evidence.
     """
     frame: int
     action: int
@@ -43,8 +46,21 @@ class ExecutionReceipt:
     interrupted: bool = False
     accepted_plan_id: int | None = None
     accepted_buttons: tuple[str, ...] = ()
+    proof_version: int = 1
+    sample_verified: bool = False
+    sample_index: int | None = None
+    scope_conflict: bool = False
+    hitstop_wait: bool = False
 
     def __post_init__(self):
+        if (type(self.proof_version) is not int or self.proof_version not in (1,2)
+                or any(type(v) is not bool for v in (self.sample_verified,self.scope_conflict,self.hitstop_wait))
+                or (self.sample_index is not None and (type(self.sample_index) is not int or self.sample_index<1))
+                or (self.proof_version==1 and (self.sample_verified or self.sample_index is not None
+                                              or self.scope_conflict or self.hitstop_wait))
+                or (self.proof_version==2 and (self.sample_verified != (self.sample_index is not None)
+                    or (self.consumed and (not self.sample_verified or self.scope_conflict))))):
+            raise ValueError('invalid versioned input acquisition proof')
         if (type(self.frame) is not int or self.frame < 0 or
                 type(self.action) is not int or not 0 <= self.action < 90 or
                 type(self.facing) is not int or self.facing not in (-1, 1) or
@@ -106,13 +122,19 @@ class ContinuousSourceTeacher:
     Main-only tactical writes are plans, not confirmed persistent game facts.
     """
     def __init__(self, package, script, seed, action_interface, *, initial_action,
-                 instruction_limit=200000):
+                 instruction_limit=200000, allow_hitstop_replan=False, input_proof_version=1):
         if script not in ('01_marisa_main.ai', '00_reimu_main.ai'):
             raise ValueError('reviewed Reimu/Marisa source required')
         if digest(package.api) != API_SHA256 or any(
                 digest(package.files[name]) != sha for name, sha in SOURCES.items()):
             raise ValueError('unreviewed source identity')
         self.package, self.script = package, script
+        if type(allow_hitstop_replan) is not bool:
+            raise ValueError('explicit hitstop replan policy required')
+        self.allow_hitstop_replan=allow_hitstop_replan
+        if type(input_proof_version) is not int or input_proof_version not in (1,2):
+            raise ValueError('explicit supported input-proof contract required')
+        self.input_proof_version=input_proof_version
         if len(action_interface.commands) != 90:
             raise ValueError('existing combat LearningInterface required')
         self.interface = action_interface
@@ -148,6 +170,7 @@ class ContinuousSourceTeacher:
         self.runner = None
         self.pending = None
         self.last_poll = None
+        self.last_sample = None
         self.serial = 0
         self.counts = Counter()
         self.reasons = Counter()
@@ -215,10 +238,14 @@ class ContinuousSourceTeacher:
             reason = 'FACING_CHANGED'
         elif receipt.interrupted:
             reason = 'NATIVE_INTERRUPT'
-        elif not receipt.consumed or type(receipt.poll_index) is not int:
-            reason = 'INPUT_CONSUMPTION_UNPROVEN'
-        elif self.last_poll is not None and receipt.poll_index != self.last_poll + 1:
+        elif not self.input_progress_proven(receipt):
+            reason = 'INPUT_ACQUISITION_UNPROVEN' if self.input_proof_version==2 else 'INPUT_CONSUMPTION_UNPROVEN'
+        elif (self.input_proof_version==1 and self.last_poll is not None
+              and receipt.poll_index != self.last_poll + 1):
             reason = 'INPUT_POLL_GAP'
+        elif (self.input_proof_version==2 and self.last_sample is not None
+              and receipt.sample_index != self.last_sample+1):
+            reason = 'INPUT_SAMPLE_GAP'
         elif receipt.action != p['candidate']:
             reason = 'STUDENT_DIVERGED'
         elif receipt.accepted and receipt.accepted_plan_id != self.serial:
@@ -229,9 +256,16 @@ class ContinuousSourceTeacher:
             reason = 'ACCEPTANCE_INPUT_MISMATCH'
         else:
             self.last_poll = receipt.poll_index
+            if self.input_proof_version==2:self.last_sample=receipt.sample_index
             self.last_submitted = receipt.action
             self.counts['submitted'] += 1
             self.last_reconciliation['stage'] = 'SUBMITTED'
+            if self.input_proof_version==2:
+                self.last_reconciliation.update(stage='PARSED' if receipt.consumed else 'ACQUIRED',
+                    sample_index=receipt.sample_index,parser_scope_verified=receipt.consumed,
+                    hitstop_wait=receipt.hitstop_wait)
+                self.counts['acquired']+=1
+                self.counts['parsed']+=int(receipt.consumed)
             if receipt.accepted:
                 self.counts['accepted'] += 1
                 self.last_reconciliation['stage'] = 'ACCEPTED'
@@ -261,6 +295,13 @@ class ContinuousSourceTeacher:
                 self.tactics.discard()
                 self.state = PlanState.READY
 
+    def input_progress_proven(self, receipt):
+        """V2 advances an input plan from acquisition, never invents parsing."""
+        if receipt is None or receipt.proof_version!=self.input_proof_version:return False
+        if self.input_proof_version==1:
+            return receipt.consumed and type(receipt.poll_index) is int
+        return receipt.sample_verified and not receipt.scope_conflict and type(receipt.sample_index) is int
+
     def query(self, values, *, schema, receipt=None, legal_actions=None,
               trusted_boundary=False, replan=False, terminal=False):
         """legal_actions is a caller-verified 90-input mask, not our move table."""
@@ -280,6 +321,8 @@ class ContinuousSourceTeacher:
             raise ValueError('explicit 90-action boolean mask required')
         if receipt is not None and (not isinstance(receipt, ExecutionReceipt) or receipt.frame != frame - 1):
             raise ValueError('receipt must describe the immediately preceding frame')
+        if receipt is not None and receipt.proof_version!=self.input_proof_version:
+            raise ValueError('teacher/receipt input-proof version mismatch')
         if type(trusted_boundary) is not bool or type(replan) is not bool or (replan and not trusted_boundary):
             raise ValueError('replanning requires an explicit trusted boundary')
         self.frame = frame
@@ -323,7 +366,8 @@ class ContinuousSourceTeacher:
             self.state = PlanState.WAITING
             self.counts['terminal_closures'] += 1
             return self.result(None, 'EPISODE_TERMINAL')
-        if current.players[0]['hitstop'] or current.players[0]['hp'] <= 0:
+        if ((current.players[0]['hitstop'] and not self.allow_hitstop_replan)
+                or current.players[0]['hp'] <= 0):
             if self.runner is not None:
                 self.invalidate('HITSTOP_OR_TERMINAL')
             self.state = PlanState.WAITING
@@ -332,7 +376,7 @@ class ContinuousSourceTeacher:
             if not trusted_boundary or legal_actions is None:
                 self.state = PlanState.WAITING
                 return self.result(None, 'WAIT_TRUSTED_BOUNDARY')
-            if frame > 0 and (receipt is None or not receipt.consumed or receipt.poll_index is None):
+            if frame > 0 and not self.input_progress_proven(receipt):
                 self.state = PlanState.WAITING
                 return self.result(None, 'WAIT_ACTUAL_INPUT_HISTORY')
             if self.invalidated_at is not None:
@@ -351,10 +395,19 @@ class ContinuousSourceTeacher:
             self.api.applied[:] = raw
             self.api.events.clear()
             self.last_poll = None if receipt is None else receipt.poll_index
+            self.last_sample = None if receipt is None else receipt.sample_index
             self.confirmed_inputs = keys
             self.serial += 1
             self.runner = self.coroutine(self.env[b'teacher_decide'])
             self.counts['plans'] += 1
+        return self._advance_plan(facing, legal_actions)
+
+    def _plan_pause(self, done, provenance, facing, legal_actions):
+        """Optional source rendezvous; default teachers never pause here."""
+        return None
+
+    def _advance_plan(self, facing, legal_actions):
+        """Resume a plan without consuming another observation or input frame."""
         if legal_actions is None:
             self.invalidate('MISSING_CURRENT_LEGAL_MASK')
             return self.result(None, 'MISSING_CURRENT_LEGAL_MASK')
@@ -367,6 +420,9 @@ class ContinuousSourceTeacher:
                     for i in range(self.write_cursor+1, len(writes)+1)]
             self.write_cursor = len(writes)
             self.tactics.observe_writes(rows)
+            paused = self._plan_pause(done, provenance, facing, legal_actions)
+            if paused is not None:
+                return paused
             candidate = self.interface.action(encode_action(self.api.inputs()))
             if candidate % 10 in (5, 6) or not legal_actions[candidate]:
                 self.invalidate('MASKED_OR_UNREPRESENTABLE_INPUT')

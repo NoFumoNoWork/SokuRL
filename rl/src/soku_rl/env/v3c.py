@@ -4,6 +4,7 @@ from math import isfinite
 
 from sokurl_platform.command_input import CommandPlayer, Keys, compile_commands
 from soku_rl.env.encoding import encode_action
+from soku_rl.env.intent_acceptance import inspect_acceptance,program_intent
 
 
 def vocabulary():
@@ -145,11 +146,22 @@ class V3Ledger:
 
 class CommandExecution:
     """One selected command; cancellation releases control, never fakes success."""
-    def __init__(self, program, state):
+    def __init__(self, program, state, *, intent=None, expected_actions=None,
+                 interruption_mode='legacy_state'):
+        if interruption_mode not in ('legacy_state','reaction_transition_v2'):
+            raise ValueError('Explicit supported interruption mode required')
+        program=tuple(program)
         self.player = CommandPlayer(program)
+        self.intent=intent if intent is not None else program_intent(program)
+        self.expected_actions=expected_actions
         self.is_attack = any(isinstance(s, Keys) and any(b in s.buttons for b in 'ABC') for s in program)
         self.start_action = state['action']
+        self.previous_action = state['action']
+        self.interruption_mode = interruption_mode
+        self.interruption_reason = None
         self.accepted = False
+        self.native_action_accepted=False
+        self.acceptance=[]
         self.interrupted = False
         self.cancel_open = False
 
@@ -158,11 +170,38 @@ class CommandExecution:
 
     def observe(self, events, seat, state):
         self.player.observe_native(events, seat)
-        self.accepted |= any(e['kind'] == 'ACTION_TRANSITION' and e['attacker_seat'] == seat
-                             and e.get('accepted') and e.get('native_input_scope')
-                             and e.get('lineage') == 'DIRECT'
-                             and (not self.is_attack or e['action_after'] >= 300) for e in events)
-        self.interrupted |= 50 <= state['action'] < 200
+        for event in events:
+            if event.get('attacker_seat')!=seat:continue
+            outcome=inspect_acceptance(event,self.intent,expected_actions=self.expected_actions)
+            if not outcome['generic_accepted']:continue
+            self.native_action_accepted=True
+            # Generic input-scope success cannot establish this input recipe.
+            if event.get('attack_instance') not in self.player.native_roots:
+                outcome=dict(outcome,status='UNKNOWN',reason='INPUT_ROOT_NOT_ATTRIBUTED')
+            self.accepted |= outcome['status']=='MATCHED'
+            self.acceptance.append(dict(outcome,frame=event.get('frame'),
+                root=event.get('attack_instance'),scope=event.get('native_input_scope')))
+        reaction = 50 <= state['action'] < 200
+        if self.interruption_mode == 'legacy_state':
+            interrupted, reason = reaction, 'REACTION_STATE_LEGACY'
+        else:
+            # A reaction that predates this finite input program is not a new
+            # interruption. Submit now for the fixed program length; never wait
+            # for recovery or promise that the engine accepts buffered input.
+            entered = reaction and not 50 <= self.previous_action < 200
+            transition = any(e.get('kind')=='ACTION_TRANSITION'
+                and e.get('attacker_seat')==seat and e.get('accepted') is True
+                and type(e.get('action_before')) is int and type(e.get('action_after')) is int
+                and not 50 <= e['action_before'] < 200 and 50 <= e['action_after'] < 200
+                for e in events)
+            contact = reaction and any(e.get('hit_or_block') in ('HIT','BLOCK')
+                and e.get('defender_seat')==seat for e in events)
+            interrupted = entered or transition or contact
+            reason = ('NEW_REACTION_CONTACT' if contact else 'ENTERED_REACTION')
+        if interrupted:
+            self.interrupted=True
+            self.interruption_reason=reason
+        self.previous_action=state['action']
         self.cancel_open = bool(state['frame_flags'] & 0x20) and state['hitstop'] == 0
 
     @property

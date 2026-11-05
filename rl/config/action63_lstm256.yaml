@@ -1,0 +1,26 @@
+schema: action63_lstm256_v1
+initialization: fresh_only
+decision_frames: 4
+observation_width: 1481
+actions: 63
+actor_lstm_hidden_size: 256
+critic_lstm_hidden_size: 256
+n_lstm_layers: 1
+shared_lstm: false
+state_residual: actor_current_state_residual_v2
+ppo:
+  learning_rate: 0.00003
+  n_steps: 256
+  batch_size: 256
+  n_epochs: 4
+  gamma: 1.0
+  gae_lambda: 0.99
+  clip_range: 0.2
+  ent_coef: 0.01
+sequence_bc:
+  coefficient: 0.1
+  learning_rate: 0.001
+  initial_state: episode_start_or_complete_prefix
+  objective: actor_only_cross_entropy
+  invalid_label: mask_without_removing_time
+  automatic_teacher_collection: false

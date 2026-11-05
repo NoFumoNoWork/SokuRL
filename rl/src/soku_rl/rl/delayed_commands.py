@@ -52,13 +52,25 @@ class DelayedController(IntentController):
         return super().tick(state)
 
 class DelayedDangerView(DangerCommandView):
-    def __init__(self,venv,interface,package,**kwargs):
+    def __init__(self,venv,interface,package,immediate_locked=False,**kwargs):
         super().__init__(venv,interface,package,**kwargs)
-        self.controllers=[DelayedController(SourceCommandCompiler(package)) for _ in range(self.num_envs)]
+        self.immediate_locked=immediate_locked
+        if immediate_locked:
+            if not self.danger_layout.current_only:raise ValueError('locked controller requires current-only policy contract')
+            from soku_rl.rl.immediate_commands import ImmediateController
+            controller=ImmediateController
+        else:controller=DelayedController
+        self.controllers=[controller(SourceCommandCompiler(package)) for _ in range(self.num_envs)]
         self.action_space=spaces.Discrete(620)
 
+    def _start_decision(self,actions):
+        if self.immediate_locked and any(not c.allows(int(a)) for c,a in zip(self.controllers,actions)):
+            raise RuntimeError('masked action rejected BEFORE teacher or executor side effects')
+        super()._start_decision(actions)
+
     def observation_contract(self):
-        return dict(super().observation_contract(),action_contract='source_intent_delay_4f_v1')
+        return dict(super().observation_contract(),action_contract='immediate_nonreplacing_4f_v1' if self.immediate_locked else 'source_intent_delay_4f_v1',
+                    **(dict(enabled_delays=[0],effective_actions=155,overwrite=False) if self.immediate_locked else {}))
 
 def migrate_delay_student(source,env):
     """Explicit new head/optimizer; preserve155command marginals and all other weights."""
@@ -93,16 +105,27 @@ def source_window_label(window,seat,final):
     base=dict(valid=False,action=None,reason='UNKNOWN_SOURCE_INTENT',frame=start,available_frame=final['frame'],
               label_source='ORIGINAL_EXECUTED_HELPER_ENTRY',accepted=None)
     first=window[0]['states'][seat]
+    if any('proposal_consumed' not in r for r in window):
+        return dict(base,reason='MISSING_INPUT_EXECUTION_EVIDENCE')
+    if any(not r['proposal_consumed'][seat] for r in window):
+        return dict(base,reason='INPUT_SUBMISSION_SAMPLE_MISMATCH')
     base['allowed_delays']=[d for d in range(4) if all(
         r['states'][seat]['segment']==first['segment'] and r['states'][seat]['facing']==first['facing']
         and not (50<=r['states'][seat]['action']<200 and r['states'][seat]['action']!=first['action'])
         for r in window[:d+1])]
     all_entries=[e for r in window for e in r['source_intents'][seat]]
+    raw_helpers=('key_on','key_off','key_reset','key_resetEX')
+    if any(e['helper'] in raw_helpers and e.get('evidence_version')!='helper_call_effect_v2' for e in all_entries):
+        return dict(base,reason='LEGACY_INPUT_EFFECT_NOT_CAPTURED')
+    if any(e['choice'] is None and e['helper'] in raw_helpers and e.get('reason') not in
+           ('SOURCE_INPUT_NO_CHANGE','SOURCE_INPUT_EFFECT_SUPERSEDED_BEFORE_FLUSH')
+           for e in all_entries):
+        return dict(base,reason='UNSUPPORTED_OR_SUPERSEDED_SOURCE_INPUT_EFFECT')
     if any(e['choice'] is None and (e['helper'].startswith('lvr')
             or e['helper'] in ('command','key_event','key_event2')) for e in all_entries):
         return dict(base,reason='UNSUPPORTED_SOURCE_HELPER_NOT_MOVEMENT')
     entries=[e for e in all_entries if e['choice'] is not None]
-    meaningful=[e for e in entries if catalog[e['choice']]['kind'] in ('source','source_hold','hold')]
+    meaningful=[e for e in entries if catalog[e['choice']]['kind'] in ('source','source_hold','hold','release')]
     if not meaningful:
         movements={(e['frame'],e['choice']):e for e in entries if catalog[e['choice']]['kind']=='movement'}
         if len({e['choice'] for e in movements.values()})>1:
@@ -118,20 +141,13 @@ def source_window_label(window,seat,final):
             return dict(base,reason='INTERRUPTED_BEFORE_SOURCE_ENTRY')
         return dict(base,valid=True,action=encode(command,delay),command=command,delay=delay,
             reason='ORIGINAL_SOURCE_ENTRY',entry=e)
-    if any(r['helper_active'][seat] for r in window):
-        return dict(base,valid=True,action=encode(names['CONTINUE'],0),command=names['CONTINUE'],delay=0,
-                    reason='ORIGINAL_HELPER_CONTINUES')
     if (any(r.get('helper_unknown',[False,False])[seat] for r in window)
             or any(e['choice'] is None and (e['helper'].startswith('lvr')
                 or e['helper'] in ('command','key_event','key_event2')) for e in all_entries)):
         return dict(base,reason='UNSUPPORTED_SOURCE_HELPER_NOT_MOVEMENT')
-    # Only direction/D holds are represented from current actually submitted keys.
-    # Complex attack sequences NEVER use template reverse matching here.
-    keys=window[0]['consumed'][seat]
-    if not any(keys[2:5]) and not any(keys[6:]):
-        from sokurl_platform.command_input import DIRECTIONS
-        facing=window[0]['states'][seat]['facing']
-        direction=next(d for d,p in DIRECTIONS.items() if p==(keys[0]*facing,keys[1]))
-        command=names[f'{direction}'+('D' if keys[5] else 'move')]
-        return dict(base,valid=True,action=encode(command,0),command=command,delay=0,reason='CURRENT_DIRECTION_HOLD')
-    return base
+    plans=[set(r.get('active_plan_ids',[[],[]])[seat]) for r in window]
+    if (all(r['helper_active'][seat] for r in window) and set.intersection(*plans)):
+        return dict(base,valid=True,action=encode(names['CONTINUE'],0),command=names['CONTINUE'],delay=0,
+                    reason='ORIGINAL_HELPER_CONTINUES',source_plan_ids=sorted(set.intersection(*plans)))
+    # No source call or proven ongoing plan means NO label, even for empty keys.
+    return dict(base,reason='NO_PROVEN_SOURCE_INTENT_FALLBACK_DISABLED')

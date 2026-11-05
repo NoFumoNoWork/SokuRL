@@ -25,18 +25,20 @@ class AnimationObservation:
     world_positions: tuple[float, ...] = ()
 
 
-def observe_animation(raw, render, visibility, slots=16, horizon=7200):
+def observe_animation(raw, render, visibility, slots=16, horizon=7200, *, include_objects=True):
     """No pointers, collision flags or hidden-object categories enter the output."""
     frame_width(slots)
+    if type(include_objects) is not bool:
+        raise ValueError('include_objects must be boolean')
     players = (raw.p1, raw.p2)
     groups = (raw.p1Objects, raw.p2Objects)
     counts = (raw.p1ObjectCount, raw.p2ObjectCount)
-    if raw.p1ObjectOverflow or raw.p2ObjectOverflow:
+    if include_objects and (raw.p1ObjectOverflow or raw.p2ObjectOverflow):
         raise RuntimeError('animation/raw object association incomplete: Bridge overflow')
-    if tuple(counts) != tuple(map(len, render.objects)):
+    if include_objects and tuple(counts) != tuple(map(len, render.objects)):
         raise RuntimeError('animation/raw renderer object counts disagree')
     # Both native captures traverse the same per-owner list. Reject misalignment.
-    for owner in range(2):
+    for owner in range(2) if include_objects else ():
         for index, entity in enumerate(render.objects[owner]):
             obj = groups[owner][index]
             if (obj.ownerIndex, obj.listIndex, obj.x, obj.y) != (owner, index, entity.x, entity.y):
@@ -54,7 +56,7 @@ def observe_animation(raw, render, visibility, slots=16, horizon=7200):
                            player.subsequenceId, player.animationFrame, player.elapsedInSubsequence)
                           if pose.visible else (0.,) * TOKEN_WIDTH)
         candidates = [(entity.x, entity.y, owner != seat, index, owner, entity)
-                      for owner in range(2) for index, entity in objects[owner]]
+                      for owner in range(2) for index, entity in objects[owner]] if include_objects else []
         # Select by screen position only, never by internal threat/collision state.
         for _, _, _, index, owner, entity in sorted(candidates)[:slots]:
             obj = groups[owner][index]

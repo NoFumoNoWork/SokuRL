@@ -1,0 +1,5 @@
+# Fractions of the opponent's initial HP, accumulated from actual contact damage.
+# Bonus is positive for the attacker only; the defender retains damage penalties.
+damage_goal_milestone: 0.20
+damage_goal_win: 0.40
+damage_goal_bonus_fraction: 0.50

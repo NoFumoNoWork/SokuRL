@@ -1,5 +1,6 @@
 """Explicit partial reset and joint stepping for multiple two-player episodes."""
 from dataclasses import asdict, replace
+from copy import deepcopy
 from gymnasium import spaces
 from soku_rl.env.encoding import AGENTS, NUM_ACTIONS, observation_space
 from soku_rl.env.hisouten_env import Episode
@@ -22,6 +23,7 @@ class TwoPlayerVectorEnv:
         self.single_observation_space = config.space()
         self.single_action_space = spaces.Discrete(NUM_ACTIONS)
         self.closed = False
+        self.branch_states = {}
 
     def _check_slots(self, slots):
         if self.closed:
@@ -34,6 +36,7 @@ class TwoPlayerVectorEnv:
         if any(type(s) is not int or not 0 <= s < 0xFFFFFFFF for s in seeds.values()):
             raise ValueError("each seed must be in [0, 0xFFFFFFFF)")
         for slot in seeds:
+            self.branch_states.pop(slot,None)
             self.episodes[slot].invalidate()
         states = self.backend.reset_slots(seeds)
         if set(states) != set(seeds):
@@ -48,6 +51,7 @@ class TwoPlayerVectorEnv:
         if any(type(s) is not int or not 0 <= s < 0xFFFFFFFF for s in seeds.values()):
             raise ValueError("each seed must be in [0, 0xFFFFFFFF)")
         for slot in seeds:
+            self.branch_states.pop(slot,None)
             self.episodes[slot].invalidate()
         states = self.backend.reset_matchups(seeds, {s: asdict(m) for s, m in matches.items()})
         if set(states) != set(seeds):
@@ -89,6 +93,25 @@ class TwoPlayerVectorEnv:
                 self.episodes[slot].invalidate()
             raise
         return tuple({s: r[i] for s, r in results.items()} for i in range(5))
+
+    def save_branch(self,slot):
+        self._check_slots({slot})
+        episode=self.episodes[slot]
+        if not episode.ready or episode.ended:raise RuntimeError('save an ongoing episode')
+        metadata=self.backend.save_branch(slot)
+        if metadata['frame']!=episode.frame:raise RuntimeError('episode/branch frame mismatch')
+        self.branch_states[slot]=deepcopy(episode)
+        return metadata
+
+    def restore_branch(self,slot):
+        self._check_slots({slot})
+        if slot not in self.branch_states:raise RuntimeError('no saved episode branch')
+        current=self.backend.restore_branch(slot)
+        episode=deepcopy(self.branch_states[slot])
+        if current.frame!=episode.frame:raise RuntimeError('restored episode frame mismatch')
+        if episode.reward is not None:episode.reward.segment=current.diagnostics['segment']
+        self.episodes[slot]=episode
+        return episode.observation_history.observations(),episode._infos(current,'ongoing')
 
     def close(self):
         if not self.closed:

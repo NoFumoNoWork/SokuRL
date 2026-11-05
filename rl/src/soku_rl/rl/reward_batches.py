@@ -20,7 +20,7 @@ class RewardBatch:
         self.reward_sum=0.
 
     def add(self, parts, reward, end=None):
-        if set(parts)!=set(PARTS) or end not in (*ENDS,None):
+        if set(parts) not in (set(PARTS),set(PARTS)|{'milestone'}) or end not in (*ENDS,None):
             raise ValueError('invalid reward batch schema')
         if not all(math.isfinite(v) for v in (*parts.values(),reward)):
             raise ValueError('nonfinite reward component')
@@ -29,6 +29,8 @@ class RewardBatch:
         self.transitions+=1
         self.reward_sum+=float(reward)
         for key in PARTS:self.hp[key]+=float(parts[key])
+        if 'milestone' in parts:
+            self.hp['milestone']=self.hp.get('milestone',0.)+float(parts['milestone'])
         if end:
             self.counts[end]+=1
             self.hp[end]+=float(parts['terminal'])
@@ -37,12 +39,12 @@ class RewardBatch:
         if steps-self.start_steps!=self.transitions:
             raise ValueError('reward coverage does not match learner transitions')
         normalized={key:value/self.scale for key,value in self.hp.items()}
-        return dict(schema=1,batch=index,start_steps=self.start_steps,end_steps=steps,
+        return dict(schema=2 if 'milestone' in self.hp else 1,batch=index,start_steps=self.start_steps,end_steps=steps,
                     transitions=self.transitions,complete=complete,scale=self.scale,
                     outcome_counts=self.counts.copy(),hp=self.hp.copy(),normalized=normalized,
                     normalized_per_transition={key:value/self.transitions for key,value in normalized.items()},
                     learner_reward_sum=self.reward_sum,
-                    reward_residual=self.reward_sum-sum(normalized[key] for key in PARTS))
+                    reward_residual=self.reward_sum-sum(normalized[key] for key in (*PARTS,'milestone') if key in normalized))
 
 
 def append_batch(directory,row):

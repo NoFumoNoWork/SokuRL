@@ -1,0 +1,14 @@
+# Explicit opt-in; these initial coefficients are not validated optimal values.
+bank: rl/runs/decision-retrieval-20261030/full
+bank_sha256: d3be5fb7dc47b0efee88bc8d27e2f8b7c9ad87b120b775e84ca9cbcf4f7f1448
+hold_native_frames: 131072
+decay_native_frames: 524288
+window: 128
+max_labels: 32
+max_labels_per_chain: 2
+max_source_updates: 6
+drift_tolerance: 0.001
+learning_rate: 0.001
+seed: 20261031
+source_weights: {decision: 0.1, hit_combo: 0.1, guard_anchor: 0.1}
+neighbor_weights: {decision: 0.05, hit_combo: 0.05, guard_anchor: 0.05}

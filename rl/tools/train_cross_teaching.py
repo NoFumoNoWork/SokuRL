@@ -43,6 +43,8 @@ class StudentEpisodeCallback(NativeDurationCallback):
             row=dict(number=len(self.episodes)+1,lane=lane,actor_source='student',
                 episode=info['episode'],frame=info['frame'],hp=info['hp'],
                 outcome=info['outcome'],learner_seat=info['learner_seat'],
+                **({'training_damage_goal':info['training_damage_goal']}
+                   if 'training_damage_goal' in info else {}),
                 context=info['training_context'],metrics=info['combat_metrics'],
                 reward_parts=info.get('combat_reward_summary'))
             self.episodes.append(row)
@@ -151,6 +153,8 @@ def main():
     if args.bc_final_coef is None:args.bc_final_coef=args.bc_coef if args.teacher_observer else 0.
     if args.teacher_observer and args.bc_batch_size!=1:
         raise ValueError('teacher observer updates each valid prediction; --bc-batch-size must be1')
+    if args.teacher_observer and not args.delayed_intents:
+        raise ValueError('teacher observer requires --delayed-intents: strict source labels, no legacy input fallback')
     if args.delayed_intents and not args.teacher_observer:raise ValueError('delayed intents require teacher selfplay observer')
     if args.teacher_observer and (args.mode!='alternating' or not args.live_teacher_frames
             or args.student_teacher or args.demonstrations or args.bc_updates):
@@ -197,6 +201,7 @@ def main():
     OmegaConf.save(OmegaConf.create(cfg),out/'effective.yaml')
     report=dict(status='RUNNING',mode=args.mode,seed=args.seed,package=package.fingerprint,
         source=fingerprints(),observation=obs,cycles=[],requested_decisions=args.decisions_per_cycle*args.cycles,
+        student_action_source='PPO_POLICY_DISTRIBUTION_ON_POLICY_NOT_UNIFORM',
         limits=['New schema initialized from scratch; old checkpoints unchanged.',
             'No policy-strength claim without independent held-out evaluation.',
             'Boundary checkpoints restart native episodes; no in-flight Lua/rollout restore.'])
@@ -296,6 +301,9 @@ def main():
                         live.begin_episode();before=parameter_hash(model.policy)
                         first_update=len(live.updates);attack_before=live.attack_labels
                         labels_before=live.valid_labels
+                        source_labels_before=live.counts['source_valid_labels'] if args.teacher_observer else None
+                        masked_before=live.counts['masked_pure_5move'] if args.teacher_observer else None
+                        source_masked_before=live.counts['masked_source_evidence'] if args.teacher_observer else None
                         predictions_before=live.counts['predictions'] if args.teacher_observer else None
                         teacher_report=collect_episode(cfg,out/f'teacher-{cycle:04d}-{episode:03d}',
                             frames=args.live_teacher_frames,seed=args.seed+100000+cycle*args.teacher_episodes_per_cycle+episode,
@@ -318,11 +326,17 @@ def main():
                             label_callback_seconds=teacher_report['label_callback_seconds'],
                             wall_seconds=teacher_report['wall_seconds'],policy_before=before,
                             policy_after=parameter_hash(model.policy))
-                        if bc.coefficient>0 and len(live.updates)==first_update:
+                        if (bc.coefficient>0 and len(live.updates)==first_update
+                                and (not args.teacher_observer or teacher_report['valid_labels']>0)):
                             raise RuntimeError('BLOCKED: live selfplay produced no BC update')
                         if args.teacher_observer:
                             teacher_report.update(student_predictions=live.counts['predictions']-predictions_before,
-                                                  bc_update_cadence='each_valid_label')
+                                bc_update_cadence='each_valid_label',label_filter=live.state()['label_filter'],
+                                source_valid_labels=live.counts['source_valid_labels']-source_labels_before,
+                                masked_pure_5move=live.counts['masked_pure_5move']-masked_before,
+                                masked_source_evidence=live.counts['masked_source_evidence']-source_masked_before,
+                                bc_status=('DISABLED_BY_COEFFICIENT' if bc.coefficient==0 else
+                                    'UPDATED' if teacher_report['bc_optimizer_updates'] else 'MASKED_OR_INVALID_ONLY'))
                             if bc.coefficient>0 and teacher_report['bc_optimizer_updates']!=teacher_report['valid_labels']:
                                 raise RuntimeError('BLOCKED: valid learner predictions and BC optimizer steps differ')
                         teacher_episodes.append(teacher_report)

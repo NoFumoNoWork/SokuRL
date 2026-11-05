@@ -2,6 +2,7 @@
 from collections import Counter
 from types import SimpleNamespace
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +20,8 @@ from soku_rl.rl.storage import PackedObservation
 
 class StudentCommandTeacher:
     """Query only. Never supplies or replaces a game action or changes weights."""
+    label_source='teacher_advice'
+    actor_source='student'
     def __init__(self,package,spec,interface,*,seed,batch_size=32,epochs=1,out=None):
         if min(batch_size,epochs)<1 or spec['script']!='01_marisa_main.ai':
             raise ValueError('positive BC batches/epochs and Marisa learner teacher required')
@@ -34,12 +37,24 @@ class StudentCommandTeacher:
     def reset(self):
         self.actors.clear();self.joins.clear();self.advice.clear();self.trusted.clear()
 
+    def select_label(self,advice,actor,context):
+        return teacher_choice(advice,actor,context)
+
+    def training_action(self,choice):
+        return int(choice)
+
+    def create_actor(self,*args,**kwargs):
+        return IntentSourceTeacher(*args,**kwargs)
+
+    def query_boundary(self,receipt,boundary,native):
+        return bool(boundary)
+
     def _start(self,view,lane):
         value=view.current[lane];native=decode_shared(value,schema=SCHEMA)
         if native.world['frame']!=0 or native.players[0]['char']!=1:
             raise ValueError('online teacher must start at a real Marisa episode frame zero')
         self.episodes[lane]+=1
-        actor=IntentSourceTeacher(self.package,self.spec['script'],
+        actor=self.create_actor(self.package,self.spec['script'],
             self.seed+1009*lane+7919*self.episodes[lane],self.interface,
             initial_action=self.interface.action(encode_action((0,)*8)),
             instruction_limit=self.spec['instruction_limit'])
@@ -58,32 +73,43 @@ class StudentCommandTeacher:
             # An unrelated student program must not manufacture a CONTINUE label.
             context=controller if self.trusted[lane] else SimpleNamespace(
                 execution=None,catalog=controller.catalog,teacher_plan_trusted=False)
-            choice,valid,reason=teacher_choice(self.advice[lane],actor,context)
+            choice,valid,reason=self.select_label(self.advice[lane],actor,context)
+            target=self.training_action(choice) if valid else None
             native=decode_shared(view.current[lane],schema=SCHEMA)
             self.counts['decision_queries']+=1
             row=dict(lane=lane,episode=self.episodes[lane],frame=int(native.world['frame']),
                 seat=int(view.venv.players[lane]),character=int(native.players[0]['char']),
-                student_action=int(student),teacher_action=int(choice) if valid else None,
-                valid=bool(valid),reason=reason,label_source='teacher_advice',actor_source='student',
+                student_action=int(student),teacher_action=target,
+                valid=bool(valid),reason=reason,label_source=self.label_source,actor_source=self.actor_source,
                 plan_id=int(actor.serial),teacher_reason=self.advice[lane]['reason'])
+            row['state']=dict(own_action=int(native.players[0]['act']),
+                enemy_action=int(native.players[1]['act']),hitstop=int(native.players[0]['hitstop']),
+                own_hp=int(native.players[0]['hp']),enemy_hp=int(native.players[1]['hp']))
+            row.update(self.label_context(self.advice[lane]))
             if valid:
                 if not 0<=int(choice)<len(controller.catalog):raise ValueError('invalid command label')
                 entry=controller.catalog[int(choice)]
                 row['teacher_command']=entry['name']
                 self.samples.append(dict(observation=PackedObservation.pack(observations[lane]),
-                    action=int(choice),context=row.copy()))
+                    action=target,context=row.copy()))
                 self.counts['valid_labels']+=1
-                self.counts['student_matches']+=int(student==choice)
+                self.counts['student_matches']+=int(student==target)
                 self.counts['label:'+controller.catalog[choice]['kind']]+=1
                 self.counts['attack_labels']+=int(entry['kind'] in ('source','hold','source_hold')
                     and entry['name'][-1] in 'ABC')
             else:
                 self.reasons[reason+':'+self.advice[lane]['reason']]+=1
-            self.trusted[lane]=bool(valid and student==choice)
+            self.trusted[lane]=self.adopted_plan(lane,student,target,valid,controller)
             if not self.trusted[lane]:actor.invalidate('STUDENT_COMMAND_NOT_ADOPTED')
             if self.out:
                 with (self.out/'student-teacher-decisions.jsonl').open('a',encoding='utf-8') as f:
                     f.write(json.dumps(row)+'\n')
+
+    def label_context(self,advice):
+        return {}
+
+    def adopted_plan(self,lane,student,target,valid,controller):
+        return bool(valid and student==target)
 
     def observe(self,view,lane,previous,following,done,info):
         actor=self.actors[lane];native=decode_shared(following,schema=SCHEMA)
@@ -93,20 +119,28 @@ class StudentCommandTeacher:
             info.get('native_combat_events',()),submitted,actor,native)
         self.counts['native_frames']+=1;self.counts['consumed_frames']+=int(receipt.consumed)
         self.counts['accepted_frames']+=int(receipt.accepted)
+        self.counts['intent_matched_frames']+=int(evidence.get('intent_status')=='MATCHED')
         if self.out:
             row=dict(lane=lane,episode=self.episodes[lane],frame=int(native.world['frame'])-1,
-                actor_source='student',submitted_primitive=submitted,
+                actor_source=self.actor_source,submitted_primitive=submitted,
                 expected_teacher_primitive=expected,consumed=bool(receipt.consumed),
-                teacher_plan_accepted=bool(receipt.accepted),evidence=evidence)
+                interrupted=bool(receipt.interrupted),
+                native_button_action_accepted=bool(receipt.accepted),
+                teacher_plan_accepted=evidence.get('intent_status')=='MATCHED',evidence=evidence)
             with (self.out/'student-teacher-frames.jsonl').open('a',encoding='utf-8') as f:
                 f.write(json.dumps(row)+'\n')
         if not receipt.consumed or receipt.interrupted or expected!=submitted:
             self.trusted[lane]=False
+        if evidence.get('intent_status')=='MISMATCH':
+            # Preserve the real setAction event, but never commit tactical
+            # state or resume the rejected hypothetical command's coroutine.
+            self.trusted[lane]=False
+            actor.invalidate('NATIVE_INTENT_MISMATCH')
         controller=view.controllers[lane]
         controller.teacher_plan_trusted=self.trusted[lane]
         owns=bool(self.trusted[lane] and controller.execution)
         self.advice[lane]=actor.query(following,schema=SCHEMA,receipt=receipt,
-            trusted_boundary=bool(boundary),legal_actions=self.mask,terminal=done,
+            trusted_boundary=self.query_boundary(receipt,boundary,native),legal_actions=self.mask,terminal=done,
             command_boundary=view.supervision_boundary,executor_has_plan=owns)
         if done:
             self.closed.append(dict(lane=lane,episode=self.episodes[lane],report=actor.report()))
@@ -161,7 +195,7 @@ class StudentCommandTeacher:
             completed_updates=self.completed_rollouts,pending_untrained_labels=len(self.samples),
             teachers=[dict(lane=i,report=a.report()) for i,a in self.actors.items()],
             closed=self.closed,semantics='advice only, not teacher-executed demonstrations',
-            acceptance_scope='accepted_frames refers to attributed matching teacher plans, NOT all student actions',
+            acceptance_scope='accepted_frames counts button-attributed native actions, NOT intended command success or all student actions; intent_matched_frames is separate',
             input_mask='90 primitive representability/card mask, NOT complete native move legality')
 
     def save_state(self):
@@ -213,7 +247,9 @@ class StudentTeacherPPO(PPO):
     def train(self):
         supervisor,bc=self.command_supervision
         before=supervisor.metrics(self)
+        started=time.perf_counter()
         super().train()
+        supervisor.last_ppo_seconds=time.perf_counter()-started
         supervisor.finish_rollout(self,bc,before)
 
     def _excluded_save_params(self):

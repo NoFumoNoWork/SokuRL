@@ -75,6 +75,8 @@ class EpisodeRecords(BaseCallback):
                     self.records[-1]["combat_metrics"] = info["combat_metrics"]
                 if 'combat_reward_summary' in info:
                     self.records[-1]['combat_reward_summary']=info['combat_reward_summary']
+                if 'training_damage_goal' in info:
+                    self.records[-1]['training_damage_goal']=info['training_damage_goal']
                 if "input_metrics" in info:
                     self.records[-1]["input_metrics"] = info["input_metrics"]
                 if "curriculum_event" in info:

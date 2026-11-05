@@ -31,3 +31,4 @@ class DiagnosticReader(ProjectileReader):
 
     def close(self):
         self.memory.close()
+

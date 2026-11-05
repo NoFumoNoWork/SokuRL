@@ -37,7 +37,7 @@ def test_delayed_trigger_cancelled_at_real_boundary(change):
 
 def test_original_623_entry_uses_past_observation_window_not_key_template():
     catalog=intent_catalog();command=next(i for i,e in enumerate(catalog) if e['name']=='623B')
-    window=[dict(frame=i,source_intents=[[],[]],helper_active=[False,False],
+    window=[dict(frame=i,source_intents=[[],[]],helper_active=[False,False],proposal_consumed=[True,True],
         states=[state(i),state(i)],consumed=[(0,)*8,(0,)*8]) for i in range(4)]
     window[2]['source_intents'][0]=[dict(choice=command,frame=2,helper='lvr623',arguments=[5])]
     result=source_window_label(window,0,state(4))
@@ -81,7 +81,7 @@ def test_action_codec_and_tolerance_never_change_command():
     with pytest.raises(ValueError):decode(620)
 
 def test_unknown_complex_helper_never_becomes_a_neutral_label():
-    window=[dict(frame=i,source_intents=[[],[]],helper_active=[False,False],
+    window=[dict(frame=i,source_intents=[[],[]],helper_active=[False,False],proposal_consumed=[True,True],
         states=[state(i),state(i)],consumed=[(0,)*8,(0,)*8]) for i in range(4)]
     window[2]['source_intents'][0]=[dict(choice=None,frame=2,helper='lvr2368')]
     result=source_window_label(window,0,state(4))
@@ -89,9 +89,10 @@ def test_unknown_complex_helper_never_becomes_a_neutral_label():
 
 def test_movement_entry_has_its_own_subframe_offset():
     command=next(i for i,e in enumerate(intent_catalog()) if e['name']=='6D')
-    window=[dict(frame=i,source_intents=[[],[]],helper_active=[False,False],
+    window=[dict(frame=i,source_intents=[[],[]],helper_active=[False,False],proposal_consumed=[True,True],
         states=[state(i),state(i)],consumed=[(0,)*8,(0,)*8]) for i in range(4)]
-    window[3]['source_intents'][0]=[dict(choice=command,frame=3,helper='key_on',arguments=[7])]
+    window[3]['source_intents'][0]=[dict(choice=command,frame=3,helper='key_on',arguments=[7],
+        evidence_version='helper_call_effect_v2')]
     result=source_window_label(window,0,state(4))
     assert result['valid'] and result['action']==encode(command,3)
 

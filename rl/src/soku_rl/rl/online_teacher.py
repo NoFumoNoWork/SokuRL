@@ -19,6 +19,12 @@ from soku_rl.rl.teacher_replay import load_teacher_replay, validate_teacher_repl
 def actor_parameters(policy):
     """Actor plus its feature encoder, never Critic-exclusive heads/encoder."""
     modules=(policy.pi_features_extractor,policy.mlp_extractor.policy_net,policy.action_net)
+    auxiliary=getattr(policy,'actor_auxiliary_modules',None)
+    if auxiliary is not None:
+        extra=tuple(auxiliary())
+        if any(not isinstance(module,torch.nn.Module) for module in extra):
+            raise ValueError('Explicit actor auxiliary modules required')
+        modules+=extra
     wanted={id(p) for module in modules for p in module.parameters()}
     parameters=[p for p in policy.parameters() if id(p) in wanted and p.requires_grad]
     if not parameters:raise ValueError('no trainable actor parameters')

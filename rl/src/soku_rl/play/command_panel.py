@@ -9,6 +9,7 @@ import time
 import subprocess
 import psutil
 import ctypes
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -16,13 +17,18 @@ from sokurl_platform.command_input import NEUTRAL, DIRECTIONS
 from sokurl_platform.combat_capture import CombatCaptureClient
 from sokurl_platform.frame_validation import InputPair, PracticeInstance
 from sokurl_platform.bridge_shared import BridgeClient
+from sokurl_platform.command_input import Keys
+from sokurl_platform.realtime_input import RealtimeInputClient
 from soku_rl.env.encoding import decode_action
 from soku_rl.policy.god.command_intents import SourceCommandCompiler, intent_catalog
 from soku_rl.policy.god.package import ScriptPackage
 from soku_rl.rl.immediate_commands import ImmediateController, RELEASE, HOLD_COMMANDS
+from soku_rl.policy.action63 import (ACTIONS,ATTACKS,SKILLS,HOLDS,MOVEMENT,
+    CATALOG as ACTION63_CATALOG,Action63Compiler,character_mask)
 
 ROOT = Path(__file__).resolve().parents[4]
-CATALOG = intent_catalog()
+LEGACY_CATALOG = intent_catalog()
+CATALOG = ACTION63_CATALOG
 
 
 def key_text(keys):
@@ -32,16 +38,8 @@ def key_text(keys):
 
 
 def command_groups():
-    return {
-        'Attacks': [i for i,e in enumerate(CATALOG) if e['kind']=='source'
-                    and e['helper']=='key_event'],
-        'Skills': [i for i,e in enumerate(CATALOG) if e['kind'] in ('source','source_hold')
-                   and e['helper'].startswith('lvr') and e['helper'] not in ('lvr66','lvr44')],
-        'Movement': [i for i,e in enumerate(CATALOG) if e['kind']=='movement'
-                     or e.get('helper') in ('lvr66','lvr44')],
-        'Holds': [i for i,e in enumerate(CATALOG) if e['kind']=='hold'],
-        'Taps': [i for i,e in enumerate(CATALOG) if e.get('helper')=='key_event2'],
-    }
+    return {title:[ACTIONS.index(n) for n in names] for title,names in
+            (('Attacks',ATTACKS),('Skills',SKILLS),('Holds',HOLDS),('Movement',MOVEMENT))}
 
 
 def process_choices():
@@ -115,7 +113,7 @@ class PracticeCommands:
         # Controller rejects BEFORE mutating an occupied program. There is no
         # queued click that can unexpectedly start after its original context.
         self.controller.select(int(command)*4,self.state())
-        self.requested=CATALOG[command]['name']
+        self.requested=LEGACY_CATALOG[command]['name']
 
     def tick(self):
         submitted=decode_action(self.controller.tick(self.state())).inputs
@@ -145,7 +143,7 @@ class PracticeCommands:
             action=int(p.actionId),sequence=int(p.sequenceId),pose=int(p.subsequenceId),
             animation_frame=int(p.animationFrame),hitstop=int(p.hitstop),
             last_acceptance=self.last_acceptance,
-            owner=CATALOG[self.controller.active]['name'] if active else 'Idle',
+            owner=LEGACY_CATALOG[self.controller.active]['name'] if active else 'Idle',
             context=self.controller.context(),events=events)
 
     def close(self):
@@ -155,6 +153,73 @@ class PracticeCommands:
         finally:
             try:self.capture.close()
             finally:self.instance.close()
+
+
+def panel_program(compiler,entry,hold_frames):
+    """Explicit UI input duration, not inferred charge support or move timing."""
+    if type(hold_frames) is not int or not 1<=hold_frames<=600:
+        raise ValueError('Hold tail must be an integer from 1 to 600 frames')
+    if entry['kind']=='movement':return (Keys(entry['direction'],entry['buttons'],4,1),)
+    if entry['kind']=='hold':
+        return (Keys(entry['direction'],entry['buttons'],hold_frames,1),Keys(5,'',1,1))
+    program=tuple(compiler.program(entry))
+    if entry['kind']=='source_hold':
+        # The shared compiler preserves an open hold as a 10000F sentinel.
+        # The panel explicitly requests a bounded tail instead; training is unchanged.
+        if not program or not isinstance(program[-1],Keys) or program[-1].frames!=10000:
+            raise RuntimeError('Unexpected source hold contract; refusing to guess its termination')
+        program=(*program[:-1],replace(program[-1],frames=hold_frames),Keys(5,'',1,1))
+    return program
+
+
+class RealtimeCommands:
+    """Queue full input programs while the native game keeps running."""
+    def __init__(self,compiler,client,capture,realtime,guard):
+        self.compiler=Action63Compiler(compiler)
+        self.client,self.capture,self.realtime,self.guard=client,capture,realtime,guard
+        self.names={};self.requested='None';self.last_acceptance='None observed'
+
+    def select(self,index):
+        if type(index) is not int or not 0<=index<63:raise ValueError('Explicit Action63 index required')
+        entry=ACTION63_CATALOG[index]
+        p=self.client.snapshot().latest.p1
+        if not character_mask(int(p.characterId))[index]:raise ValueError('Command unavailable for this character')
+        program=self.compiler.program(entry['name'])
+        identity=self.realtime.enqueue(program,int(p.facing),replace_movement=True)
+        name=entry['name']
+        self.names[identity]=name;self.requested=name
+
+    def tick(self):
+        status=self.realtime.snapshot()
+        if not status['enabled']:raise RuntimeError('Realtime control ended: scene, competing command or heartbeat timeout')
+        snapshot=self.client.snapshot();p=snapshot.latest.p1
+        events=self.capture.drain();history=[]
+        for event in events:
+            if event.get('attacker_seat')!=0:continue
+            if event['kind']=='NATIVE_INPUT_SAMPLE':
+                raw=event['native_inputs_before']
+                keys=tuple((int(v>0)-int(v<0)) if i<2 else int(v>0) for i,v in enumerate(raw))
+                history.append((event['frame'],keys))
+            if event['kind']=='ACTION_TRANSITION' and event.get('accepted'):
+                self.last_acceptance=f"F{event['frame']}: action {event['action_after']}"
+        owner=self.names.get(status['active'],'Idle')
+        return dict(frame=int(snapshot.game_frame),consumed=None,history=history,controlled=True,
+            requested=self.requested,busy=bool(status['active']),can_release=bool(status['active']),
+            action=int(p.actionId),sequence=int(p.sequenceId),pose=int(p.subsequenceId),
+            animation_frame=int(p.animationFrame),hitstop=int(p.hitstop),
+            last_acceptance=self.last_acceptance,owner=owner,
+            action_mask=character_mask(int(p.characterId)).tolist(),character=int(p.characterId),
+            queued=status['pending'],queue_status=status,events=events)
+
+    def close(self):
+        try:self.realtime.stop()
+        finally:
+            try:self.realtime.close()
+            finally:
+                try:self.capture.close()
+                finally:
+                    try:self.client.close()
+                    finally:self.guard.close()
 
 
 def worker(requests,updates,stop,output,*,smoke=False):
@@ -182,30 +247,40 @@ def worker(requests,updates,stop,output,*,smoke=False):
                             if not client or session:raise RuntimeError('Attach read-only first')
                             snapshot=client.snapshot()
                             if not snapshot.in_gameplay:raise RuntimeError('Selected game is not in gameplay')
-                            if (snapshot.latest.p1.characterId,snapshot.latest.p2.characterId)!=(1,0):
-                                raise RuntimeError('Input console currently requires Marisa P1 / Reimu P2')
+                            if snapshot.latest.p1.characterId not in (0,1):
+                                raise RuntimeError('Action63 supports Reimu or Marisa as P1')
                             package=ScriptPackage(ROOT/'third_party/th123_ai/package/th123ai/script',
                                 ROOT/'third_party/th123_ai/source/th123_ai/api.ai')
                             compiler=SourceCommandCompiler(package)
                             capture=CombatCaptureClient(pid)
                             if not capture.native_input_counters:
                                 capture.close();raise RuntimeError('Input control needs existing native input-counter capability')
-                            was_running=snapshot.run_state_name!='PAUSED'
+                            if snapshot.run_state_name!='RUNNING':
+                                capture.close();raise RuntimeError('Resume the game first; realtime control never changes Run/Pause')
                             try:guard=InputOwnership(pid)
                             except BaseException:capture.close();raise
                             try:
-                                sequence=client.pause();client.wait_for_ack(sequence,timeout=2.)
-                                client.drain_frames();capture.drain()
-                                session=PracticeCommands(compiler,AttachedInstance(pid,client,was_running,guard),capture)
+                                realtime=RealtimeInputClient(pid)
+                                try:realtime.enable()
+                                except BaseException:realtime.close();raise
+                                session=RealtimeCommands(compiler,client,capture,realtime,guard)
                             except BaseException:
                                 capture.close();guard.close()
-                                if was_running:
-                                    sequence=client.run();client.wait_for_ack(sequence,timeout=2.)
                                 raise
-                            updates.put(('status',f'PID {pid} | EXCLUSIVE FRAME CONTROL | P2 neutral / no AI'))
+                            updates.put(('status',f'PID {pid} | REALTIME P1 INPUT | P2 untouched | clicks enqueue'))
                         elif request['kind']=='command':
                             if not session:raise RuntimeError('Read-only connection cannot submit inputs')
                             session.select(request['command'])
+                        elif request['kind']=='release':
+                            if not session:raise RuntimeError('Realtime control not enabled')
+                            session.realtime.release_active()
+                        elif request['kind']=='clear':
+                            if not session:raise RuntimeError('Realtime control not enabled')
+                            session.realtime.clear_pending()
+                        elif request['kind']=='stop':
+                            if session:session.close();session=None;client=None
+                            updates.put(('connected',False))
+                            updates.put(('status','Input stopped and released; game still running'))
                     except Exception as rejected:
                         updates.put(('rejected',str(rejected)))
                         log.write(json.dumps(dict(kind='REJECTED',request=request,reason=str(rejected)))+'\n')
@@ -216,9 +291,10 @@ def worker(requests,updates,stop,output,*,smoke=False):
                     snapshot=client.snapshot();p=snapshot.latest.p1
                     updates.put(('frame',dict(frame=int(snapshot.game_frame),consumed=None,controlled=False,
                         requested='None',busy=False,can_release=False,action=int(p.actionId),sequence=int(p.sequenceId),
+                        action_mask=character_mask(int(p.characterId)).tolist() if p.characterId in (0,1) else [False]*63,
                         pose=int(p.subsequenceId),animation_frame=int(p.animationFrame),hitstop=int(p.hitstop),
                         last_acceptance='Not captured in read-only mode',owner='READ ONLY')))
-                stop.wait(max(0.,1/60-(time.perf_counter()-tick_started)) if session else .1)
+                stop.wait(.002 if session else .1)
     except BaseException as exc:error=repr(exc);updates.put(('error',error))
     finally:
         try:
@@ -234,7 +310,7 @@ class CommandPanel:
     def __init__(self, root, output, smoke=False):
         import tkinter as tk
         from tkinter import ttk
-        self.root=root;self.requests=queue.Queue(maxsize=1);self.updates=queue.Queue();self.stop=threading.Event()
+        self.root=root;self.requests=queue.Queue(maxsize=128);self.updates=queue.Queue();self.stop=threading.Event()
         self.output=output;self.smoke=smoke;self.visual_checked=False
         self.pending=False;self.closing=False;self.last_keys=None;self.run_start=0;self.last_frame=0
         root.title('SokuRL Command Console - Process Attach')
@@ -255,18 +331,21 @@ class CommandPanel:
         self.picker.grid(row=0,column=0,sticky='ew')
         ttk.Button(toolbar,text='Refresh',command=self.refresh).grid(row=0,column=1,padx=4)
         ttk.Button(toolbar,text='Attach read-only',command=self.attach).grid(row=0,column=2,padx=4)
-        self.take=ttk.Button(toolbar,text='Take frame control',command=self.take_control,state='disabled');self.take.grid(row=0,column=3,padx=4)
+        self.take=ttk.Button(toolbar,text='Enable realtime input',command=self.take_control,state='disabled');self.take.grid(row=0,column=3,padx=4)
         ttk.Button(toolbar,text='Detach',command=lambda:self.request(dict(kind='detach'))).grid(row=0,column=4)
         self.status=tk.StringVar(value='Disconnected');ttk.Label(right,textvariable=self.status,wraplength=830).grid(row=1,column=0,sticky='w',pady=(0,14))
-        tabs=ttk.Notebook(right);tabs.grid(row=2,column=0,sticky='ew');self.buttons=[]
+        tabs=ttk.Notebook(right);tabs.grid(row=2,column=0,sticky='ew');self.buttons=[];self.button_indices=[]
         for title,commands in command_groups().items():
             page=ttk.Frame(tabs,padding=10);tabs.add(page,text=title)
             for col in range(7):page.columnconfigure(col,weight=1,uniform=title)
             for pos,index in enumerate(commands):
-                button=ttk.Button(page,text=CATALOG[index]['name'],command=lambda i=index:self.send(i),state='disabled')
-                button.grid(row=pos//7,column=pos%7,sticky='ew',padx=3,pady=3);self.buttons.append(button)
-        self.release=ttk.Button(right,text='Release held input',command=lambda:self.send(RELEASE),state='disabled')
+                button=ttk.Button(page,text=ACTIONS[index],command=lambda i=index:self.send(i),state='disabled')
+                button.grid(row=pos//7,column=pos%7,sticky='ew',padx=3,pady=3);self.buttons.append(button);self.button_indices.append(index)
+        self.release=ttk.Button(right,text='Release input',command=lambda:self.request(dict(kind='release')),state='disabled')
         self.release.grid(row=3,column=0,sticky='e',pady=12)
+        actions=ttk.Frame(right);actions.grid(row=3,column=0,sticky='w')
+        ttk.Button(actions,text='Clear pending',command=lambda:self.request(dict(kind='clear'))).pack(side='left',padx=4)
+        ttk.Button(actions,text='Stop and release',command=lambda:self.request(dict(kind='stop'))).pack(side='left',padx=4)
         ttk.Separator(right).grid(row=4,column=0,sticky='ew',pady=14)
         self.native=tk.StringVar(value='Native action: --');ttk.Label(right,textvariable=self.native,style='Native.TLabel').grid(row=5,column=0,sticky='w')
         self.detail=tk.StringVar(value='');ttk.Label(right,textvariable=self.detail,font=('Consolas',12)).grid(row=6,column=0,sticky='w',pady=10)
@@ -283,6 +362,12 @@ class CommandPanel:
         self.process.set(previous if previous in self.processes else next(iter(self.processes),''))
 
     def request(self,message):
+        if message['kind'] in ('clear','stop','detach'):
+            if self.closing:return
+            while True:
+                try:self.requests.get_nowait()
+                except queue.Empty:break
+            self.pending=True;self.requests.put_nowait(message);return
         if self.pending or self.closing:return
         self.pending=True;self.requests.put_nowait(message)
 
@@ -292,10 +377,12 @@ class CommandPanel:
 
     def take_control(self):
         from tkinter import messagebox
-        if messagebox.askyesno('Take frame control','Pause this game and exclusively consume its input/event stream?\nDo not use on a training worker. Detach restores the previous Run/Pause state.'):
+        if messagebox.askyesno('Enable realtime input','Control P1 while the game keeps running?\nClicks enqueue complete commands. P2 is untouched. Do not use on a training worker.'):
             self.request(dict(kind='control'))
 
     def smoke_close(self):
+        self.root.attributes('-topmost',True);self.root.lift();self.root.update()
+        time.sleep(.15)
         self.root.update_idletasks()
         proof=dict(width=self.root.winfo_width(),height=self.root.winfo_height(),
             left_width=self.left.winfo_width(),left_fraction=self.left.winfo_width()/self.root.winfo_width())
@@ -303,14 +390,13 @@ class CommandPanel:
             save_screenshot((self.root.winfo_rootx(),self.root.winfo_rooty(),self.root.winfo_width(),self.root.winfo_height()),self.output/'panel.png')
             proof['screenshot']='panel.png'
         except Exception as error:proof['screenshot_error']=repr(error)
+        self.root.attributes('-topmost',False)
         (self.output/'visual.json').write_text(json.dumps(proof),encoding='utf-8');self.close()
 
     def send(self,command):
-        if self.pending or self.closing:return
-        self.pending=True
-        for button in self.buttons:button.configure(state='disabled')
-        self.release.configure(state='disabled')
-        self.requests.put_nowait(dict(kind='command',command=command))
+        if self.closing:return
+        try:self.requests.put_nowait(dict(kind='command',command=command))
+        except queue.Full:self.status.set('Panel request queue full; click rejected, no input overwritten')
 
     def close(self):
         self.closing=True;self.stop.set();self.status.set('Disconnecting; the game will not be terminated...')
@@ -332,19 +418,25 @@ class CommandPanel:
             if kind=='frame':
                 # A queued click stays pending until the worker has consumed it.
                 self.pending=not self.requests.empty()
-                if row['consumed'] is not None:
-                    text=key_text(row['consumed'])
+                history=row.get('history',[])
+                if row['consumed'] is not None:history=[(row['frame'],row['consumed'])]
+                for frame,keys in history:
+                    text=key_text(keys)
                     if text!=self.last_keys:
-                        self.run_start=row['frame'];self.history.insert('end','');self.last_keys=text
+                        self.run_start=frame;self.history.insert('end','');self.last_keys=text
                     if self.history.size()>2000:self.history.delete(0)
-                    self.history.delete('end');self.history.insert('end',f"{self.run_start:05d} {text:5s} {row['frame']-self.run_start+1}F")
+                    self.history.delete('end');self.history.insert('end',f"{self.run_start:05d} {text:5s} {frame-self.run_start+1}F")
                     self.history.see('end')
                 self.native.set(f"Native action: {row['action']}")
                 self.detail.set(f"F{row['frame']} | sequence {row['sequence']} | pose {row['pose']} | animation {row['animation_frame']} | hitstop {row['hitstop']}")
-                self.owner.set(f"Requested: {row['requested']}   |   Executor: {row['owner']}"+(' [BUSY]' if row['busy'] else ' [IDLE]'))
+                self.owner.set(f"Requested: {row['requested']} | Input: {row['owner']} | Queued: {row.get('queued',0)}")
                 self.feedback.set('Native acceptance: '+row['last_acceptance'])
-                if not self.closing and not self.pending:
-                    for button in self.buttons:button.configure(state='normal' if row['controlled'] and not row['busy'] else 'disabled')
+                if not self.closing:
+                    for button,index in zip(self.buttons,self.button_indices):
+                        visible=row.get('action_mask',[False]*63)[index]
+                        if visible:button.grid()
+                        else:button.grid_remove()
+                        button.configure(state='normal' if row['controlled'] and visible else 'disabled')
                     self.release.configure(state='normal' if row['can_release'] else 'disabled')
                     self.take.configure(state='disabled' if row['controlled'] else 'normal')
             if kind=='closed':self.closing=True

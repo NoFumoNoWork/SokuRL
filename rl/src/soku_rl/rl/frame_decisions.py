@@ -85,7 +85,7 @@ class FrameDecisionView(VecEnvWrapper):
 
 
 def duration_advantages(rewards, values, episode_starts, durations, last_values,
-                        dones, gamma, gae_lambda):
+                        dones, gamma, gae_lambda, *, trace_cut=None):
     """Per-native-frame discount/trace decay for variable-duration decisions.
 
     Rewards must already be discounted *within* each decision for gamma != 1.
@@ -95,13 +95,16 @@ def duration_advantages(rewards, values, episode_starts, durations, last_values,
             or rewards.shape != durations.shape or np.any(durations < 1)):
         raise ValueError('aligned decision durations required')
     advantages = np.zeros_like(rewards)
+    if trace_cut is not None and trace_cut.shape != rewards.shape:
+        raise ValueError("Actor trace cuts must align with rewards")
     carry = np.zeros(rewards.shape[1], dtype=rewards.dtype)
     for step in reversed(range(len(rewards))):
         live = 1. - (dones if step == len(rewards)-1 else episode_starts[step+1])
         following = last_values if step == len(rewards)-1 else values[step+1]
         discount = gamma ** durations[step]
         delta = rewards[step] + discount * following * live - values[step]
-        carry = delta + (gamma*gae_lambda) ** durations[step] * live * carry
+        trace_live = live if trace_cut is None else live * ~trace_cut[step]
+        carry = delta + (gamma*gae_lambda) ** durations[step] * trace_live * carry
         advantages[step] = carry
     return advantages, advantages + values
 
@@ -127,9 +130,16 @@ class DurationRolloutBuffer(PackedRolloutBuffer):
     def compute_returns_and_advantage(self, last_values, dones):
         if self.gamma != 1:
             raise ValueError('undiscounted intra-decision rewards require gamma=1')
+        self.bootstrap_values = last_values.detach().cpu().numpy().flatten().copy()
+        self.bootstrap_dones = np.asarray(dones, dtype=bool).copy()
         self.advantages, self.returns = duration_advantages(self.rewards, self.values,
-            self.episode_starts, self.durations, last_values.detach().cpu().numpy().flatten(),
-            dones, self.gamma, self.gae_lambda)
+            self.episode_starts, self.durations, self.bootstrap_values,
+            self.bootstrap_dones, self.gamma, self.gae_lambda)
+        critic_lambda = getattr(self, 'critic_gae_lambda', None)
+        if critic_lambda is not None and critic_lambda != self.gae_lambda:
+            _, self.returns = duration_advantages(self.rewards, self.values,
+                self.episode_starts, self.durations, self.bootstrap_values,
+                self.bootstrap_dones, self.gamma, critic_lambda)
 
 
 class NativeDurationCallback(BaseCallback):

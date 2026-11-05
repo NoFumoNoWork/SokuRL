@@ -67,10 +67,11 @@ class IntentController:
             return
         program = ((Keys(entry['direction'],entry['buttons'],4 if entry['kind']=='movement' else 10000,1),)
                    if entry['kind'] in ('movement','hold') else self.compiler.program(entry))
-        self.execution = CommandExecution(program, state)
+        self.execution = CommandExecution(program, state, intent=entry['name'])
         self.active, self.facing = index, state['facing']
         self.attempts.append(dict(choice=index,command=entry['name'],frame=state['frame'],
                                   submitted_frames=0,accepted=False,closed_by=None))
+        self.attempts[-1].update(native_action_accepted=False,acceptance=[])
 
     def tick(self, state):
         if not self.execution:
@@ -89,6 +90,8 @@ class IntentController:
             return
         self.execution.observe(events, seat, state)
         self.attempts[-1]['accepted'] = self.execution.accepted
+        self.attempts[-1]['native_action_accepted']=self.execution.native_action_accepted
+        self.attempts[-1]['acceptance']=list(self.execution.acceptance)
         if self.execution.done:
             self.attempts[-1]['closed_by'] = 'INTERRUPTED' if self.execution.interrupted else 'PROGRAM_END'
             self.execution = None; self.active = None

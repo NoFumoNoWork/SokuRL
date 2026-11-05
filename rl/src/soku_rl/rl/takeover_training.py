@@ -90,7 +90,12 @@ class ActorBC:
         self.optimizer=torch.optim.SGD(self.parameters,lr=learning_rate,momentum=0.,weight_decay=0.)
         self.updates=0
 
-    def step(self, observations, actions, *, acceptable_actions=None):
+    def step(self, observations, actions, *, acceptable_actions=None, sample_weights=None):
+        if sample_weights is not None:
+            sample_weights=torch.as_tensor(sample_weights,device=actions.device,dtype=torch.float32)
+            if (sample_weights.shape!=actions.shape or not torch.isfinite(sample_weights).all()
+                    or not ((sample_weights>0)&(sample_weights<=100)).all()):
+                raise ValueError('finite positive per-sample BC weights <=100 required')
         if self.coefficient==0:
             return dict(updated=False,nll=None)
         self.model.policy.set_training_mode(True)
@@ -116,18 +121,28 @@ class ActorBC:
             # Partial credit for near timing, with an exact-target tie breaker.
             log_prob=(log_prob+distribution.log_prob(actions))*.5
         nll=-log_prob.mean()
+        # Normalize by batch size, not weight sum: a uniformly boosted batch
+        # must retain its requested increase in supervision strength.
+        weighted_nll=nll if sample_weights is None else (-log_prob*sample_weights).mean()
         if not torch.isfinite(nll):
             raise RuntimeError('non-finite teacher-executed BC loss')
-        (self.coefficient*nll).backward()
+        (self.coefficient*weighted_nll).backward()
         if any(p.grad is not None for p in critic):
             raise RuntimeError('BC reached Critic-exclusive parameters')
-        norm=torch.nn.utils.clip_grad_norm_(self.parameters,self.model.max_grad_norm,error_if_nonfinite=True)
+        mean_weight=1. if sample_weights is None else float(sample_weights.mean())
+        # Preserve the original clipping ratio for uniformly boosted batches.
+        # PPO keeps its own unchanged max_grad_norm; the fixed-probe KL gate
+        # remains responsible for rejecting excessive DAgger policy changes.
+        clip_limit=self.model.max_grad_norm*mean_weight
+        norm=torch.nn.utils.clip_grad_norm_(self.parameters,clip_limit,error_if_nonfinite=True)
         self.optimizer.step();self.updates+=1
         if any(not torch.equal(old,p) for old,p in zip(before,critic,strict=True)):
             raise RuntimeError('BC modified Critic-exclusive parameters')
         self.optimizer.zero_grad(set_to_none=True)
         self.model.policy.optimizer.zero_grad(set_to_none=True)
-        return dict(updated=True,nll=float(nll.detach()),gradient_norm=float(norm),updates=self.updates)
+        return dict(updated=True,nll=float(nll.detach()),weighted_nll=float(weighted_nll.detach()),
+            mean_sample_weight=mean_weight,gradient_clip_limit=float(clip_limit),
+            gradient_norm=float(norm),gradient_clipped=bool(norm>clip_limit),updates=self.updates)
 
 
 def load_student(path, env, device):

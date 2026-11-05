@@ -3,7 +3,8 @@ from types import SimpleNamespace
 import os
 from pathlib import Path
 import pytest
-from soku_rl.play.command_panel import PracticeCommands,AttachedInstance,key_text,command_groups,CATALOG
+from soku_rl.play.command_panel import PracticeCommands,AttachedInstance,key_text,command_groups,LEGACY_CATALOG as CATALOG
+from soku_rl.policy.action63 import ACTIONS,INDEX
 from soku_rl.rl.immediate_commands import RELEASE
 from soku_rl.policy.god.command_intents import SourceCommandCompiler
 from soku_rl.policy.god.package import ScriptPackage
@@ -67,7 +68,8 @@ def test_missing_consumption_is_not_faked():
 
 def test_catalog_and_input_labels():
     entries=[i for group in command_groups().values() for i in group]
-    assert len(entries)==len(set(entries))==153
+    assert len(entries)==len(set(entries))==63
+    assert sorted(entries)==list(range(63))
     assert key_text((1,1,0,1,0,0,0,0))=='3B'
     assert key_text((0,0,0,0,0,0,0,0))=='5'
 
@@ -114,3 +116,98 @@ def test_other_panel_cannot_claim_same_pid():
         with pytest.raises(RuntimeError,match='Another command panel'):InputOwnership(987654321)
     finally:first.close()
     second=InputOwnership(987654321);second.close()
+
+
+def test_realtime_clicks_enqueue_even_while_previous_program_runs():
+    from soku_rl.play.command_panel import RealtimeCommands
+    instance=FakeInstance();calls=[]
+    realtime=SimpleNamespace(enqueue=lambda program,facing,**kw:calls.append((program,facing,kw)) or len(calls),
+        release_active=lambda:calls.append('release'))
+    client=SimpleNamespace(snapshot=lambda:SimpleNamespace(latest=instance.state))
+    session=RealtimeCommands(compiler(),client,None,realtime,None)
+    skill=INDEX['623B']
+    session.select(skill);session.select(skill)
+    assert len(calls)==2 and calls[0]==calls[1]
+    with pytest.raises(ValueError):session.select(RELEASE)
+    assert calls[0][2]==dict(replace_movement=True)
+
+
+def test_realtime_close_only_stops_injection_never_pauses_or_steps():
+    from soku_rl.play.command_panel import RealtimeCommands
+    calls=[]
+    obj=lambda label:SimpleNamespace(close=lambda:calls.append(label))
+    realtime=obj('mapping');realtime.stop=lambda:calls.append('stop')
+    session=RealtimeCommands(None,obj('bridge'),obj('capture'),realtime,obj('guard'))
+    session.close();assert calls==['stop','mapping','capture','bridge','guard']
+
+
+def test_stop_discards_not_yet_sent_panel_clicks():
+    import queue
+    from soku_rl.play.command_panel import CommandPanel
+    panel=CommandPanel.__new__(CommandPanel)
+    panel.requests=queue.Queue(maxsize=128);panel.pending=True;panel.closing=False
+    panel.requests.put(dict(kind='command',command=1));panel.requests.put(dict(kind='command',command=2))
+    panel.request(dict(kind='stop'))
+    assert panel.requests.get_nowait()==dict(kind='stop') and panel.requests.empty()
+
+
+@pytest.mark.parametrize('name',['623holdB','22holdB','236holdC','hold2B'])
+def test_panel_holds_have_explicit_finite_tail_and_release(name):
+    from soku_rl.play.command_panel import panel_program
+    entry=next(e for e in CATALOG if e['name']==name)
+    source=compiler();program=panel_program(source,entry,12)
+    assert program[-2].frames==12 and program[-1].direction==5
+    assert program[-1].buttons=='' and program[-1].frames==1
+    assert all(s.frames<10000 for s in program)
+    if entry['kind']=='source_hold':
+        original=source.program(entry)
+        assert original[-1].frames==10000  # The training contract is untouched.
+        assert program[:-2]==original[:-1]
+
+
+def test_all_panel_hold_recipes_terminate_without_native_acceptance():
+    from soku_rl.play.command_panel import panel_program
+    from sokurl_platform.command_input import CommandPlayer
+    source=compiler()
+    entries=[e for e in CATALOG if e['kind'] in ('hold','source_hold')]
+    assert len(entries)==37
+    for entry in entries:
+        program=panel_program(source,entry,3);player=CommandPlayer(program)
+        duration=sum(s.frames for s in program)
+        for frame in range(duration):player.next(frame,1,segment=1,state={'action':0})
+        assert player.done,entry['name']
+        assert not player.feedback  # No ACCEPTED signal needed to end the input.
+
+
+def test_fixed_hold_then_5b_enqueues_finite_inputs_without_replacement():
+    from soku_rl.play.command_panel import RealtimeCommands
+    from sokurl_platform.command_input import CommandPlayer
+    instance=FakeInstance();programs=[]
+    realtime=SimpleNamespace(enqueue=lambda program,facing,**kw:programs.append(program) or len(programs))
+    client=SimpleNamespace(snapshot=lambda:SimpleNamespace(latest=instance.state))
+    session=RealtimeCommands(compiler(),client,None,realtime,None)
+    for name in ('236holdB_24','5B'):
+        session.select(INDEX[name])
+    frame=0
+    for program in programs:
+        player=CommandPlayer(program)
+        for _ in range(sum(s.frames for s in program)):
+            player.next(frame,1,segment=1,state={'action':0});frame+=1
+        assert player.done
+    assert frame<40 and len(programs)==2
+
+
+def test_nonhold_programs_and_immutable_queued_tail():
+    from soku_rl.play.command_panel import panel_program
+    source=compiler();normal=next(e for e in CATALOG if e['name']=='623B')
+    assert panel_program(source,normal,30)==tuple(source.program(normal))
+    hold=next(e for e in CATALOG if e['name']=='623holdB')
+    first=panel_program(source,hold,30);second=panel_program(source,hold,2)
+    assert first[-2].frames==30 and second[-2].frames==2
+
+
+@pytest.mark.parametrize('duration',[0,601,True,1.5,'30'])
+def test_bad_hold_duration_is_rejected_without_enqueuing(duration):
+    from soku_rl.play.command_panel import panel_program
+    with pytest.raises(ValueError,match='Hold tail'):
+        panel_program(None,next(e for e in CATALOG if e['kind']=='hold'),duration)

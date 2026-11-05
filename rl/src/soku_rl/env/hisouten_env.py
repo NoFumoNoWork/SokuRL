@@ -181,6 +181,19 @@ class Episode:
         if self.reward is not None:
             rewards, parts = self.reward.step(time_step,truncated=truncated)
             time_step.diagnostics['combat_reward_parts'] = parts
+            if self.reward.goal_outcome is not None:
+                terminated, truncated = True, False
+                self.ended = True
+                outcome = self.reward.goal_outcome
+                time_step.diagnostics['training_damage_goal'] = dict(
+                    reason='DAMAGE_GOAL', native_outcome=time_step.outcome.value,
+                    training_outcome=outcome, initial_hp=self.reward.initial_hp,
+                    damage_dealt=tuple(row['damage_dealt'] for row in self.reward.totals),
+                    milestone_bonus=tuple(row['milestone_bonus'] for row in self.reward.totals),
+                    milestone_count=tuple(row['milestone_count'] for row in self.reward.totals),
+                    terminal_reward=tuple(row['terminal'] for row in self.reward.totals),
+                    milestone_fraction=self.reward.config.damage_goal_milestone,
+                    win_fraction=self.reward.config.damage_goal_win)
         if not materialize and not self.ended:
             return None
         return (self.observation_history.observations(), dict(zip(AGENTS, rewards, strict=True)),
@@ -190,6 +203,8 @@ class Episode:
     def _infos(self, time_step, outcome):
         return {agent: {"frame": time_step.frame, "episode": self.number,
                         "outcome": outcome,
+                        **({'training_damage_goal':time_step.diagnostics['training_damage_goal']}
+                           if 'training_damage_goal' in time_step.diagnostics else {}),
                         "decision_frames": self.config.decision_frames,
                         "latency_frames": self.config.latency_frames,
                         **({'compact':time_step.diagnostics['compact']}

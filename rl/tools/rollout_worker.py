@@ -63,6 +63,10 @@ def main():
                     value = backend.reset_matchups(payload["seeds"], payload["matches"])
                 elif operation == "step":
                     value = backend.step(payload)
+                elif operation == "save_branch":
+                    value = backend.save_branch(payload)
+                elif operation == "restore_branch":
+                    value = backend.restore_branch(payload)
                 elif operation == "status":
                     value = backend.status(payload)
                 elif operation == "close":

@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SokuRL · PPO 监控</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0 auto; max-width: 1440px; padding: 24px; background: #0e1625; color: #e5eefc;
+       font: 15px system-ui, sans-serif }
+h1 { margin: 0 0 8px; font-size: 28px }
+h2 { margin: 0 0 12px; font-size: 16px }
+p { margin: 8px 0; color: #a8bad1 }
+header { display: flex; align-items: start; justify-content: space-between; gap: 16px }
+label { color: #d3e2f6; white-space: nowrap }
+select { background: #22314a; color: inherit; border: 1px solid #445a77; padding: 5px }
+#cards, #charts { display: grid; gap: 14px; margin-top: 18px }
+#cards { grid-template-columns: repeat(auto-fit,minmax(135px,1fr)) }
+#charts { grid-template-columns: repeat(auto-fit,minmax(min(100%,430px),1fr)) }
+article { background: #152136; border: 1px solid #273853; border-radius: 12px; padding: 15px }
+strong { font-size: 22px; display: block; margin-top: 5px; font-variant-numeric: tabular-nums }
+small { color: #a8bad1 }
+svg { display: block; width: 100%; height: auto; overflow: visible }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px }
+.error { color: #ff9c91 }
+</style>
+<header>
+  <div><h1>SokuRL · PPO 监控</h1><p id="run">读取日志…</p></div>
+  <label>对局显示 <select id="window"><option value="1" selected>逐局原值</option><option value="5">5 局滑动平均</option><option value="10">10 局滑动平均</option><option value="20">20 局滑动平均</option></select></label>
+</header>
+<p id="status" role="status"></p>
+<section id="cards" aria-label="摘要"></section>
+<section id="charts" aria-label="趋势图"></section>
+<script>
+const byId = id => document.getElementById(id);
+const palette = ["#68d8ff", "#ffae70", "#a9a0ff"];
+const finite = Number.isFinite;
+const format = (n, digits = 2) => finite(n) ? n.toLocaleString("zh-CN", {maximumFractionDigits: digits}) : "—";
+let data;
+
+function series(rows, x, key, label, window = 1) {
+  return {label, points: rows.map((row, i) => {
+    if (!finite(row[key])) return [row[x], null];
+    const values = rows.slice(Math.max(0, i - window + 1), i + 1).map(r => r[key]).filter(finite);
+    return [row[x], values.reduce((a, b) => a + b, 0) / values.length];
+  })};
+}
+
+function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false} = {}) {
+  const panel = document.createElement("article");
+  const header = document.createElement("h2");
+  header.textContent = title;
+  panel.append(header);
+  byId("charts").append(panel);
+  const points = lines.flatMap(line => line.points).filter(([, y]) => finite(y));
+  if (!points.length) {
+    const hint = document.createElement("p");
+    hint.textContent = empty;
+    panel.append(hint);
+    return;
+  }
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 520 200");
+  panel.append(svg);
+  function mark(tag, attrs, label) {
+    const node = document.createElementNS(svg.namespaceURI, tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+    if (label !== undefined) node.textContent = label;
+    svg.append(node);
+    return node;
+  }
+  const xs = points.map(([x]) => x), ys = points.map(([, y]) => y);
+  const left = Math.min(...xs), right = Math.max(...xs);
+  const low = min ?? Math.min(...ys, ...(zeroLine ? [0] : []));
+  const high = max ?? Math.max(...ys);
+  const pad = (high - low) * .08 || .01;
+  const bottom = min ?? low - pad, top = max ?? high + pad;
+  const xAt = n => right === left ? 285 : 62 + 441 * (n - left) / (right - left);
+  const yAt = n => 160 - 145 * (n - bottom) / (top - bottom);
+  for (let i = 0; i <= 4; i++) {
+    const value = bottom + (top - bottom) * i / 4, y = yAt(value);
+    if (zeroLine && i !== 4 && Math.abs(y - yAt(0)) < 12) continue;
+    mark("line", {x1: 62, x2: 503, y1: y, y2: y, stroke: "#314763"});
+    mark("text", {x: 57, y: y + 4, "text-anchor": "end", fill: "#b7c8df", "font-size": 11}, format(value, 4));
+  }
+  if (zeroLine) {
+    const y = yAt(0);
+    mark("line", {x1: 62, x2: 503, y1: y, y2: y, stroke: "#a8bad1", "stroke-dasharray": "5 4"});
+    mark("text", {x: Math.abs(y - yAt(top)) < 12 ? 511 : 57, y: y + 4,
+      "text-anchor": "end", fill: "#e5eefc", "font-size": 11}, "0");
+  }
+  const tickX = left === right ? [left] : [left, Math.round((left + right) / 2), right];
+  for (const value of new Set(tickX)) {
+    mark("text", {x: xAt(value), y: 177, "text-anchor": "middle", fill: "#b7c8df", "font-size": 11}, format(value));
+  }
+  mark("text", {x: 285, y: 195, "text-anchor": "middle", fill: "#b7c8df", "font-size": 12}, xLabel);
+  const legend = document.createElement("div");
+  legend.className = "legend";
+  panel.append(legend);
+  lines.forEach(({label, points}, index) => {
+    const color = palette[index % palette.length];
+    let path = "", move = true;
+    for (const [x, y] of points) {
+      if (!finite(y)) { move = true; continue; }
+      path += `${move ? "M" : "L"}${xAt(x)},${yAt(y)} `;
+      move = false;
+    }
+    if (!path) return;
+    mark("path", {d: path, fill: "none", stroke: color, "stroke-width": 2});
+    for (const [x, y] of points) {
+      if (!finite(y)) continue;
+      const dot = mark("circle", {cx: xAt(x), cy: yAt(y), r: points.length > 200 ? 2 : 3, fill: color});
+      const tip = document.createElementNS(svg.namespaceURI, "title");
+      tip.textContent = `${label} · ${xLabel} ${format(x)} · ${format(y, 6)}`;
+      dot.append(tip);
+    }
+    const key = document.createElement("span");
+    key.style.color = color;
+    key.textContent = label;
+    legend.append(key);
+  });
+}
+
+function render() {
+  if (!data) return;
+  const n = Number(byId("window").value), games = data.games;
+  const combo = data.validation.map(row => ({...row, percent: 100 * row.accuracy}));
+  const last = combo.at(-1);
+  byId("run").textContent = data.name;
+  const age = Math.max(0, Math.round(Date.now() / 1000 - data.report_mtime));
+  byId("status").textContent = `日志状态 ${data.status} · PID ${data.pid ?? "—"} · 上次写入 ${age} 秒前`;
+  byId("status").className = "";
+  byId("cards").replaceChildren();
+  byId("charts").replaceChildren();
+  const average = key => series(games, "game", key, "", n).points.at(-1)?.[1];
+  const summaries = [
+    ["完成对局", `${games.length} / ${data.target ?? "—"}`],
+    [`近 ${Math.min(n, games.length)} 局平均奖励`, format(average("reward"), 4)],
+    ["同期场均伤害", format(average("dealt"))],
+    ["同期场均净伤害", format(average("net"))],
+    ["累计胜率", games.some(row => finite(row.win)) ?
+      `${format(100 * games.filter(row => row.win === 1).length / games.filter(row => finite(row.win)).length)}%` : "—"],
+    ["最近离线连段准确率", last ? `${format(last.percent)}% · ${last.labels} 样本` : "待验证"]
+  ];
+  for (const [label, value] of summaries) {
+    const card = document.createElement("article");
+    const title = document.createElement("small"), number = document.createElement("strong");
+    title.textContent = label;
+    number.textContent = value;
+    card.append(title, number);
+    byId("cards").append(card);
+  }
+  const game = (key, label, window = n) => series(games, "game", key, label, window);
+  const display = n === 1 ? "逐局原值" : `${n} 局滑动平均`;
+  chart("每局累计奖励（Prize）", "已完成对局", [game("reward", display)]);
+  chart("实战造成伤害", "已完成对局", [game("dealt", display)]);
+  chart("实战命中次数", "已完成对局", [game("hits", display)]);
+  chart("离线命中连段选招准确率（%）", "checkpoint 环境步",
+    [series(combo, "step", "percent", "固定验证集 top-1")], "等待固定验证报告或 checkpoint 探针。", {min: 0, max: 100});
+  chart("PPO 策略变化 · Approx KL", "环境步", [series(data.scalars, "step", "approx_kl", "Approx KL")]);
+  chart("Critic 解释方差", "环境步",
+    [series(data.scalars, "step", "explained_variance", "单个 rollout · 采样时的价值预测")],
+    "暂无数据", {max: 1, zeroLine: true});
+  chart("受击 Churn 惩罚", "环境步", [series(data.pressure, "step", "penalty", "单个参考窗口 · minibatch 均值 · 未乘系数上限")]);
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/api/metrics", {cache: "no-store"});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    data = result;
+    render();
+  } catch (error) {
+    byId("status").textContent = `读取失败 · ${error.message}`;
+    byId("status").className = "error";
+  } finally {
+    setTimeout(refresh, 5000);
+  }
+}
+byId("window").addEventListener("change", render);
+refresh();
+</script>
+</html>

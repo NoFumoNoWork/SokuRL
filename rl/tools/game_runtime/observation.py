@@ -1,5 +1,6 @@
 """Use the same paused-frame observations for live environments and replays."""
 import os
+from copy import deepcopy
 from soku_rl.env.observation.visible_state import observe_visible_states
 from soku_rl.env.observation.animation import observe_animation
 from soku_rl.env.combat_events import CombatEventTracker
@@ -46,6 +47,9 @@ class ObservationReader:
         if type(shared_teacher_context) is not bool or (shared_teacher_context and mode != 'animation'):
             raise ValueError('shared context requires opt-in animation mode')
         self.shared_teacher_context = shared_teacher_context
+        self.animation_players_only = os.environ.get('SOKURL_ANIMATION_PLAYERS_ONLY', '0') == '1'
+        if self.animation_players_only and not shared_teacher_context:
+            raise ValueError('player-only animation requires explicit shared context')
         self.animation_slots, self.horizon = animation_slots, horizon
         self.combat_events = CombatEventTracker() if mode == 'animation' else None
         self.native_combat = None
@@ -110,7 +114,8 @@ class ObservationReader:
             observations = (scene.image, scene.image)
         elif self.mode in {"state", "animation"}:
             render = self.image.read_state(int(raw.frameId), 10.0)
-            observations = (observe_animation(raw, render, self.visibility, self.animation_slots, self.horizon)
+            observations = (observe_animation(raw, render, self.visibility, self.animation_slots, self.horizon,
+                                            include_objects=not self.animation_players_only)
                             if self.mode == 'animation' else observe_visible_states(raw, render, self.visibility))
         else:
             observations = self.diagnostic.observe(raw, bridge)
@@ -156,7 +161,38 @@ class ObservationReader:
                 self.previous_hp = hp
                 result.diagnostics['native_combat_events'] = events
                 result.diagnostics.update(self.passive_qualifier.observe(raw,events))
+        self.last_time_step=result
         return result
+
+    def save_branch_state(self):
+        if (self.mode!='animation' or not self.shared_teacher_context or
+                getattr(self,'compact',False) or self.native_combat is None):
+            raise RuntimeError('branch continuation requires full shared animation and combat events')
+        if not hasattr(self,'last_time_step') or self.last_time_step.frame<1:
+            raise RuntimeError('branch requires an observed native frame >=1')
+        state=deepcopy({name:getattr(self,name) for name in
+            ('combat_events','previous_hp','input_lineage','passive_qualifier','last_time_step')})
+        # NativeReader mirrors the original Lua API's previous card/special slots.
+        # Restoring game RAM alone does not restore this decoder memory.
+        state['shared_reader_previous']=deepcopy(self.shared_reader.previous)
+        return state
+
+    def restore_branch_state(self, state, raw):
+        if int(raw.frameId)!=state['last_time_step'].frame:
+            raise RuntimeError('reader checkpoint frame mismatch')
+        state=deepcopy(state)
+        previous=state.pop('shared_reader_previous')
+        for name,value in state.items():setattr(self,name,value)
+        segment=int(raw.segmentId)
+        self.shared_reader.previous=previous
+        self.shared_reader.segment=segment
+        self.combat_events.segment=segment
+        self.input_lineage.segment=segment
+        self.last_time_step.diagnostics['segment']=segment
+        for kind in ('combat_events','native_combat_events'):
+            for event in self.last_time_step.diagnostics.get(kind,()):
+                if 'segment' in event:event['segment']=segment
+        return deepcopy(self.last_time_step)
 
     def close(self):
         errors = []

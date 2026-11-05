@@ -21,9 +21,15 @@ class CombatRewardConfig:
     unknown_combo_policy: str = 'error'
     pursuit_distance: float = 160.
     pursuit_minimum_progress: float = .01
+    damage_goal_milestone: float | None = None
+    damage_goal_win: float | None = None
+    damage_goal_bonus_fraction: float = .5
+    damage_goal_second_milestone: float | None = None
+    damage_goal_second_bonus_fraction: float = .75
+    damage_goal_cumulative: bool = False
 
     def __post_init__(self):
-        if not all(isfinite(value) for key,value in self.__dict__.items() if key!='unknown_combo_policy'):
+        if not all(isfinite(value) for key,value in self.__dict__.items() if key!='unknown_combo_policy' and value is not None):
             raise ValueError('reward coefficients must be finite')
         if (not 0 <= self.combo_beta <= .3 or not 0 <= self.counter_coefficient <= .2
                 or self.passive_b < 0 or self.passive_exponent < 1
@@ -32,6 +38,18 @@ class CombatRewardConfig:
                 or self.pursuit_distance<0 or self.pursuit_minimum_progress<0
                 or self.unknown_combo_policy not in ('error','no_bonus')):
             raise ValueError('invalid native reward coefficients')
+        enabled = self.damage_goal_win is not None or self.damage_goal_milestone is not None
+        if type(self.damage_goal_cumulative) is not bool:
+            raise ValueError('explicit cumulative damage reward mode required')
+        if self.damage_goal_second_milestone is not None and (
+                not enabled or not self.damage_goal_milestone < self.damage_goal_second_milestone < self.damage_goal_win
+                or not self.damage_goal_bonus_fraction <= self.damage_goal_second_bonus_fraction <= 1):
+            raise ValueError('ordered second milestone and reward fraction required')
+        if (enabled and (self.damage_goal_win is None or self.damage_goal_milestone is None
+                or not 0 < self.damage_goal_milestone < self.damage_goal_win <= 1
+                or self.terminal_win <= 0)
+                or not 0 <= self.damage_goal_bonus_fraction <= 1):
+            raise ValueError('damage goal requires ordered milestone/win fractions and positive victory reward')
 
 
 class CombatReward:
@@ -43,6 +61,11 @@ class CombatReward:
     def reset(self, time_step):
         self.frame, self.segment = time_step.frame, time_step.diagnostics['segment']
         self.hp = tuple(time_step.diagnostics['hp'])
+        self.initial_hp = self.hp
+        self.milestones = [False, False]
+        self.goal_outcome = None
+        if self.config.damage_goal_win is not None and any(hp <= 0 for hp in self.hp):
+            raise ValueError('damage-goal reset requires two positive initial HP values')
         self.passive = [0, 0]
         self.technical = [0., 0.]
         self.passive_spent = [0.,0.]
@@ -50,6 +73,8 @@ class CombatReward:
             unknown_lineage_hits=0,damage_dealt=0.,damage_taken=0.,passive_frames=0,
             passive_cost=0.,combo_bonus=0.,counter_bonus=0.,terminal=0.) for _ in range(2)]
         self.ended = False
+        if self.config.damage_goal_win is not None:
+            for row in self.totals:row.update(milestone_bonus=0.,milestone_count=0)
 
     def step(self, time_step, *, truncated=False):
         if (self.ended or time_step.frame != self.frame+1
@@ -59,6 +84,8 @@ class CombatReward:
             raise NotImplementedError('native combat sidecar is required for Reward V2')
         c = self.config
         parts = [dict(damage=0.,combo=0.,counter=0.,passive=0.,terminal=0.) for _ in range(2)]
+        if c.damage_goal_win is not None:
+            for part in parts:part['milestone']=0.
         hp = list(self.hp)
         technical = self.technical.copy()
         totals=[row.copy() for row in self.totals]
@@ -121,6 +148,27 @@ class CombatReward:
             totals[attacker]['counter_bonus']+=counter*fraction
         if tuple(hp) != tuple(time_step.diagnostics['hp']):
             raise RuntimeError('native contacts do not account for all HP changes')
+        milestones = self.milestones.copy()
+        goal_outcome = None
+        if c.damage_goal_win is not None:
+            reached = []
+            for seat in (0, 1):
+                damage = totals[seat]['damage_dealt']
+                stages=[(c.damage_goal_milestone,c.damage_goal_bonus_fraction)]
+                if c.damage_goal_second_milestone is not None:
+                    stages.append((c.damage_goal_second_milestone,c.damage_goal_second_bonus_fraction))
+                for index,(threshold,fraction) in enumerate(stages,1):
+                    if int(milestones[seat])<index and damage >= self.initial_hp[1-seat]*threshold:
+                        milestones[seat]=index
+                        bonus=c.terminal_win*fraction
+                        if c.damage_goal_cumulative:bonus-=totals[seat]['milestone_bonus']
+                        parts[seat]['milestone']+=bonus
+                        totals[seat]['milestone_bonus']+=bonus
+                        totals[seat]['milestone_count']+=1
+                reached.append(damage >= self.initial_hp[1-seat]*c.damage_goal_win)
+            # Resolve all contacts in the native frame before testing simultaneous wins.
+            if any(reached) and not time_step.terminated:
+                goal_outcome = 'double_ko' if all(reached) else 'p1_win' if reached[0] else 'p2_win'
         passive = self.passive.copy()
         spent=self.passive_spent.copy()
         if c.passive_b:
@@ -148,10 +196,16 @@ class CombatReward:
                     totals[seat]['passive_cost']+=increment
                 elif reset is None:
                     passive[seat] = 0
-        if time_step.terminated:
+        if goal_outcome is not None:
+            if goal_outcome != 'double_ko':
+                winner = 0 if goal_outcome == 'p1_win' else 1
+                parts[winner]['terminal'] = c.terminal_win-(totals[winner]['milestone_bonus'] if c.damage_goal_cumulative else 0.)
+                parts[1-winner]['terminal'] = c.terminal_loss
+        elif time_step.terminated:
             if time_step.outcome.value in ('p1_win','p2_win'):
                 winner = 0 if time_step.outcome.value=='p1_win' else 1
-                parts[winner]['terminal']=c.terminal_win
+                parts[winner]['terminal']=c.terminal_win-(totals[winner]['milestone_bonus']
+                    if c.damage_goal_win is not None and c.damage_goal_cumulative else 0.)
                 parts[1-winner]['terminal']=c.terminal_loss
         elif truncated or time_step.truncated:
             for part in parts: part['terminal']=c.terminal_timeout
@@ -160,5 +214,6 @@ class CombatReward:
         self.passive_spent=spent
         for seat in (0,1):totals[seat]['terminal']+=parts[seat]['terminal']
         self.totals=totals
-        self.ended = time_step.ended or truncated
+        self.milestones, self.goal_outcome = milestones, goal_outcome
+        self.ended = time_step.ended or truncated or goal_outcome is not None
         return tuple(sum(part.values())/c.scale for part in parts), tuple(parts)

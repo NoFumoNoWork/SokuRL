@@ -1,5 +1,6 @@
 """Apply one learning contract to both PettingZoo and vector game environments."""
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass
 
 from gymnasium import spaces
@@ -170,15 +171,18 @@ class LearningVectorEnv:
         self.possible_agents = env.possible_agents
         self.interface = LearningInterface(env.episodes[0].config, config)
         self.transforms = {slot: LearningEpisode(self.interface) for slot in env.episodes}
+        self.branch_states = {}
         self.single_action_space = self.interface.action_space
         self.single_observation_space = self.interface.observation_space
 
     def reset(self, seeds):
+        for slot in seeds:self.branch_states.pop(slot,None)
         observations, infos = self.env.reset(seeds)
         results = {slot: self.transforms[slot].reset(observations[slot], infos[slot]) for slot in seeds}
         return tuple({s: r[i] for s, r in results.items()} for i in range(2))
 
     def reset_matchups(self, seeds, matches):
+        for slot in seeds:self.branch_states.pop(slot,None)
         observations, infos = self.env.reset_matchups(seeds, matches)
         results = {slot: self.transforms[slot].reset(observations[slot], infos[slot]) for slot in seeds}
         return tuple({s: r[i] for s, r in results.items()} for i in range(2))
@@ -188,6 +192,19 @@ class LearningVectorEnv:
         result = self.env.step(commands)
         results = {s: self.transforms[s].step(commands[s], tuple(value[s] for value in result)) for s in actions}
         return tuple({s: r[i] for s, r in results.items()} for i in range(5))
+
+    def save_branch(self,slot):
+        metadata=self.env.save_branch(slot)
+        self.branch_states[slot]=deepcopy(self.transforms[slot])
+        return metadata
+
+    def restore_branch(self,slot):
+        if slot not in self.branch_states:raise RuntimeError('no saved learning branch')
+        observations,infos=self.env.restore_branch(slot)
+        transform=deepcopy(self.branch_states[slot])
+        transform.interface=self.interface
+        self.transforms[slot]=transform
+        return transform._observations(observations,infos),infos
 
     def close(self):
         self.env.close()

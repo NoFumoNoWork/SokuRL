@@ -42,6 +42,22 @@ def test_duplicate_unknown_and_uncovered_mutation_fail_closed():
     with pytest.raises(RuntimeError,match='all HP'):reward.step(step(1,(10000,9000)))
 
 
+@pytest.mark.parametrize('winner',[0,1])
+@pytest.mark.parametrize('cumulative',[False,True])
+def test_native_ko_without_damage_goal_ignores_inactive_milestone_mode(winner,cumulative):
+    reward=CombatReward(CombatRewardConfig(combo_beta=0,counter_coefficient=0,
+        passive_b=0,damage_goal_cumulative=cumulative))
+    reward.reset(step(0))
+    hp=[10000,10000];hp[1-winner]=0
+    event=hit(1,10000,0);event.update(attacker_seat=winner,defender_seat=1-winner)
+    outcome=Outcome.P1_WIN if winner==0 else Outcome.P2_WIN
+    values,parts=reward.step(step(1,tuple(hp),(event,),outcome=outcome))
+    assert parts[winner]['terminal']==10000
+    assert parts[1-winner]['terminal']==-10000
+    assert values[winner]==2 and values[1-winner]==-2
+    assert reward.ended and 'milestone_bonus' not in reward.totals[winner]
+
+
 def test_passive_cost_increment_no_refund_timeout():
     reward=CombatReward(CombatRewardConfig(combo_beta=0,counter_coefficient=0))
     reward.reset(step(0))

@@ -31,7 +31,7 @@ def state(native,segment):
         action=int(p['act']),hitstop=int(p['hitstop']),frame_flags=int(p['fflags']))
 
 
-def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,on_decision=None,session=None,source_intents=False):
+def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,on_decision=None,session=None,source_intents=False,on_native_frame=None):
     """Original source selfplay; labels arrive after an8F verification delay.
 
     on_label runs while the native game is paused after step acknowledgement.
@@ -70,7 +70,7 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
             observations=raw.observations[0]
             current=[decode_shared(observations[a],schema=SCHEMA) for a in AGENTS]
             characters=[int(n.players[0]['char']) for n in current]
-            if sorted(characters)!=[0,1]:raise ValueError('Reimu/Marisa required')
+            if any(c not in (0,1) for c in characters):raise ValueError('Reimu/Marisa or their mirror match required')
             actors=[OriginalGodPolicy(package,('00_reimu_main.ai','01_marisa_main.ai')[c]).spawn(seed+seat) for seat,c in enumerate(characters)]
             if source_intents:
                 from soku_rl.policy.god.executed_intents import RecordedGodActor
@@ -80,6 +80,7 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
             report['characters']=characters
             report['actor_identities']=[dict(seat=s,character=c,seed=seed+s,
                 script=actors[s].actor.policy.script,fingerprint=actors[s].actor.policy.fingerprint) for s,c in enumerate(characters)]
+            if on_native_frame is not None:on_native_frame(None,observations,current)
             for f in range(frames):
                 if any(n.world['stage_number']!=0 or n.world['bgm_number']!=0 for n in current):raise RuntimeError('neutral stage/music contract changed')
                 segment=raw.reset_infos[0]['segment']
@@ -105,7 +106,7 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
                     for seat,entries in enumerate(source_entries):
                         for entry in entries:
                             if entry['choice'] is not None:shadow[seat].select(entry['choice'],before[seat])
-                            elif entry['helper'].startswith('lvr') or entry['helper'] in ('command','key_event','key_event2'):
+                            elif entry['helper'].startswith('lvr') or entry['helper'] in ('command','key_event','key_event2','key_on','key_off','key_reset','key_resetEX'):
                                 shadow[seat].reset()
                         shadow[seat].tick(before[seat]) # reference executor only; returned keys are DISCARDED
                 report['seconds']['teacher_query']+=time.perf_counter()-queried_at
@@ -127,6 +128,9 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
                     proposal_consumed=agrees,events=events,actor_source='teacher',student_executor_context='fresh virtual executor; unproven CONTINUE excluded'))
                 if source_intents:
                     records[-1].update(source_intents=source_entries,
+                        source_evidence_version='helper_call_effect_v2',
+                        passive_events=[list(actor.actor.passive_events) for actor in actors],
+                        active_plan_ids=[actor.actor.active_plan_ids(tuple(decode_action(p).inputs)) for actor,p in zip(actors,proposed)],
                         helper_active=[actor.actor.active_choice(tuple(decode_action(p).inputs)) is not None
                                        for actor,p in zip(actors,proposed)],
                         helper_unknown=[bool(actor.actor.stack) and actor.actor.active_choice(tuple(decode_action(p).inputs)) is None
@@ -136,6 +140,7 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
                         facing=n.players[0]['dir'],objects=[dict(address=o['address'],action=o['act'],
                             age=o['frame'],boxes=o['attackarea']) for o in n.players[1]['objects']]) for n in current]
                 current=[decode_shared(observations[a],schema=SCHEMA) for a in AGENTS]
+                if on_native_frame is not None:on_native_frame(records[-1],observations,current)
                 if shadow:
                     for seat in (0,1):shadow[seat].observe(events,seat,state(current[seat],segment))
                 report['frames']=f+1
@@ -148,6 +153,7 @@ def collect_episode(config,out,*,frames,seed,package,on_label=None,layout=None,o
                         if source_intents:
                             from soku_rl.rl.delayed_commands import source_window_label
                             label=source_window_label(window,seat,final)
+                            label['source_contract']='strict_source_no_fallback_v2'
                             label['input_consumption_verified']=all(r['proposal_consumed'][seat] for r in window)
                         else:
                             label=executed_command_label(compiler,states[seat][start:f+1]+[final],

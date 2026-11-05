@@ -1,0 +1,18 @@
+schema: position1506_fixedC_narrowStun_ppo_v1
+initialization: same_position_residual_BC_fresh_Adam
+student_games: 100
+decision_frames: 4
+observation_width: 1506
+actions: 63
+history_offsets: [6, 12, 24, 36, 60]
+reference:
+  source_config: rl/config/ppo_reference.yaml
+  fixed_factor: 0.91094970703125
+  automatic_decay: false
+  source_weights: 0.1
+  neighbor_weights: 0.05
+  window_supervision: all_recorded_groups_v1
+actor_filter: stun_only_three_decision_actor_mask_v1
+reward: unchanged_HP_and_terminal
+seed: 2026110301
+evaluation: same_five_before_and_after

@@ -1,0 +1,6 @@
+training_config: ${oc.env:SOKURL_TAKEOVER_TRAINING_CONFIG}
+student_checkpoint: ${oc.env:SOKURL_TAKEOVER_STUDENT_CHECKPOINT}
+seed: 20261020
+teacher_decisions: 128
+teacher_bc_coef: 1.0
+bc_learning_rate: 0.00003

@@ -1,0 +1,18 @@
+schema: same_bc1481_no_position_fixedC_narrowStun_v1
+initialization: same_learned_BC_common_weights_history_branch_removed_fresh_Adam
+student_games: 100
+decision_frames: 4
+observation_width: 1481
+actions: 63
+explicit_position_history: false
+reference:
+  source_config: rl/config/ppo_reference.yaml
+  fixed_factor: 0.91094970703125
+  automatic_decay: false
+  source_weights: 0.1
+  neighbor_weights: 0.05
+  window_supervision: all_recorded_groups_v1
+actor_filter: stun_only_three_decision_actor_mask_v1
+reward: unchanged_HP_and_terminal
+seed: 2026110301
+evaluation: paired_five_at0_25_50_75_100

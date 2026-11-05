@@ -140,7 +140,7 @@ class InputLineage:
             elif event['kind']=='HIT_RESOLUTION' and event['hit_or_block']=='HIT' and event['hp_after']<event['hp_before']:
                 token=self.actions.get((seat,event['attack_instance']))
                 root=event['attack_instance']
-                if self.accepted_action_roots and event.get('lineage') not in ('DIRECT','CHILD'):
+                if self.accepted_action_roots and event.get('lineage') not in ('DIRECT','CHILD','CREATOR_VERIFIED'):
                     root=token=None
                 count=event.get('combo_count_at_damage')
                 event.update(independent_input_segment=None,independent_attack_index=None,
@@ -178,7 +178,7 @@ class InputLineage:
                 if self.accepted_action_roots and event['independent_input_segment'] is None:
                     action=(seat,event.get('attack_instance'))
                     if count is None:reason='MISSING_NATIVE_COMBO_COUNT'
-                    elif event.get('lineage') not in ('DIRECT','CHILD'):reason='UNPROVEN_SPAWN_PROVENANCE'
+                    elif event.get('lineage') not in ('DIRECT','CHILD','CREATOR_VERIFIED'):reason='UNPROVEN_SPAWN_PROVENANCE'
                     elif event.get('attack_instance') is None:reason='MISSING_ATTACK_ROOT'
                     elif action not in self.actions:reason='ACTION_INSTANCE_NOT_OBSERVED'
                     elif self.actions[action] is None:reason='ACTION_NOT_PROVEN_AS_INPUT_ACCEPTED'

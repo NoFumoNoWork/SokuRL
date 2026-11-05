@@ -1,0 +1,24 @@
+# Explicit different timing/input checkpoint contract; does not modify 1F defaults.
+defaults: []
+training_config: ${oc.env:SOKURL_TAKEOVER_TRAINING_CONFIG}
+student_checkpoint: ${oc.env:SOKURL_TAKEOVER_STUDENT_CHECKPOINT}
+takeover:
+  enabled: true
+  schedule: independent_recent_win_streak_v2
+  segment_boundary: episode
+  student_decision_frames: 4
+  compact_object_slots: 64
+  student_proposal_interval: 0
+  cpu_reset_method: fresh
+  teacher_identity: 01_marisa_main.ai
+  teacher_bc_coef: 1.0
+  teacher_bc_updates_per_cycle: 4
+  bc_learning_rate: 0.00003
+  bc_batch_size: 32
+  student_rollout_quota: 1
+  evaluation_interval: 1
+  cycles: 1
+  seed: 20261019
+  native_frame_cap: 30000
+  demo_capacity: 1024
+  demo_max_bytes: 268435456

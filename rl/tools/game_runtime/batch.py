@@ -28,6 +28,10 @@ class SokuGameBatch(EngineBatch):
         self.shared_teacher_context=configuration.get('shared_teacher_context',False)
         if type(self.shared_teacher_context) is not bool or (self.shared_teacher_context and mode!='animation'):
             raise ValueError('shared context requires opt-in animation mode')
+        if os.environ.get('SOKURL_COMPACT_OBSERVATION','0')!='0' and not self.shared_teacher_context:
+            raise ValueError('compact training transport requires explicit shared animation context')
+        if os.environ.get('SOKURL_COMPACT_OBSERVATION','0')!='0' and (not self.cards_disabled or self.fixed_weather!='clear'):
+            raise ValueError('compact v2 training capture is scoped to Clear/cards-disabled')
         if type(self.max_frames) is not int or self.max_frames < 1:
             raise ValueError("a positive episode frame limit is required")
 

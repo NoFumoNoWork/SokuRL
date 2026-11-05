@@ -1,0 +1,18 @@
+# Explicit opt-in: new command head, not a continuation of the raw90 Actor head.
+training_config: ${oc.env:SOKURL_TAKEOVER_TRAINING_CONFIG}
+student_checkpoint: ${oc.env:SOKURL_TAKEOVER_STUDENT_CHECKPOINT}
+enabled: true
+schedule: independent_recent_win_streak_v2
+segment_boundary: episode
+num_envs: 2
+cycles: 1
+seed: 20261020
+native_frame_cap: 20000
+student_rollout_quota: 1
+evaluation_interval: 1
+teacher_bc_coef: 1.0
+teacher_bc_updates_per_cycle: 4
+bc_learning_rate: 0.00003
+bc_batch_size: 32
+demo_capacity: 2048
+demo_max_bytes: 268435456
