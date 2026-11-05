@@ -145,13 +145,22 @@ void __fastcall setSequenceHook(void *self, void *, short sequence)
 }
 
 template<std::size_t Index>
-void *__fastcall createObjectHook(void *self, void *, void *parent,
+__declspec(noinline) void *__fastcall createObjectHook(void *self, void *, void *parent,
     SokuLib::CharacterManager *owner, short action, float x, float y,
     char direction, char layer, void *customData, unsigned int customDataSize)
 {
     const auto ret = returnAddress();
     auto function = g_createObject[Index];
-    const auto token = SokuRLBridge::combatSpawnBegin(parent,owner);
+    void *creator=nullptr; std::uint32_t creatorCaller=0;
+    // Original1.10a Player::createObject and the shared object virtual helper
+    // both push ESI before their nine list arguments. Record the saved
+    // register, not an assumed game field.
+    // Its causal meaning is validated from the original caller instructions.
+    if (SokuRLBridge::combatProvenanceEnabled() && (ret==0x0046EB6E || ret==0x0059B70A)) {
+        const auto *stack=static_cast<const std::uint32_t *>(_AddressOfReturnAddress());
+        creator=reinterpret_cast<void *>(stack[10]); creatorCaller=stack[11];
+    }
+    const auto token = SokuRLBridge::combatSpawnBegin(parent,owner,creator,creatorCaller,ret);
     auto *result = function(
         self, parent, owner, action, x, y, direction, layer, customData, customDataSize);
     SokuRLBridge::combatSpawnEnd(result,parent,owner,token);

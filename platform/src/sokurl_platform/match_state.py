@@ -22,3 +22,4 @@ class MatchState:
                 or any(type(value) is not int or value < 0 for value in self.scores)
                 or any(type(value) is not int for value in self.hp)):
             raise ValueError("match state requires two integer scores and health values")
+

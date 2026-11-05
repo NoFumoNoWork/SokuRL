@@ -28,6 +28,10 @@ add_library(SokuRLBridge MODULE
     AudioMute.hpp
     AudioMute.cpp
     ControlBlock.hpp
+    RealtimeInput.hpp
+    RealtimeInput.cpp
+    CompactObservation.hpp
+    CompactObservation.cpp
     NativeTrace.hpp
     NativeTrace.cpp
     ImageCapture.hpp

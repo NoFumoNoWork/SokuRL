@@ -1,4 +1,4 @@
 [tool.pytest.ini_options]
-testpaths = ["platform/tests"]
-pythonpath = ["platform/src", "platform/tools"]
+testpaths = ["platform/tests", "rl/tests"]
+pythonpath = ["platform/src", "platform/tools", "rl/src", "rl/tools"]
 norecursedirs = ["ABORTED", "third_party", "SokuSim", ".venv", "build", "runs"]

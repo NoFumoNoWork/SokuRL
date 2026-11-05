@@ -26,12 +26,27 @@ def rate(value):
 
 
 def decode_event(values, version=3):
-    if len(values) not in (30,34,35,52) or values[4] not in (1,2,3,4,5,6,7) or values[5] not in (0,1) or values[6] not in (0,1):
+    if len(values) not in (30,34,35,52) or values[4] not in (1,2,3,4,5,6,7,8):
         raise ValueError('invalid native contact event')
+    seats = (0,1,2) if values[4]==8 else (0,1)
+    if values[5] not in seats or values[6] not in seats:
+        raise ValueError('invalid native contact event')
+    if values[4]==8:
+        if version<9 or len(values)!=52 or values[8] not in (0,1) or not values[9]:
+            raise ValueError('replay consumption boundary requires combat ABI9 and valid phase/serial')
+        return dict(kind='REPLAY_INPUT_BOUNDARY',frame=values[0]+(values[1]<<32),
+            segment=values[2],order=values[3],attacker_seat=values[5] if values[5]<2 else None,
+            seat_status='IDENTIFIED' if values[5]<2 else 'UNKNOWN',key_manager_address=values[7],
+            phase='SIMULATION' if values[8] else 'OUTSIDE_SIMULATION',call_serial=values[9],
+            record_before=values[10],record_after=values[11],
+            remaining_before=values[12],remaining_after=values[13],
+            bridge_frame_before=values[14]+(values[15]<<32),
+            original_key_manager_inputs=tuple(signed(v) for v in values[20:28]),
+            evidence='ORIGINAL_SET_INPUTS_RETURN_BEFORE_BRIDGE_OVERRIDES')
     if values[4] in (4,5) and len(values)<34:
         raise ValueError('action/source identity requires combat ABI2+')
     identity = dict(source_instance=values[30] or None, attack_instance=values[31] or None,
-                    lineage={0:'UNKNOWN',1:'DIRECT',2:'CHILD'}[values[32]]) if len(values)>=34 else dict(
+                    lineage={0:'UNKNOWN',1:'DIRECT',2:'CHILD',**({3:'CREATOR_CANDIDATE'} if version>=10 else {})}[values[32]]) if len(values)>=34 else dict(
                         source_instance=None,attack_instance=None,lineage='UNKNOWN')
     common = dict(frame=values[0]+(values[1]<<32),segment=values[2],order=values[3],
                   attacker_seat=values[5],source_address=values[7],**identity)
@@ -53,13 +68,21 @@ def decode_event(values, version=3):
                     movement_combination_before=values[51] if version>=5 and len(values)==52 else None,
                     native_button_edges=tuple(i for i,v in enumerate(inputs[2:]) if v==1) if inputs else None)
     if values[4] == 5:
+        extra=(dict(source_state_instance=values[10] or None,
+                    creator_address=values[11] or None,creator_instance=values[12] or None,
+                    creator_callsite=values[13] or None,creator_helper_return=values[14] or None)
+               if version>=10 else {})
         return dict(**common,kind='OBJECT_CREATED',action=values[8],sequence=values[9],
-                    parent_address=values[33])
+                    parent_address=values[33],**extra)
     flags = values[34] if version>=4 and len(values)>=35 and values[34]!=0xFFFFFFFF else None
     first_ch = None
     if flags is not None and values[29]==1 and values[4]==1 and values[28]==1:
         first_ch = values[33]==0 and bool(flags & 0x20)
-    return dict(**common,
+    extra=(dict(source_state_instance=values[35] or None,
+                creator_address=values[36] or None,creator_instance=values[37] or None,
+                creator_callsite=values[38] or None,creator_helper_return=values[39] or None)
+           if version>=10 else {})
+    return dict(**common,**extra,
         kind={1:'HIT_RESOLUTION',2:'BLOCK_HIGH_RESOLUTION',3:'BLOCK_LOW_RESOLUTION'}[values[4]],
         defender_seat=values[6],
         source_action=values[8], source_sequence=values[9], defender_action_before=values[10],
@@ -93,13 +116,14 @@ class CombatCaptureClient:
             header=HEADER.unpack(ctypes.string_at(header_view,HEADER.size))
         finally:
             kernel.UnmapViewOfFile(header_view)
-        valid = {1:EVENT_V1,2:EVENT,3:EVENT,4:EVENT_V4,5:EVENT_V5,6:EVENT_V5,7:EVENT_V5,8:EVENT_V5}
+        valid = {1:EVENT_V1,2:EVENT,3:EVENT,4:EVENT_V4,5:EVENT_V5,6:EVENT_V5,7:EVENT_V5,8:EVENT_V5,9:EVENT_V5,10:EVENT_V5,11:EVENT_V5}
         if header[0]!=0x31564543 or header[1] not in valid or header[3]!=CAPACITY or header[2]!=valid[header[1]].size:
             kernel.CloseHandle(self.handle)
             raise RuntimeError('unsupported native combat ABI')
         self.event = valid[header[1]]
         self.version = header[1]
         self.native_input_counters = self.version>=8 and header[7]&3==3
+        self.replay_input_capture = self.version>=9 and bool(header[7]&4)
         self.view = kernel.MapViewOfFile(self.handle, 6, 0, 0, HEADER.size+CAPACITY*self.event.size)
         if not self.view:
             kernel.CloseHandle(self.handle)

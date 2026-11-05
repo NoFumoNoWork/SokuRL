@@ -3,7 +3,7 @@ import ctypes
 from ctypes import wintypes
 import struct
 
-from sokurl_platform.native_layout import FIGHTER_FIELDS, MAX_BOXES, MAX_OBJECTS, OBJECT_FIELDS
+from sokurl_platform.native_layout import FIGHTER_FIELDS, MAX_BOXES, MAX_OBJECTS, OBJECT_FIELDS, SPECIAL_FIELDS
 from sokurl_platform.native_observation import NativeObservation
 from sokurl_platform.special_fields import special_values
 
@@ -30,8 +30,11 @@ class PrivilegedReader:
         return previous if exponent > 254 or (bits != 0 and exponent < 108) else value
 
     def entity(self, address, previous):
-        data = self.memory.read(address, 0x360)
-        read = lambda offset, kind: struct.unpack_from("<" + kind, data, offset)[0]
+        if hasattr(self.memory, 'field_reader'):
+            read = self.memory.field_reader(address)
+        else:
+            data = self.memory.read(address, 0x360)
+            read = lambda offset, kind: struct.unpack_from("<" + kind, data, offset)[0]
         entity = {name: read(offset, kind) for name, (offset, kind) in OBJECT_FIELDS.items()}
         for name, (_, kind) in OBJECT_FIELDS.items():
             if kind == "f":
@@ -102,13 +105,16 @@ class PrivilegedReader:
     def fighter(self, address, seat, weather):
         previous = self.previous[seat]
         entity = self.entity(address, previous)
-        data = self.memory.read(address + 0x400, 0x530)
-        read = lambda offset, kind: struct.unpack_from("<" + kind, data, offset - 0x400)[0]
+        character = self.character(seat)
+        if hasattr(self.memory, 'field_reader'):
+            read = self.memory.field_reader(address)
+        else:
+            read = self.fighter_reader(address, character)
         entity.update({name: read(offset, kind) for name, (offset, kind) in FIGHTER_FIELDS.items()})
         for name, (_, kind) in FIGHTER_FIELDS.items():
             if kind == "f":
                 entity[name] = self.float_field(entity[name], 0. if previous is None else previous[name])
-        entity["char"] = self.value(0x899D10 + seat * 0x20, "I")
+        entity["char"] = character
         entity["spell"] = 0 if weather == 11 else read(0x5E4, "H") + read(0x5E6, "B") * 500
         entity["card"] = -1 if weather == 11 else 0 if previous is None else previous["cards"][0]
         count, point, table, maximum = read(0x5F8, "i"), read(0x5F4, "I"), read(0x5EC, "I"), read(0x5F0, "I")
@@ -125,7 +131,7 @@ class PrivilegedReader:
             else:
                 cards.extend((-1, -1))
         entity["cards"] = tuple(cards)
-        entity["skills"] = struct.unpack_from("<16b", data, 0x6C4 - 0x400)
+        entity["skills"] = struct.unpack('<16b', self.memory.read(address + 0x6C4, 16))
         entity["special"] = special_values(entity["char"], read, () if previous is None else previous["objects"])
         horizontal, vertical, *buttons = self.player_keys(address, read(0x750, 'I'))
         entity["keys"] = (max(0, -vertical), max(0, vertical), max(0, -horizontal), max(0, horizontal), *buttons)
@@ -142,6 +148,33 @@ class PrivilegedReader:
             entity["is_card_use"] = int(1 <= cost <= entity["spell"] // 500)
         return entity
 
+    def fighter_reader(self, address, character):
+        fields = list(FIGHTER_FIELDS.values()) + [
+            (0x5E4, 'H'), (0x5E6, 'B'), (0x5EC, 'I'), (0x5F0, 'I'),
+            (0x5F4, 'I'), (0x5F8, 'i'), (0x6C4, '16b'), (0x750, 'I')]
+        fields.extend((offset, kind) for owner, offset, kind in SPECIAL_FIELDS.values()
+                      if owner in (-1, character))
+        if character == 10:
+            fields.append((0x8A0, 'i'))
+        ranges = []
+        for offset, kind in sorted(fields):
+            end = offset + struct.calcsize('<' + kind)
+            if ranges and offset <= ranges[-1][1]:
+                ranges[-1][1] = max(end, ranges[-1][1])
+            else:
+                ranges.append([offset, end])
+        # Only declared fields for this character; no padding or other characters' tails.
+        blocks = [(start, self.memory.read(address + start, end - start)) for start, end in ranges]
+
+        def read(offset, kind):
+            size = struct.calcsize('<' + kind)
+            for start, data in blocks:
+                if start <= offset and offset + size <= start + len(data):
+                    return struct.unpack_from('<' + kind, data, offset - start)[0]
+            raise ValueError(f'undeclared fighter field: character={character}, offset={offset:#x}, kind={kind}')
+
+        return read
+
     def player_keys(self, address, manager_pointer):
         if manager_pointer:
             key_manager = self.value(manager_pointer, "I")
@@ -152,6 +185,9 @@ class PrivilegedReader:
             if self.value(0x898690, 'B') != 2:
                 raise RuntimeError('null player input manager outside native VSCOM')
             return self.value(address + 0x754, '8i')
+
+    def character(self, seat):
+        return self.value(0x899D10 + seat * 0x20, "I")
 
     def observe(self, raw, client):
         before = client.snapshot()

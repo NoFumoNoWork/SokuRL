@@ -30,6 +30,7 @@ class EngineBatch:
         self.fresh_reset = False
         self.cards_disabled = False
         self.fixed_weather = None
+        self.branch_checkpoints = {}
 
     def enable_recording(self):
         if self.processes:
@@ -63,6 +64,7 @@ class EngineBatch:
         if any(type(s) is not int or not 0 <= s < 0xFFFFFFFF for s in seeds.values()):
             raise ValueError("native seed 0xFFFFFFFF is reserved; use a smaller uint32")
         for slot in seeds:
+            self.branch_checkpoints.pop(slot,None)
             self._finish_recording(slot, "reset")
         if RESET_METHODS[self.observation_mode] == "process_restart":
             # Scene reload preserves renderer state that changes pixels across
@@ -230,12 +232,45 @@ class EngineBatch:
                             "fresh_reset": self.clients[slot].fresh_reset_enabled}
         return result
 
+    def save_branch(self,slot):
+        if slot not in self.active or self.recording_enabled:
+            raise RuntimeError('branch requires an active non-recording slot')
+        client=self.clients[slot];before=client.snapshot()
+        if before.run_state_name!='PAUSED' or before.game_frame!=self.frames[slot]:
+            raise RuntimeError('save branch only at an observed paused frame')
+        state=self.readers[slot].save_branch_state()
+        self.branch_checkpoints.pop(slot,None)
+        seq=client.save_branch_checkpoint();ack=client.wait_for_ack(seq,5)
+        if ack.ack_seq!=seq or ack.result_code!=2:
+            raise RuntimeError(f'Native branch save rejected: {ack.result_code}')
+        self.branch_checkpoints[slot]=(self.processes[slot].pid,before.game_frame,state)
+        return dict(pid=self.processes[slot].pid,frame=before.game_frame,segment=before.latest.segmentId)
+
+    def restore_branch(self,slot):
+        if slot not in self.branch_checkpoints or self.recording_enabled:
+            raise RuntimeError('no saved branch in this slot')
+        pid,frame,state=self.branch_checkpoints[slot]
+        if self.processes[slot].pid!=pid:raise RuntimeError('branch process identity changed')
+        client=self.clients[slot];before=client.snapshot()
+        if before.run_state_name!='PAUSED':raise RuntimeError('pause before branch restore')
+        self.active.discard(slot)
+        seq=client.fast_reset();ack=client.wait_for_ack(seq,5)
+        if (ack.ack_seq!=seq or ack.result_code!=2 or ack.game_frame!=frame or
+                ack.latest.segmentId!=before.latest.segmentId+1):
+            raise RuntimeError(f'Native branch restore rejected/mismatched: {ack.result_code}')
+        result=self.readers[slot].restore_branch_state(state,ack.latest)
+        self.frames[slot]=frame
+        drain_frames_into(client,self.buffers[slot])
+        self.active.add(slot)
+        return result
+
     def close(self):
         self._close_slots(set(self.processes))
 
     def _close_slots(self, slots):
         errors = []
         for slot in slots:
+            self.branch_checkpoints.pop(slot,None)
             try:
                 self._finish_recording(slot, "close")
             except Exception as error:

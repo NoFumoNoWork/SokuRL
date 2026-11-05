@@ -6,3 +6,4 @@ from dataclasses import dataclass
 class NativeObservation:
     world: dict
     players: tuple
+    coverage: object = None

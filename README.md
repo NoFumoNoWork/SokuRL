@@ -120,3 +120,21 @@ adapter explicitly rejects recording; learning-specific adapters are separate.
 When reporting results, record the Platform commit, dirty state, Bridge ABI,
 game/resources and input/configuration. Do not equate a successful build or short
 PPO smoke test with gameplay coverage or policy improvement.
+
+### Opt-In Compact Observation
+
+The x86 Bridge can expose a separate Compact Observation ABI 2 mapping through
+`sokurl_platform.compact_observation.CompactClient`. Set
+`SOKURL_COMPACT_OBSERVATION=32` or `48` before launch; leave it unset for the
+unchanged diagnostic path. `SOKURL_COMPACT_FAST=1` additionally decimates hashes
+and ring records only where full checkpoint history, tracing or recording does
+not require them. Full snapshots can be requested while paused; validity is
+explicit and an omitted hash is never the previous frame's hash.
+
+This bounded capture covers the existing Reimu/Marisa fields, complete object
+lists up to 1024, and current geometry. Student capacity overflow is reported;
+the original 64-object RawFrameState/ABI 12 is unchanged. Other characters are
+not supported by this compact schema. Consumers must reject stale/version-mismatched
+captures and unsupported combinations. No new Hook sites or unknown offsets
+are introduced. Default 0/4/8F maps are current/past-motion coverage estimates,
+not complete native projectile or collision execution semantics.

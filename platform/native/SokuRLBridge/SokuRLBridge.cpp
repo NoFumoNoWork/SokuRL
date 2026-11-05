@@ -7,6 +7,9 @@
 #include "FreshReset.hpp"
 #include "CombatCapture.hpp"
 #include "InputCounters.hpp"
+#include "InputIdentityTrace.hpp"
+#include "RealtimeInput.hpp"
+#include "CompactObservation.hpp"
 
 #include <BattleManager.hpp>
 #include <BattleMode.hpp>
@@ -70,6 +73,7 @@ BattleProcessMethod g_originalBattleProcess = nullptr;
 BattleRenderMethod g_originalBattleRender = nullptr;
 bool g_captureImages = false;
 bool g_captureStateOnly = false;
+bool g_compactFast = false;
 bool g_nativeTracing = false;
 bool g_renderPending = true;
 BattleManagerProcessMethod g_originalBattleManagerProcess = nullptr;
@@ -97,6 +101,7 @@ SokuRLBridge::LogicalInput g_effectiveInputs[2]{};
 SokuLib::KeyInput g_activeInputs[2]{};
 SokuLib::KeyInput g_countedInputs[2]{};
 bool g_nativeInputCounters=false;
+bool g_branchContinuation=false;
 bool g_originalReplayRecording = false;
 bool g_recordingFrameReady = false;
 std::uint32_t g_activeInputMask = 0;
@@ -162,6 +167,7 @@ std::vector<SokuRLBridge::RawFrameState> g_history;
 std::uint64_t g_savedFrame = 1;
 SokuRLBridge::LogicalInput g_savedEffectiveInputs[2]{};
 SokuLib::KeyInput g_savedActiveInputs[2]{};
+SokuLib::KeyInput g_savedCountedInputs[2]{};
 std::uint32_t g_savedInputMask = 0;
 std::uint32_t g_savedInputFrames = 0;
 bool g_savedInputEnabled = false;
@@ -634,14 +640,23 @@ SokuRLBridge::RawFrameState captureState(SokuLib::BattleManager *manager, std::u
     capturePlayer(manager->rightCharacterManager, g_effectiveInputs[1], state.p2);
     state.p1.characterId = static_cast<std::uint32_t>(SokuLib::gameParams.leftPlayerInfo.character);
     state.p2.characterId = static_cast<std::uint32_t>(SokuLib::gameParams.rightPlayerInfo.character);
-    captureObjects(manager->leftCharacterManager, 0, state.p1Objects,
-        state.p1ObjectCount, state.p1ObjectOverflow);
-    captureObjects(manager->rightCharacterManager, 1, state.p2Objects,
-        state.p2ObjectCount, state.p2ObjectOverflow);
+    if (SokuRLBridge::compactEnabled()) {
+        SokuRLBridge::beginCompact(manager, state, captureObject);
+    } else {
+        captureObjects(manager->leftCharacterManager, 0, state.p1Objects,
+            state.p1ObjectCount, state.p1ObjectOverflow);
+        captureObjects(manager->rightCharacterManager, 1, state.p2Objects,
+            state.p2ObjectCount, state.p2ObjectOverflow);
+    }
     const auto hashStart = g_profileCapture ? profileClock() : 0;
-    state.stateHash = stateHash(state);
+    const bool hashComputed = !g_compactFast || frame % 4 == 0 || SokuRLBridge::compactFullRequested() ||
+        load32(&g_control->checkpointValid) || g_reconstructing || g_originalReplayRecording ||
+        load32(&g_control->traceActive);
+    if (hashComputed)
+        state.stateHash = stateHash(state);
     if (g_profileCapture)
         g_profile->hash += profileClock() - hashStart;
+    SokuRLBridge::finishCompact(state, hashComputed);
     return state;
 }
 
@@ -786,7 +801,9 @@ void appendRecordedFrame(const SokuRLBridge::RawFrameState &state)
     if (load32(&g_control->checkpointValid)) {
         if (g_history.size() != state.frameId) {
             invalidateCheckpoint(SokuRLBridge::ResultCode::CheckpointInvalidated);
-        } else if (g_history.size() < SokuRLBridge::INPUT_HISTORY_CAPACITY) {
+        } else if (g_history.size() < (g_branchContinuation ? 8192U : SokuRLBridge::INPUT_HISTORY_CAPACITY)) {
+            // Branch snapshots use the provider's state, not the shared replay
+            // array. Keep the default/shared 4096-frame ABI unchanged.
             g_history.push_back(state);
             publishReconstructionFrame(state);
         } else {
@@ -794,11 +811,13 @@ void appendRecordedFrame(const SokuRLBridge::RawFrameState &state)
         }
     }
     publishLatest(state);
-    pushRing(state);
+    if (!g_compactFast || state.stateHash)
+        pushRing(state);
 }
 
 void clearControlledInput(SokuRLBridge::ResultCode result, bool neutral)
 {
+    SokuRLBridge::stopRealtime();
     g_countedInputs[0]={}; g_countedInputs[1]={};
     g_activeInputs[0] = {};
     g_activeInputs[1] = {};
@@ -833,7 +852,8 @@ void enforceFixedWeather()
 bool captureBranchCheckpoint(bool replace)
 {
     if (!g_resetCapture || !g_paused || g_stepsRemaining || g_currentFrame < 1 ||
-        g_captureImages || g_nativeTracing || g_history.size() <= g_currentFrame ||
+        (g_captureImages && !(g_branchContinuation && g_captureStateOnly)) ||
+        g_nativeTracing || g_history.size() <= g_currentFrame ||
         !g_vsBootstrapArmed || !isLocalVersusGameplay())
         return false;
     if (g_resetCaptured) {
@@ -843,12 +863,15 @@ bool captureBranchCheckpoint(bool replace)
             return false;
         g_resetCaptured = false;
     }
+    if (g_branchContinuation && !SokuRLBridge::saveCombatCheckpoint())
+        return false;
     if (!g_resetCapture())
         return false;
     g_savedFrame = g_currentFrame;
     for (int player = 0; player < 2; ++player) {
         g_savedEffectiveInputs[player] = g_effectiveInputs[player];
         g_savedActiveInputs[player] = g_activeInputs[player];
+        g_savedCountedInputs[player] = g_countedInputs[player];
     }
     g_savedInputMask = g_activeInputMask;
     g_savedInputFrames = g_activeInputFrames;
@@ -863,6 +886,7 @@ bool captureBranchCheckpoint(bool replace)
 
 void consumeCommand(bool gameplay)
 {
+    SokuRLBridge::pollRealtime(gameplay, !g_reconstructing && !g_paused && !g_stepsRemaining);
     const auto sequence = load32(&g_control->commandSeq);
     if (sequence == g_lastCommandSeq)
         return;
@@ -873,13 +897,19 @@ void consumeCommand(bool gameplay)
     const auto duration = g_control->durationFrames;
     const auto argument = g_control->commandArgument;
     g_lastCommandSeq = sequence;
+    // The existing control channel wins explicitly; never mix Step/Reset and realtime.
+    if (SokuRLBridge::realtimeEnabled()) {
+        SokuRLBridge::stopRealtime();
+        g_activeInputEnabled=false;g_activeInputMask=0;g_activeInputFrames=0;
+        g_neutralPending=true;
+    }
 
     // Counter accumulator is external to the original rollback snapshot.
     // Keep legacy rewind behavior intact; opt-in counters require a fresh episode.
     if (g_nativeInputCounters && (type==SokuRLBridge::CommandType::GotoFrame ||
-            type==SokuRLBridge::CommandType::FastReset ||
-            type==SokuRLBridge::CommandType::SaveBranchCheckpoint ||
-            type==SokuRLBridge::CommandType::EstablishCheckpoint)) {
+            type==SokuRLBridge::CommandType::EstablishCheckpoint ||
+            (!g_branchContinuation && (type==SokuRLBridge::CommandType::FastReset ||
+            type==SokuRLBridge::CommandType::SaveBranchCheckpoint)))) {
         publishResult(SokuRLBridge::ResultCode::CheckpointRestoreUnsupported);
         acknowledge(sequence);
         return;
@@ -917,16 +947,20 @@ void consumeCommand(bool gameplay)
             g_resetInvalid = true;
             publishResult(SokuRLBridge::ResultCode::CheckpointRestoreUnsupported);
         } else {
-            const bool auditOk = g_resetAudit() == 1;
+            bool auditOk = g_resetAudit() == 1;
             g_resetInvalid = !auditOk;
             g_checkpoint = g_savedIdentity;
             g_fixedWeather = g_savedFixedWeather;
             ++g_segmentId;
+            if (g_branchContinuation && !SokuRLBridge::restoreCombatCheckpoint(g_segmentId))
+                auditOk=false;
+            g_resetInvalid = !auditOk;
             g_currentFrame = g_savedFrame;
             g_stepsRemaining = 0;
             for (int player = 0; player < 2; ++player) {
                 g_effectiveInputs[player] = g_savedEffectiveInputs[player];
                 g_activeInputs[player] = g_savedActiveInputs[player];
+                g_countedInputs[player] = g_savedCountedInputs[player];
             }
             g_activeInputEnabled = g_savedInputEnabled;
             g_activeInputMask = g_savedInputMask;
@@ -942,6 +976,8 @@ void consumeCommand(bool gameplay)
             publishLatest(restored);
             pushRing(restored);
             SokuRLBridge::resetImageCapture();
+            if (g_branchContinuation && g_captureStateOnly)
+                SokuRLBridge::captureImage(g_savedFrame);
             if (!auditOk)
                 setCheckpointValid(false);
             publishResult(auditOk ? SokuRLBridge::ResultCode::Complete :
@@ -1007,6 +1043,7 @@ void consumeCommand(bool gameplay)
         isValidSimplePlayerState(g_control->commandPatch.p2)) {
         auto &manager = SokuLib::getBattleMgr();
         applySimpleState(manager, g_control->commandPatch);
+        SokuRLBridge::invalidateCompactGeometry();
         const auto patched = captureState(&manager, g_currentFrame);
         publishLatest(patched);
         pushRing(patched);
@@ -1061,7 +1098,23 @@ bool controlledRecordingInputReady()
 
 void __fastcall keymapManagerSetInputs(SokuLib::KeymapManager *self)
 {
+    const auto identityPlayer=playerIndexFor(self);
+    SokuRLBridge::traceInputIdentity("KEYMAP_BEFORE",g_currentFrame+(g_inSimulationUpdate?1:0),
+        g_segmentId,identityPlayer,&self->input);
+    const bool traceReplayInput = SokuRLBridge::replayInputCaptureEnabled() &&
+        g_control && isSupportedGameplay() && SokuLib::subMode==SokuLib::BATTLE_SUBMODE_REPLAY;
+    const auto replaySeat = traceReplayInput ? playerIndexFor(self) : -1;
+    const auto replayBoundary = []() -> SokuRLBridge::ReplayInputBoundary {
+        const auto record=*reinterpret_cast<const std::uint32_t *>(0x00898718+0x104);
+        return {record,record ? *reinterpret_cast<const std::uint32_t *>(record+0x4C) : UINT32_MAX};
+    };
+    const auto replayBefore = traceReplayInput ? replayBoundary() : SokuRLBridge::ReplayInputBoundary{};
     (self->*g_originalSetInputs)();
+    SokuRLBridge::traceInputIdentity("KEYMAP_ORIGINAL_AFTER",g_currentFrame+(g_inSimulationUpdate?1:0),
+        g_segmentId,identityPlayer,&self->input);
+    if (traceReplayInput)
+        SokuRLBridge::captureReplayInput(replaySeat>=0 ? static_cast<unsigned>(replaySeat) : 2U,g_currentFrame,
+            g_segmentId,g_inSimulationUpdate,self,replayBefore,replayBoundary(),toLogicalInput(self->input));
     if (!g_control)
         return;
     if (*reinterpret_cast<const int *>(SokuLib::ADDR_SCENE_ID) == 3) {
@@ -1142,6 +1195,8 @@ void __fastcall keymapManagerSetInputs(SokuLib::KeymapManager *self)
     }
     suppressCardInputs(self->input);
     g_effectiveInputs[player] = toLogicalInput(self->input);
+    SokuRLBridge::traceInputIdentity("KEYMAP_INJECTED",g_currentFrame+(g_inSimulationUpdate?1:0),
+        g_segmentId,player,&g_activeInputs[player],&g_countedInputs[player],&self->input);
 }
 
 void applySimulationInputs(SokuLib::BattleManager *manager)
@@ -1167,10 +1222,14 @@ void applySimulationInputs(SokuLib::BattleManager *manager)
         if (!(mask & (1U << player)))
             continue;
         auto *character = characters[player];
+        SokuRLBridge::traceInputIdentity("APPLY_BEFORE",g_currentFrame+1,g_segmentId,player,
+            &inputs[player],&g_countedInputs[player],&character->keyMap);
         if (!g_recordingFrameReady)
             inputs[player] = {};
         suppressCardInputs(inputs[player]);
         const auto logical=toLogicalInput(inputs[player]);
+        SokuRLBridge::traceInputIdentity("APPLY_LOGICAL",g_currentFrame+1,g_segmentId,player,
+            &inputs[player]);
         if (g_nativeInputCounters && !g_reconstructing) {
             SokuRLBridge::advanceInputCounters(g_countedInputs[player],inputs[player]);
             inputs[player]=g_countedInputs[player];
@@ -1182,11 +1241,19 @@ void applySimulationInputs(SokuLib::BattleManager *manager)
         if (character->keyManager && character->keyManager->keymapManager)
             character->keyManager->keymapManager->input = inputs[player];
         g_effectiveInputs[player] = logical;
+        SokuRLBridge::traceInputIdentity("APPLY_AFTER",g_currentFrame+1,g_segmentId,player,
+            &inputs[player],&character->keyMap,
+            character->keyManager && character->keyManager->keymapManager ? &character->keyManager->keymapManager->input : nullptr);
     }
 }
 
 int callSimulationUpdate(SokuLib::BattleManager *manager)
 {
+    if (SokuRLBridge::realtimeEnabled()) {
+        g_activeInputs[0]=toKeyInput(SokuRLBridge::realtimeBeforeFrame());
+        g_activeInputMask=1;g_activeInputFrames=1;g_activeInputEnabled=true;
+        g_neutralPending=false;
+    }
     enforceFixedWeather();
     if (isPracticeGameplay() && SokuLib::practiceSettings)
         SokuLib::practiceSettings->state = SokuLib::DUMMY_STATE_2P_CONTROL;
@@ -1198,6 +1265,7 @@ int callSimulationUpdate(SokuLib::BattleManager *manager)
     SokuRLBridge::beginCombatFrame(manager, g_currentFrame+1, g_segmentId);
     const auto result = (manager->*g_originalBattleManagerProcess)();
     SokuRLBridge::endCombatFrame();
+    if (SokuRLBridge::realtimeEnabled()) SokuRLBridge::realtimeAfterFrame(g_currentFrame+1);
     g_inSimulationUpdate = false;
     enforceFixedWeather();
     if (!g_reconstructing && g_activeInputEnabled && g_activeInputFrames) {
@@ -1343,6 +1411,8 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
     if (load32(&g_control->checkpointValid) && !identityMatchesCheckpoint())
         invalidateCheckpoint(SokuRLBridge::ResultCode::CheckpointInvalidated);
     if (g_paused && !g_stepsRemaining) {
+        if (SokuRLBridge::compactFullRequested())
+            publishLatest(captureState(manager, g_currentFrame));
         store32(&g_control->runState, static_cast<std::uint32_t>(SokuRLBridge::RunState::Paused));
         return 0;
     }
@@ -1518,6 +1588,7 @@ void closeMapping();
 
 bool createMapping()
 {
+    if (!SokuRLBridge::initializeRealtime()) return false;
     wchar_t mappingName[64]{};
     if (swprintf_s(mappingName, SokuRLBridge::MAPPING_NAME_FORMAT, GetCurrentProcessId()) < 0)
         return false;
@@ -1572,6 +1643,8 @@ bool createMapping()
 
 void closeMapping()
 {
+    SokuRLBridge::closeRealtime();
+    SokuRLBridge::closeCompact();
     if (g_profile)
         UnmapViewOfFile(g_profile);
     if (g_profileHandle)
@@ -1655,7 +1728,12 @@ extern "C" __declspec(dllexport) bool Initialize(HMODULE, HMODULE)
     g_history.reserve(SokuRLBridge::INPUT_HISTORY_CAPACITY);
     g_nativeTracing = environmentValue(L"SOKURL_NATIVE_TRACE", 0) == 1;
     g_nativeInputCounters = environmentValue(L"SOKURL_NATIVE_INPUT_COUNTERS",0)==1;
+    g_branchContinuation = environmentValue(L"SOKURL_BRANCH_CONTINUATION",0)==1;
     g_originalReplayRecording = environmentValue(L"SOKURL_ORIGINAL_REPLAY_RECORDING",0)==1;
+    const auto compactCapacity = environmentValue(L"SOKURL_COMPACT_OBSERVATION", 0);
+    if (compactCapacity && !SokuRLBridge::initializeCompact(compactCapacity))
+        return false;
+    g_compactFast = compactCapacity && environmentValue(L"SOKURL_COMPACT_FAST", 0) == 1;
     if (!createMapping())
         return false;
     g_headlessRender = environmentValue(L"SOKURL_HEADLESS_RENDER", 0) == 1;

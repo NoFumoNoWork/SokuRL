@@ -112,3 +112,5 @@ class PausedGame:
         self.client.close()
         if self.process.is_running():
             sokurl.shutdown(5.0, self.pid)
+
+

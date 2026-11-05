@@ -37,3 +37,4 @@ class ProjectileReader:
         if len(result) > self.capacity:
             raise RuntimeError("active projectile observation exceeds the declared space")
         return tuple(result)
+

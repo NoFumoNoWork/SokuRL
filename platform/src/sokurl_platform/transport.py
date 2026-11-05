@@ -145,3 +145,5 @@ class WorkerConnection:
             # Cleanup must not replace it with an exit-code-only exception.
             if self.process.returncode and not self.broken:
                 raise RuntimeError(f"worker exited with code {self.process.returncode}")
+
+

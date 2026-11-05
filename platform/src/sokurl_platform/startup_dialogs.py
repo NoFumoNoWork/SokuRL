@@ -14,7 +14,8 @@ user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 
 
-def blocking_dialogs(pids):
+def blocking_dialogs(pids, *, include_hidden=False):
+    if type(include_hidden) is not bool:raise TypeError('include_hidden must be boolean')
     if not pids or any(type(pid) is not int or pid <= 0 for pid in pids):
         raise ValueError("owned positive process IDs are required")
     dialogs = []
@@ -23,7 +24,7 @@ def blocking_dialogs(pids):
     def window(hwnd, _):
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value not in pids or not user32.IsWindowVisible(hwnd):
+        if pid.value not in pids or (not include_hidden and not user32.IsWindowVisible(hwnd)):
             return True
         kind = ctypes.create_unicode_buffer(128)
         user32.GetClassNameW(hwnd, kind, len(kind))

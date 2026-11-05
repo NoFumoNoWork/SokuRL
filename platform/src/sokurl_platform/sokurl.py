@@ -282,6 +282,8 @@ def _process_window_titles(pid: int) -> list[str]:
 def detect_startup_error(pid: int) -> str | None:
     titles = _process_window_titles(pid)
     for title in titles:
+        if title == "DInput-Error":
+            return "DInput-Error dialog is open; th123 failed during DirectInput startup"
         if title == "DirectX-Error":
             return "DirectX-Error dialog is open; th123 failed during Direct3D startup"
         if title.startswith("th123.exe") and "应用程序错误" in title:
@@ -292,7 +294,10 @@ def detect_startup_error(pid: int) -> str | None:
 def raise_if_startup_error(pid: int) -> None:
     message = detect_startup_error(pid)
     if message:
-        raise RuntimeError(f"{message} (PID {pid})")
+        from sokurl_platform.startup_dialogs import blocking_dialogs
+        details = blocking_dialogs({pid}, include_hidden=True)
+        suffix = f"; Windows dialog details: {details!r}" if details else ""
+        raise RuntimeError(f"{message} (PID {pid}){suffix}")
 
 
 def _validate_game() -> None:
