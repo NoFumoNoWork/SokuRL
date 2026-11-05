@@ -18,18 +18,17 @@ investigations remain distinct:
   a pre-LSTM feature connection or an Actor residual. These test representation
   and supervised learning; their offline results do not establish combat gains.
 
-The deployed PPO baseline uses **1481 observations, 63 command actions, separate
-Actor/Critic LSTM-256 states and a decision every four native frames**. New
-history-BC artifacts have separate 1511D and 1506D contracts and are not yet
-drop-in PPO checkpoints.
+The current BC run uses **1547 observations, 63 command actions and Actor/Critic
+LSTM-256 modules**, with choices on 4F streams. It adds factual position and
+native animation history to the 1481D current-state baseline. The 1511D/1506D
+position-only variants below are completed historical comparisons, not active
+training jobs. Existing PPO variants have explicit contracts; a `.pt` history
+Actor must not be loaded as a generic SB3 ZIP.
 
-**Distribution status.** This README describes the maintained local workspace.
-The published WIP includes the history adapters, drivers and tests, but required
-helpers such as `recurrent_action63`, `train_hit_guard`, `combat_branch_bc` and
-the reference tooling are not all in the tracked RL tree. Game files, Lua assets,
-datasets, models and experiment reports are external. The present source snapshot
-is not a complete, independently reproducible training release. Local historical
-archives linked below are also excluded from Git by default.
+**Source and artifacts.** Formal BC/PPO, reference, data and sequence helpers are
+tracked in the source snapshot. TH123, pinned Lua/community dependencies,
+datasets, trained models and local experiment records remain external. Source
+availability is not a claim that a clean machine can train without those assets.
 
 ## Current Architecture
 
@@ -88,7 +87,27 @@ current-state BC residual; it is separate from the new position-history branch.
 Implementation: `rl/recurrent_action63.py`, `rl/state_residual.py`;
 configuration: `config/action63_lstm256.yaml`.
 
-### Two explicit position-history BC variants
+### Current factual-history Actor: 1547D
+
+The input is `1481 + 6 * 10 + 6 = 1547`. At native offsets
+`0, -6, -12, -24, -36, -60F`, each record stores both players' **actual**
+`x, y, act, act_block, animation frame`, plus one validity bit per time.
+These are observed animation states, not past policy decisions. The 2048-entry
+native action vocabulary has 16D embeddings; normalized coordinates/stages and
+validity produce 246 features. A `246 -> 64 -> 128` MLP with GELU adds to the
+Actor MLP's 128D output before the original 63-action head. The existing
+current-state logit residual remains a separate path. Missing pre-bout history
+is zero with validity false; all used frames are causal and seat-aligned.
+
+The spatial encoder and Critic-exclusive parameters are frozen for this BC.
+Actor LSTM/MLP/head, history encoder and current-state branch are trainable.
+`action_state_history_bc.py` owns the independent
+`factual_action_history_actor_bc1547_v1` checkpoint schema. Loading also verifies
+the recorded BC1600 architecture/source hash; saving the small Actor wrapper
+alone does not remove that dependency. `factual_history_ppo.py` supplies the typed
+live-history PPO adapter; rollout and checkpoint contracts must match explicitly.
+
+### Historical position-only BC variants
 
 Let `T(s)` be the 128D spatial feature, `M` the Actor MLP, `W` the 63-action head
 and `R(s)` the existing current-state logit residual:
@@ -164,7 +183,12 @@ DLL equivalence. The same Lua controller family is also the fixed PPO opponent.
 Human REP experiments are a different, earlier dataset route.
 
 The corpus split is by complete recording: **569 train / 74 validation / 77 sealed
-test**. The current training pool has 180,957 trusted labels; validation has 23,849.
+test**. The original pool contains 180,957 trusted labels; validation has 23,849.
+The active first-stage supplement brings these to **209,621 train / 27,668
+validation nodes**: train has 138,978 attacks, 28,664 defense onsets and 41,979
+movements; validation has 18,300 attacks, 3,820 defense and 5,548 movements.
+Defense is source-proven backward input confirmed by native BLOCK, not every
+backward movement. One existing validation movement is reclassified as defense.
 The feature export retains every native frame in four chronological phases per
 seat, with SHA-256-bound source/replay, input-consumption and parity receipts.
 Position sidecars rejoin these eight planes at exact native-frame indices. The
@@ -209,7 +233,39 @@ Implementation: `rl/settlement_labels.py`, `rl/event_feature_store.py`,
 execution-head-only selector deferred many valid followup/skill labels; it is
 not the objective used by the present three-group trainer.
 
-### Position-history BC training
+### Active first-stage balanced BC and second-stage preparation
+
+`train_first_stage_bc` starts from protected `BC_261104_3680.pt`, retaining its
+factual-history weights. It visits every labeled node once in each of two
+569-recording passes. A fresh Adam uses Actor/history LR `1e-3`, current-state
+branch LR `5e-4`, epsilon `1e-8` and separate gradient-norm caps of `0.5`.
+The class coefficients are fixed by the frozen training inventory:
+attack `0.502767824`, defense `2.437680249`, movement `1.664490976`.
+Summed node NLL is divided by the fixed mean `4.391624` labels per nonempty
+256-step window, equalizing total full-pass class coefficients. There is no
+extra attack-only replay or time-based loss decay. The full causal prefix is
+rebuilt under current weights before each window; label sparsity does not skip
+observations or reset recurrent history.
+
+Model selection uses actual lowest fixed74 mean class NLL, including the initial
+model. There is no validation early stopping or new regularizer. Native Counter
+records are diagnostic metadata, not a negative imitation target. The sealed77
+recordings are not used. The current run is still training; no new native
+strength claim follows from its defense accuracy.
+
+`prepare_transition_bc` and `transition_bc.py` prepare stage-two chronological
+movement-to-attack/defense, defense-to-attack and attack-to-movement sequences.
+They retain multiple consecutive movements, pressure attacks and original native
+hit-combo relations. Every 4F observation after a choice remains available,
+including execution, hitstun and guard. `prepare_transition_holds` separately
+marks source-proven maintained direction/D inputs until the next real choice,
+input/facing change or bout boundary. Maintained inputs are not fresh tactical
+choices; an ongoing attack animation is not relabeled as a new attack.
+Full prefix burn-in, original phase streams and per-node/hold group IDs are
+retained. Stage-two overlap/maintenance-normalized optimization is **not yet
+implemented or trained**; the sequence adapter is not an end-to-end result.
+
+### Historical position-only BC training
 
 Both variants start afresh from the protected **BC2100** source, SHA-256
 `a5396922bac9b19e9ecd6111ae8d016b0573e035875c03029df74c22d4b0abd0`.
@@ -321,7 +377,8 @@ Implementation: `tools/finetune_event_choice.py`, `rl/ppo_reference.py`,
 ### Position-history BC: offline results
 
 Snapshot: **2026-11-02 23:42 Shanghai time**. The pre-LSTM control completed both passes;
-the Actor residual is still training. Rows below use each run's best validation
+the Actor residual was still training at that historical snapshot; both
+position-only jobs have since finished and their unused weights were retired. Rows below use each run's best validation
 macro-NLL checkpoint at this snapshot, not equal-progress final models.
 
 | Model | Recordings processed | SGD updates | Validation macro NLL | Overall accuracy |
@@ -342,8 +399,9 @@ The control's completed run took **47,579.990 seconds** including validation
 
 Lower macro NLL has not produced uniform top-action accuracy gains: the control
 improves blocked-string continuation, while general-choice accuracy decreases
-slightly. There is no final ranking while the residual run is unfinished, and
-neither history variant has a completed native combat comparison. The prior
+slightly. These snapshot rows are not final equal-budget rankings. Later native
+evaluations and PPO results belong to their own campaigns; they do not change
+what the historical snapshot measured. The prior
 13 focused CPU/CUDA tests and each adapter's 102-update recorded-data smoke prove
 alignment, update and persistence paths, not stronger play.
 
@@ -475,11 +533,11 @@ default training objective or evidence that unmatched inputs are worthless.
 
 ## Known Issues and Next Steps
 
-1. **History-BC deployment is incomplete.** The typed 1511D/1506D Actor artifacts
-   have offline training and restore evidence. A verified native history builder,
-   PPO adapter and continuation contract are still required before using them
-   in live PPO or claiming an improved BC combat node. The Critic has no new
-   explicit position-history branch, although its LSTM retains recurrent memory.
+1. **History and training stages need separate validation.** The current1547
+   Actor has a typed native-history/PPO path; this does not imply compatibility
+   with retired1511/1506 artifacts or arbitrary mid-rollout restore. Balanced
+   defense BC remains in progress, and stage-two sequence optimization remains
+   pending. Frozen native evaluation is needed before claiming stronger combat.
 2. **Representation and policy retention are different tests.** Lower validation
    NLL, stronger blocked-string recall or a local repair target cannot establish
    better neutral play. Complete the equal-budget BC comparison, inspect history
@@ -504,8 +562,8 @@ default training objective or evidence that unmatched inputs are worthless.
    Resets measured 36-40ms after initial startup; cold startup, prefix replay,
    native branch restoration and replay recording have different contracts.
    Original REP recording across fast resource-reuse Reset and arbitrary
-   mid-rollout recovery are not generally verified. Publish missing dependencies
-   and external artifact preparation before advertising clean-checkout training.
+   mid-rollout recovery are not generally verified. External artifact preparation and reproducible native dependencies are still
+   required before advertising clean-checkout training.
 
 ## Development History
 
@@ -576,45 +634,35 @@ interpreter is `.venv/python.exe`; a standard Windows venv may instead use
 Declared PPO dependencies pin SB3/sb3-contrib 2.9.0 and Torch 2.9.1; Lua uses
 lupa 2.6. `rl/run.py` configures RL/Platform source and worker import paths.
 `SOKURL_PLATFORM_ROOT` can select a prepared Platform directory. These install
-steps do not supply the unpublished local helpers, model or data artifacts.
+steps do not supply model, game or dataset artifacts.
 
 ### Current BC entry points
 
-The WIP tools currently use explicit local constants for the accepted corpus:
+The tools validate explicit local corpus paths and hashes. They do not download
+weights or datasets, and changing `--output` does not select another dataset.
 
 | Resource | Workspace-relative path |
 | --- | --- |
-| Verified all-frame features | `rl/runs/native-features720-isolated-20261027/` |
-| Corrected native settlement labels | `rl/runs/settlement-labels720-20261027/dataset.json` |
-| Train/validation position sidecars | `rl/runs/position-history-bc-prep-20261102/data/` |
-| Protected BC2100 weights | `rl/runs/protected-checkpoints/cp_bc_hitguard_20261029_a5396922/model.zip` |
+| Current-state feature export | `rl/runs/native-features720-isolated-20261027/` |
+| Native labels and source provenance | `rl/runs/settlement-labels720-20261027/dataset.json` |
+| Factual state-history sidecars | `rl/runs/action-state-bc-20261103/prepared/` |
+| Defense supplement | `rl/runs/defense-credit-labels-20261105/corpus/` |
+| Protected initial Actor | `rl/runs/protected-checkpoints/261104_3680/BC_261104_3680.pt` |
+| Required loader parent | `rl/runs/native-decision-bc-resume-20261028/epoch-001.zip` |
 
-Missing or hash-mismatched artifacts fail validation; changing only `--output`
-does not select another dataset. Inspect the actual CLI in a prepared workspace:
-
-```powershell
-.\.venv\python.exe -B rl/run.py prepare_position_history --help
-.\.venv\python.exe -B rl/run.py train_position_history_bc --help
-.\.venv\python.exe -B rl/run.py train_position_actor_residual_bc --help
-```
-
-For new, independently authorized runs, use fresh output directories:
+Inspect the entry points before allocating a fresh run:
 
 ```powershell
-.\.venv\python.exe -B rl/run.py train_position_history_bc `
-  --output rl/runs/history-control-example `
-  --history-learning-rate 0.003 --complete-warmup --no-early-stopping
-
-.\.venv\python.exe -B rl/run.py train_position_actor_residual_bc `
-  --output rl/runs/history-actor-residual-example `
-  --history-learning-rate 0.003 --complete-warmup --no-early-stopping
+.\.venv\python.exe -B rl/run.py train_first_stage_bc --help
+.\.venv\python.exe -B rl/run.py prepare_transition_bc --help
+.\.venv\python.exe -B rl/run.py prepare_transition_holds --help
+.\.venv\python.exe -B rl/run.py validate_transition_bc --help
 ```
 
-`--smoke` selects one training and one validation recording. Models use separate
-`position_history_actor_bc1511_v1` and `position_actor_past_residual_bc1506_v1`
-schemas, saving Actor/SGD/source hashes/order/RNG/progress. The loaders reject
-the wrong schema. Saved state alone is not a validated automatic resume CLI.
-Do not load these `.pt` files as ordinary PPO ZIPs or omit a history sidecar.
+The first-stage driver has no validated arbitrary mid-stage resume interface.
+Historical reports may refer to retired checkpoints; those are provenance, not
+supported launch targets. Retained local cleanup manifests identify deletions.
+Do not substitute another model or silently drop history to satisfy a path.
 
 ### PPO, inspection and legacy utilities
 
@@ -650,8 +698,8 @@ Local evidence used for this README includes:
 
 | Evidence | Path under `rl/runs/` |
 | --- | --- |
-| Current history-BC control | `position-history-bc-retry-20261102/train/report.json` |
-| Current Actor-residual BC | `position-actor-residual-bc-20261102/train/report.json` |
+| Historical history-BC control | `position-history-bc-retry-20261102/train/report.json` |
+| Historical Actor-residual BC | `position-actor-residual-bc-20261102/train/report.json` |
 | History preparation and quality | `position-history-bc-prep-20261102/data/report.json` |
 | A/B/C heldout and native comparison | `reference-abc-20261031/summary.txt`, `validation.csv`, `combat.csv` |
 | Fixed C100/C149 and reward/strategy diagnosis | `c-fixed-reference100-20261101/`, `strategy-drift-cause-20261101/diagnosis.txt` |
