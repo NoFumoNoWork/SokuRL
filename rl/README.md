@@ -609,8 +609,9 @@ Detailed historical interfaces are retained in local archives:
 
 ### Prepare the workspace
 
-Obtain the complete `rl/` module from the **RL branch** and place it beside an
-already prepared Platform installation:
+The integrated branch contains both `platform/` and `rl/`. For the historical
+**RL branch**, obtain the complete `rl/` folder and place it beside a prepared
+Platform installation. Both layouts use the same module boundary:
 
 ```text
 SokuRL/

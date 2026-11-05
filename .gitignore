@@ -1,0 +1,60 @@
+# Local environments and interpreter caches
+.venv/
+.venv-linux/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Runtime assets, private evidence and retired projects
+/th123_jp/
+/th123_jp_bak/
+/third_party/
+/ABORTED/
+/SokuSim/
+/docs/
+/reports/
+/runs/
+/outputs/
+/.codex/
+/.agents/
+/rl/runs/
+/rl/docs/
+/platform/logs/
+/platform/config/local/
+/rl/config/local/
+
+# Builds, models, recorded games and generated datasets
+build/
+dist/
+target/
+*.dll
+*.exe
+*.dat
+*.rep
+*.zip
+*.pt
+*.pth
+*.pkl
+*.onnx
+*.safetensors
+*.npz
+*.npy
+*.log
+
+# Local guidance is not repository source
+*.md
+!/README.md
+!/rl/README.md
+AGENT.md
+AGENTS.md
+AGENTS_*.md
+/current_state.txt
+
+# Editor and OS state
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
