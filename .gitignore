@@ -101,3 +101,9 @@ ABORTED/
 /docs/
 /reports/
 /runs/
+
+/platform/runs/
+
+/platform/reports/
+
+/platform/docs/
