@@ -64,3 +64,8 @@ Thumbs.db
 /platform/reports/
 
 /platform/docs/
+
+# Root-local tools and generated artifacts
+/.codex/
+/outputs/
+/teacher-churn-pytest-*/
