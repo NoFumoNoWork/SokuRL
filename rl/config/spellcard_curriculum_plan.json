@@ -1,0 +1,64 @@
+{
+  "status": "DESIGN_ONLY_NOT_TRAINING",
+  "current_implementation": {
+    "policy_actions": "63 actions, no card change or use",
+    "existing_native_inputs": "Logical E/changeCard and F/spellcard; not keyboard scan codes",
+    "existing_observation": "Both fighters' five hand ID/cost pairs, skills and special state reach the feature encoder. Future deck order is redacted.",
+    "teacher": "def_clc.lua card_use(ID) cycles ACT_AB until selected, then releases directions and issues ACT_BC",
+    "active_pressure_run": "Cards disabled; keep unchanged"
+  },
+  "stages": [
+    {
+      "stage": "execution",
+      "work": "Verify explicit card change/use input, affordability, real card consumption and native acceptance on both seats, with existing Platform interfaces.",
+      "gate": "Correct selected card consumed, unusable-card attempts identified, cards-off regression retained. Input issuance and accepted use remain separate. Verify grounded/airborne use, hit-confirm cancels and pre-input timing through the real 4F executor; the current busy-action mask must not silently forbid intended card cancels."
+    },
+    {
+      "stage": "versioned_action_extension",
+      "work": "Separate 65-action model retaining existing 63 actions plus change and use-selected-card. Do not overwrite PPO5000 or silently reload incompatible heads.",
+      "gate": "Old 63 logits can be copied exactly, but adding two unmasked actions changes normalization: do not claim identical complete policy probabilities."
+    },
+    {
+      "stage": "causal_teacher_data",
+      "work": "Record Marisa teacher card-enabled full matches: real input intent, hand/cost, selection, accepted use, outcome, ordinary movement/defense and decisions to retain cards. Existing cards-disabled datasets cannot teach these actions. Split complete games before sampling.",
+      "gate": "Never invent an operation from a later card animation. Preserve actual input buffering, recurrent history and four-frame student protocol."
+    },
+    {
+      "stage": "supervised_execution_warm_start",
+      "work": "Train reliable change/use timing and hit-confirm continuation, mixed with ordinary skills. Start a simple deck, then multiple card costs and slots.",
+      "gate": "Held-out selection/acceptance, waste, punish rate and ordinary-skill retention; not BC loss alone."
+    },
+    {
+      "stage": "online_value_learning",
+      "work": "Use PPO to choose when to spend or save in varied situations, then normal games and natural weather. Keep true HP and win objectives; no bonus merely for spending or accumulating cards.",
+      "gate": "Matched no-card comparison on net HP, KO/win rate, wasted cards, punish rate and retained play. Change curriculum by measured competence, not elapsed games."
+    },
+    {
+      "stage": "observation_only_extension",
+      "work": "Only if unlabeled trajectories add useful coverage: learn inverse dynamics from own labeled execution, validate identification on held-out games, then infer actions where identifiable. Keep ambiguous transitions for outcome/state learning rather than invented exact commands.",
+      "gate": "Show benefit over same-budget event BC. Offline inverse models may use future frames; deployed actor receives causal history only."
+    }
+  ],
+  "observation_learning_assessment": {
+    "possible": "BCO learns inverse dynamics from self-interaction; GAIfO learns from state-transition distributions; VPT learns an inverse model from labeled data to exploit unlabeled video.",
+    "project_recommendation": "Use available real God-AI inputs first. Opponent-only observation does not uniquely reveal buffer timing or card-selection intent. Other characters' card identities are not executable Marisa actions.",
+    "ppo_boundary": "Opponent trajectories are not on-policy student PPO samples. A separate imitation/outcome-learning update needs its own source and objective accounting.",
+    "risks": [
+      "Card-enabled hand states may be outside the distribution learned with cards disabled.",
+      "Natural weather changes cost, visibility and use conditions; Clear-only success is incomplete.",
+      "Rewarding card stock or card use directly can encourage hoarding or waste."
+    ]
+  },
+  "sources": [
+    "https://arxiv.org/abs/1805.01954",
+    "https://arxiv.org/abs/1807.06158",
+    "https://proceedings.neurips.cc/paper_files/paper/2022/hash/9c7008aff45b5d8f0973b23e1a22ada0-Abstract-Conference.html",
+    "platform/src/sokurl_platform/command_input.py",
+    "platform/src/sokurl_platform/native_reader.py",
+    "rl/src/soku_rl/policy/action63.py",
+    "rl/src/soku_rl/rl/danger_contract.py",
+    "rl/src/soku_rl/rl/danger_tokens.py",
+    "third_party/th123_ai/package/th123ai/script/def_clc.lua"
+  ],
+  "budget": "No card training started. Existing 500 pressure-course games remain unchanged."
+}
