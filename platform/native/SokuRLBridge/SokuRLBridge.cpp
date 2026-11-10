@@ -831,17 +831,18 @@ void clearControlledInput(SokuRLBridge::ResultCode result, bool neutral)
 
 bool isSupportedFixedWeather(std::uint32_t weather)
 {
-    return weather == 0 || weather == SokuLib::WEATHER_CLEAR ||
-        weather == SokuLib::WEATHER_TYPHOON;
+    // Wire zero releases the lock. The value after Clear encodes Sunny (ID 0).
+    return weather <= SokuLib::WEATHER_CLEAR + 1;
 }
 
 void enforceFixedWeather()
 {
     if (!g_fixedWeather)
         return;
-    const auto target = static_cast<SokuLib::Weather>(g_fixedWeather);
+    const auto target = g_fixedWeather == SokuLib::WEATHER_CLEAR + 1
+        ? SokuLib::WEATHER_SUNNY : static_cast<SokuLib::Weather>(g_fixedWeather);
     if (SokuLib::activeWeather != target || SokuLib::displayedWeather != target)
-        reinterpret_cast<ActivateWeatherFunction>(ACTIVATE_WEATHER)(g_fixedWeather, true);
+        reinterpret_cast<ActivateWeatherFunction>(ACTIVATE_WEATHER)(target, true);
     SokuLib::activeWeather = target;
     SokuLib::displayedWeather = target;
     SokuLib::weatherCounter = target == SokuLib::WEATHER_CLEAR ? 0 : 750;

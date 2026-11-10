@@ -4,7 +4,7 @@ Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell
 $root=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $source=Join-Path $root 'th123_jp'
 $destination=[IO.Path]::GetFullPath($Destination)
-if(-not $destination.StartsWith("$root\rl\runs\",[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $destination)){throw 'Fresh project-local private game directory required'}
+if(-not $destination.StartsWith('P:\SokuRL\',[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $destination)){throw 'Fresh P:\SokuRL private game directory required; D: game copies are disabled'}
 $files=@(Get-ChildItem -LiteralPath $source -File | Where-Object {$_.Name -notlike '*.bak*'})
 foreach($folder in @('modules','profile','th105')){
  $files+=@(Get-ChildItem -LiteralPath (Join-Path $source $folder) -File -Recurse)

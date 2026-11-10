@@ -9,6 +9,9 @@ from sokurl_platform import sokurl
     ('th123.exe - 应用程序错误','Windows application error'),
 ])
 def test_owned_error_dialog_fails_startup(monkeypatch,title,expected):
+    from sokurl_platform import startup_dialogs
+    # This is a title-classification test, not a desktop enumeration test.
+    monkeypatch.setattr(startup_dialogs, 'blocking_dialogs', lambda *args, **kwargs: [])
     seen=[]
     def titles(pid):
         seen.append(pid)

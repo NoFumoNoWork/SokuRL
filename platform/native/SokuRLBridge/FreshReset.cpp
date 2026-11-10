@@ -67,11 +67,16 @@ bool installFreshReset()
     return FlushInstructionCache(GetCurrentProcess(), nullptr, 0) != FALSE;
 }
 
+static bool testedCharacter(unsigned character)
+{
+    return character <= 1 || character == 5 || character == 16;
+}
+
 bool canStartFreshWorld(SokuLib::BattleManager *manager)
 {
     std::lock_guard<std::mutex> lock(settingsMutex);
     return enabled && !reuseCharacters && manager &&
-        unsigned(SokuLib::leftPlayerInfo.character) <= 1 && unsigned(SokuLib::rightPlayerInfo.character) <= 1 &&
+        testedCharacter(unsigned(SokuLib::leftPlayerInfo.character)) && testedCharacter(unsigned(SokuLib::rightPlayerInfo.character)) &&
         matches(settings[0], readSettings(SokuLib::leftPlayerInfo)) &&
         matches(settings[1], readSettings(SokuLib::rightPlayerInfo));
 }

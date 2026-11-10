@@ -41,7 +41,7 @@ def package(config):
 
 
 def identity():
-    paths = [Path(__file__),ROOT/'rl/src/soku_rl/rl/event_dataset.py',
+    paths = [Path(__file__),ROOT/'rl/tools/runtime_storage.py',ROOT/'rl/src/soku_rl/rl/event_dataset.py',
              ROOT/'rl/src/soku_rl/rl/event_training_data.py',ROOT/'rl/src/soku_rl/rl/charge_equivalence.py',
              ROOT/'rl/src/soku_rl/rl/settlement_labels.py',ROOT/'rl/src/soku_rl/rl/danger_contract.py',
              ROOT/'rl/src/soku_rl/rl/recurrent_action63.py',ROOT/'rl/src/soku_rl/rl/action63.py',
@@ -94,18 +94,41 @@ def index(args):
         caveat='Label receipt proof is not native student-controller replication. Feature export verifies again.'))
 
 
-def private_game(template,target):
-    """Same asset policy as the existing collector: only immutable DATs link."""
+def private_game(template,target,*,bridge=None):
+    """Keep private game bytes on P; local callers get a directory junction."""
+    from runtime_storage import STORAGE_ROOT, game_destination, link_directory, register_cleanup
     template=Path(template).resolve()
-    if not template.is_relative_to(ROOT) or not (template/'th123.exe').is_file():
-        raise ValueError('Existing project-local private game template required')
-    if shutil.disk_usage(ROOT).free<8*1024**3:raise RuntimeError('Disk reserve below8GiB')
+    if not any(template.is_relative_to(p.resolve()) for p in (ROOT,STORAGE_ROOT)) or not (template/'th123.exe').is_file():
+        raise ValueError('Existing project or P-storage game template required')
+    target,alias=game_destination(target,ROOT)
+    if not target.resolve().is_relative_to(STORAGE_ROOT.resolve()):
+        raise ValueError('Private game target escaped P storage')
+    if target.exists() or (alias is not None and alias.exists()):
+        raise ValueError('Fresh private game directory required')
+    target.parent.mkdir(parents=True,exist_ok=True)
+    if shutil.disk_usage(target.parent).free<8*1024**3:raise RuntimeError('P storage reserve below8GiB')
     def copy_asset(src,dst):
-        if Path(src).parent==template and Path(src).name.lower() in {'th123a.dat','th123b.dat','th123c.dat'}:
-            os.link(src,dst);return dst
+        source=Path(src)
+        immutable=(source.parent==template and source.name.lower() in {'th123a.dat','th123b.dat','th123c.dat'}) or (
+            source.parent==template/'th105' and source.name.lower() in {'th105a.dat','th105b.dat','th105c.dat'})
+        if immutable:
+            digest=sha256(source)
+            cache=STORAGE_ROOT/'runtime-assets'/digest/source.name
+            cache.parent.mkdir(parents=True,exist_ok=True)
+            if not cache.exists():
+                temporary=cache.with_name(cache.name+f'.{os.getpid()}.tmp')
+                shutil.copy2(source,temporary)
+                if sha256(temporary)!=digest:raise RuntimeError('Private immutable asset copy mismatch')
+                os.replace(temporary,cache)
+            if sha256(cache)!=digest:raise RuntimeError('Private immutable asset cache mismatch')
+            os.link(cache,dst);return dst
         return shutil.copy2(src,dst)
-    shutil.copytree(template,target,copy_function=copy_asset,ignore=shutil.ignore_patterns('replay'))
-    shutil.copy2(ROOT/'platform/build/bridge/Release/SokuRLBridge.dll',target/'modules/SokuRLBridge/SokuRLBridge.dll')
+    shutil.copytree(template,target,copy_function=copy_asset,ignore=shutil.ignore_patterns(
+        'replay','private-runtime-owner.json','private-archive-cleanup*'))
+    bridge = ROOT/'platform/build/bridge/Release/SokuRLBridge.dll' if bridge is None else Path(bridge).resolve()
+    shutil.copy2(bridge,target/'modules/SokuRLBridge/SokuRLBridge.dll')
+    register_cleanup(target)
+    if alias is not None:link_directory(alias,target)
 
 
 def export(args):

@@ -59,12 +59,15 @@ class WorkerConnection:
             raise ValueError("a worker game directory is required")
         if any(type(value) is not bool for value in (fresh_reset, record_replays, cards_disabled, combat_events,native_input_counters)):
             raise TypeError("reset/recording/cards switches must be booleans")
-        if fixed_weather not in (None, "clear", "typhoon"):
+        from sokurl_platform.bridge_shared import FIXED_WEATHER_IDS, WEATHER_CLEAR
+        if fixed_weather is not None and not (
+                isinstance(fixed_weather, str) and fixed_weather.lower() in FIXED_WEATHER_IDS or
+                type(fixed_weather) is int and 0 <= fixed_weather <= WEATHER_CLEAR):
             raise ValueError("unsupported fixed weather")
         if native_input_counters and not combat_events:
             raise ValueError('experimental native input counters require combat sidecar capability verification')
-        if fresh_reset and (not cards_disabled or fixed_weather != "clear" or record_replays):
-            raise ValueError("fresh reset requires Clear/cards-disabled and recording OFF in this integration")
+        if fresh_reset and (not cards_disabled or fixed_weather not in (None, "clear") or record_replays):
+            raise ValueError("fresh reset requires natural or Clear weather, cards disabled, and recording off")
         self.timeout = timeout
         self.closed = False
         self.broken = False

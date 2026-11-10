@@ -82,11 +82,19 @@ TRACE_SUBJECT_OBJECT = 2
 WEATHER_CLEAR = 21
 WEATHER_TYPHOON = 13
 FIXED_WEATHER_IDS = {
+    name: index for index, name in enumerate((
+        "sunny", "drizzle", "cloudy", "blue_sky", "hail", "spring_haze",
+        "heavy_fog", "snow", "sun_shower", "sprinkle", "tempest",
+        "mountain_vapor", "river_mist", "typhoon", "calm", "diamond_dust",
+        "dust_storm", "scorching_sun", "monsoon", "aurora", "twilight", "clear",
+    ))
+}
+FIXED_WEATHER_IDS.update({
     "clear": WEATHER_CLEAR,
     "fixed_clear": WEATHER_CLEAR,
     "typhoon": WEATHER_TYPHOON,
     "fixed_typhoon": WEATHER_TYPHOON,
-}
+})
 
 RESULT_NAMES = {
     0: "IDLE", 1: "ACCEPTED", 2: "COMPLETE", 3: "RELEASED",
@@ -656,17 +664,18 @@ class BridgeClient:
 
     def set_fixed_weather(self, weather: str | int | None) -> int:
         if weather is None:
-            weather_id = 0
+            return self._send(COMMAND_SET_FIXED_WEATHER, duration=0)
         elif isinstance(weather, str):
             try:
                 weather_id = FIXED_WEATHER_IDS[weather.lower()]
             except KeyError as error:
-                raise ValueError("fixed weather must be clear or typhoon") from error
-        elif type(weather) is int and weather in (WEATHER_CLEAR, WEATHER_TYPHOON):
+                raise ValueError("unknown fixed weather name") from error
+        elif type(weather) is int and 0 <= weather <= WEATHER_CLEAR:
             weather_id = weather
         else:
-            raise ValueError("fixed weather must be clear or typhoon")
-        return self._send(COMMAND_SET_FIXED_WEATHER, duration=weather_id)
+            raise ValueError("fixed weather must be a native ID from 0 through 21")
+        return self._send(COMMAND_SET_FIXED_WEATHER,
+                          duration=weather_id if weather_id else WEATHER_CLEAR + 1)
 
     def configure_trace(self, config: TraceConfig) -> int:
         if not isinstance(config, TraceConfig):

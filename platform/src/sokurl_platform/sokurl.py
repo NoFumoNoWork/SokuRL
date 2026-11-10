@@ -665,6 +665,37 @@ def _post_close(pid: int) -> int:
     return posted
 
 
+def shutdown_owned(process: psutil.Process, timeout: float) -> int:
+    """Close a launcher-owned process without rediscovering it by global PID scan.
+
+    Process.is_running checks creation identity, so a recycled PID is never closed.
+    An already-exited process is a successful, repeatable cleanup.
+    """
+    if timeout < 0:
+        raise ValueError("shutdown timeout must be nonnegative")
+    if not process.is_running():
+        return 0
+    _post_close(process.pid)
+    _, alive = psutil.wait_procs([process], timeout=timeout)
+    for current in alive:
+        try:
+            if current.is_running():
+                current.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    _, alive = psutil.wait_procs(alive, timeout=2.0)
+    for current in alive:
+        try:
+            if current.is_running():
+                current.kill()
+        except psutil.NoSuchProcess:
+            pass
+    _, alive = psutil.wait_procs(alive, timeout=2.0)
+    if any(current.is_running() for current in alive):
+        raise RuntimeError(f"failed to close owned process PID {process.pid}")
+    return 0
+
+
 def shutdown(timeout: float, pid: int | None) -> int:
     processes = [_select_process(pid)] if pid is not None else _game_processes()
     if not processes:
@@ -672,16 +703,7 @@ def shutdown(timeout: float, pid: int | None) -> int:
         return 0
     for process in processes:
         print(f"requesting graceful shutdown for PID {process.pid}")
-        _post_close(process.pid)
-    gone, alive = psutil.wait_procs(processes, timeout=timeout)
-    for process in alive:
-        print(f"graceful timeout; terminating PID {process.pid}")
-        process.terminate()
-    _, alive = psutil.wait_procs(alive, timeout=2.0)
-    for process in alive:
-        print(f"terminate timeout; killing PID {process.pid}")
-        process.kill()
-    psutil.wait_procs(alive, timeout=2.0)
+        shutdown_owned(process, timeout)
     print(f"shutdown complete ({len(processes)} process(es))")
     return 0
 

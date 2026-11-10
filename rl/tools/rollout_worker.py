@@ -25,14 +25,17 @@ def main():
         # Win32 named mutexes do not coordinate independent Wine servers.
         # Private writable profiles/INI files keep concurrent workers separate.
         game = os.environ["SOKURL_ISOLATED_GAME_ROOT"]
-        shutil.copytree(Path(config["game_directory"]), Path(game))
+        from event_bc import private_game
+        private_game(Path(config["game_directory"]), Path(game))
     configure_game(game)
-    backend = SokuGameBatch(config["launch_timeout"])
+    from sokurl_platform.weather_log import logged_weather_batch
+    weather_folder = Path(os.environ.get("SOKURL_WEATHER_LOG_ROOT", "P:/SokuRL/weather-records")) / str(os.getpid())
+    backend = logged_weather_batch(SokuGameBatch, weather_folder)(config["launch_timeout"])
     backend.fresh_reset = config.get("fresh_reset", False)
     backend.cards_disabled = config.get("cards_disabled", False)
     backend.fixed_weather = config.get("fixed_weather")
-    if backend.fresh_reset and (not backend.cards_disabled or backend.fixed_weather != "clear"):
-        raise ValueError("fresh reset requires explicit Clear/cards-disabled")
+    if backend.fresh_reset and (not backend.cards_disabled or backend.fixed_weather not in (None, "clear")):
+        raise ValueError("fresh reset requires natural or Clear weather and cards disabled")
     if config.get("record_replays", False):
         if backend.fresh_reset:
             raise NotImplementedError("official recording across native resource-reuse reset is not verified")

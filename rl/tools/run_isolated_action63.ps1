@@ -19,9 +19,8 @@ Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell
 $root=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 Set-Location $root
 $game=[IO.Path]::GetFullPath($GameDirectory);$out=[IO.Path]::GetFullPath($Output)
-foreach($path in @($game,$out)){
- if(-not $path.StartsWith("$root\rl\runs\",[StringComparison]::OrdinalIgnoreCase)){throw 'Private project-local paths required'}
-}
+if(-not $game.StartsWith('P:\SokuRL\',[StringComparison]::OrdinalIgnoreCase)){throw 'Private games must be on P:'}
+if(-not ($out.StartsWith("$root\rl\runs\",[StringComparison]::OrdinalIgnoreCase) -or $out.StartsWith('P:\SokuRL\runs\',[StringComparison]::OrdinalIgnoreCase))){throw 'Dedicated run output required'}
 if(Test-Path -LiteralPath $out){throw 'Preserve existing run'}
 if(-not (Test-Path -LiteralPath (Join-Path (Split-Path $game -Parent) 'game-copy.json'))){throw 'Audited private game copy required'}
 $exe=Join-Path $game 'th123.exe'
@@ -68,6 +67,8 @@ if($InitialPolicy){$arguments+=@('--initial-policy',$InitialPolicy)}
 if($AttackEntryReward){$arguments+='--attack-entry-reward'}
 @{pid=$PID;mode=$Mode;game=$game;command=@("$root/.venv/python.exe")+$arguments}|ConvertTo-Json -Depth 5|Set-Content "$out/launch.json"
 $failure=$null
+& "$root/.venv/python.exe" -B "$root/rl/tools/runtime_storage.py" register $game $PID
+if($LASTEXITCODE){throw 'Private archive cleanup registration failed'}
 try{
  & "$root/.venv/python.exe" @arguments *> "$out/console.log"
  if($LASTEXITCODE){throw 'Isolated training failed; see console.log'}
@@ -80,5 +81,7 @@ try{
  }
  if((Get-FileHash $bridge -Algorithm SHA256).Hash -ne $bridgeHash){throw 'Private Bridge unexpectedly changed'}
  @{private_settings_restored=$true;private_bridge_unchanged=$true;original_game_modified=$false;failure=[string]$failure}|ConvertTo-Json|Set-Content "$out/restoration.json"
+ & "$root/.venv/python.exe" -B "$root/rl/tools/runtime_storage.py" finish "$game/private-runtime-owner.json"
+ if($LASTEXITCODE){throw 'Private archive cleanup not confirmed; preserve cleanup log'}
 }
 if($failure){throw $failure}

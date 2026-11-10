@@ -39,9 +39,10 @@ def validate_budget(max_cycles,student_games):
 
 
 def route_private_game(cfg,game):
+    from runtime_storage import STORAGE_ROOT
     game=game.resolve()
-    if not game.is_relative_to(ROOT/'rl/runs') or not (game/'th123.exe').is_file():
-        raise ValueError('Existing project-local private game required')
+    if not game.is_relative_to(STORAGE_ROOT.resolve()) or not (game/'th123.exe').is_file():
+        raise ValueError('Existing P-storage private game required')
     if Path(os.environ.get('SOKURL_GAME_DIR','')).resolve()!=game:
         raise ValueError('Parent and worker game routes must agree')
     cfg['runtime']['game_directory']=str(game)

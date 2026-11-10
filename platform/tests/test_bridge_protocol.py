@@ -140,7 +140,7 @@ class BridgeProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.reset_episode(seed)
 
-    def test_fixed_weather_command_accepts_only_v1_weather(self):
+    def test_fixed_weather_command_keeps_sunny_distinct_from_release(self):
         client = bridge_shared.BridgeClient.__new__(bridge_shared.BridgeClient)
         sent = []
         client._send = lambda command, **kwargs: sent.append((command, kwargs)) or 1
@@ -148,7 +148,14 @@ class BridgeProtocolTests(unittest.TestCase):
         client.set_fixed_weather("fixed_typhoon")
         self.assertEqual(sent[0][1]["duration"], bridge_shared.WEATHER_CLEAR)
         self.assertEqual(sent[1][1]["duration"], bridge_shared.WEATHER_TYPHOON)
-        for value in ("sunny", 0, 12, True):
+        client.set_fixed_weather(None)
+        client.set_fixed_weather("sunny")
+        client.set_fixed_weather(0)
+        self.assertEqual([args["duration"] for _, args in sent[2:]], [0, 22, 22])
+        for name, native_id in bridge_shared.FIXED_WEATHER_IDS.items():
+            client.set_fixed_weather(name)
+            self.assertEqual(sent[-1][1]["duration"], native_id or 22)
+        for value in ("unknown", -1, 22, True):
             with self.assertRaises(ValueError):
                 client.set_fixed_weather(value)
 
