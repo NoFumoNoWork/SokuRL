@@ -106,8 +106,10 @@ def test_model_checkpoint_keeps_branch_optimizer_and_next_distribution(tmp_path)
 
 def test_private_game_overrides_yaml_and_requires_matching_parent(tmp_path,monkeypatch):
     import train_action63 as trainer
+    import runtime_storage
     monkeypatch.setattr(trainer,'ROOT',tmp_path)
-    game=tmp_path/'rl/runs/private/game';game.mkdir(parents=True)
+    monkeypatch.setattr(runtime_storage,'STORAGE_ROOT',tmp_path/'external')
+    game=tmp_path/'external/runtime-games/private/game';game.mkdir(parents=True)
     (game/'th123.exe').write_bytes(b'fixture')
     cfg=dict(runtime=dict(game_directory='original'))
     monkeypatch.setenv('SOKURL_GAME_DIR',str(game))

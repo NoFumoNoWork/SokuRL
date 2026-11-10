@@ -52,8 +52,9 @@ def load_game(root, game):
     root = Path(root).resolve()
     source = (root/game['source_manifest']).resolve()
     artifact = (root/game['artifact_root']).resolve()
-    if not source.is_relative_to(root) or not artifact.is_relative_to(root):
-        raise ValueError('Dataset source outside project')
+    allowed = (root, *(Path('P:/SokuRL', name).resolve() for name in ('datasets', 'run-data', 'runs')))
+    if not all(any(path.is_relative_to(base) for base in allowed) for path in (source, artifact)):
+        raise ValueError('Dataset source outside project storage')
     index_path = artifact/game.get('index_file', 'decisions.json.gz')
     if sha256(source) != game['source_sha256'] or sha256(index_path) != game['index_sha256']:
         raise ValueError('Dataset source/index hash changed')

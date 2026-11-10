@@ -14,13 +14,13 @@ CONTRACT = "factual1547_first_stage_three_class_bc_v1"
 
 
 class FirstStageData:
-    def __init__(self, factual, supplement):
+    def __init__(self, factual, supplement, *, expected_training_counts=None):
         self.factual = factual
         self.base = factual.base
         self.folder = Path(supplement)
         report = read_json(self.folder / "report.json")
         expected = set(self.base.train + self.base.validation)
-        if report["status"] != "PASS" or report["target_games"] != 643:
+        if report["status"] != "PASS" or report["target_games"] != len(expected):
             raise ValueError("Complete train/validation supplement required")
         self.supplements = {}
         self.counts = {}
@@ -61,7 +61,9 @@ class FirstStageData:
         totals = Counter()
         for game in self.base.train:
             totals.update(self.counts[game])
-        if totals != Counter(attack=138978, defense=28664, movement=41979):
+        inventory = (Counter(attack=138978, defense=28664, movement=41979)
+                     if expected_training_counts is None else Counter(expected_training_counts))
+        if set(inventory) != set(GROUPS) or any(v <= 0 for v in inventory.values()) or totals != inventory:
             raise ValueError("Unexpected complete first-stage inventory")
         self.training_counts = dict(totals)
         total = sum(totals.values())

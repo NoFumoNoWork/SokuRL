@@ -12,6 +12,7 @@ from soku_rl.rl.event_feature_store import SCHEMA, game_episodes
 from soku_rl.rl.settlement_labels import read_json,sha256
 from soku_rl.rl.source_stream import atomic_json
 from soku_rl.rl.feature_progress import read_progress, write_progress
+from runtime_storage import native_output_allowed
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -84,7 +85,7 @@ def main():
     parser.add_argument('--reuse-from',type=Path,nargs='*',default=[])
     args = parser.parse_args()
     out = args.output.resolve()
-    if not out.is_relative_to(ROOT/'rl/runs') or out.exists() != args.resume:
+    if not native_output_allowed(out) or out.exists() != args.resume:
         raise ValueError('New project-local output or explicit --resume required')
     required_memory = memory_requirement(args.workers,args.worker_memory_mib,args.reserve_memory_mib)
     import psutil

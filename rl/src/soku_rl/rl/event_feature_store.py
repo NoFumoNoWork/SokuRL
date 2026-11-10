@@ -4,6 +4,7 @@ This is a storage version, not a new policy observation. All actual frames,
 including a final incomplete 4F interval, retain their true phase and seat.
 """
 from pathlib import Path
+import mmap
 import os
 from zipfile import ZipFile, ZIP_DEFLATED
 
@@ -18,6 +19,7 @@ from soku_rl.rl.source_stream import atomic_json
 SCHEMA = 'native_event_features_ragged_v1'
 WIDTH = 1481
 CONTROL = 'NO_STUDENT_EXECUTOR_IN_RECORDED_TEACHER_GAME'
+SOURCE_STORAGE_ROOTS = tuple(Path('P:/SokuRL') / name for name in ('datasets', 'run-data', 'runs'))
 
 
 def source_metadata(root, entry):
@@ -26,8 +28,9 @@ def source_metadata(root, entry):
     game = entry['game']
     source = (root / game['source_manifest']).resolve()
     artifact = (root / game['artifact_root']).resolve()
-    if not source.is_relative_to(root) or not artifact.is_relative_to(root):
-        raise ValueError('Source outside project')
+    allowed = (root, *(p.resolve() for p in SOURCE_STORAGE_ROOTS))
+    if not all(any(path.is_relative_to(base) for base in allowed) for path in (source,artifact)):
+        raise ValueError('Source outside project and approved P data storage')
     check_file(source, game['source_sha256'])
     check_file(artifact / game.get('index_file', 'decisions.json.gz'), game['index_sha256'])
     binding, report = read_json(artifact / 'binding.json'), read_json(artifact / 'report.json')
@@ -68,7 +71,8 @@ def reuse_verified_cases(output, folders, dataset_folder, entries):
             if game_id not in selected or (output/(game_id+'.case.json')).exists():
                 continue
             receipt = folder/(game_id+'.case.json')
-            if (read_json(receipt) != case or case['native_parity'] != 'PASS_EVERY_FRAME_INCLUDING_KO' or
+            if (read_json(receipt) != case or case['native_parity'] not in (
+                    'PASS_EVERY_FRAME_INCLUDING_KO', 'LIVE_PRE_INPUT_NATIVE_KO') or
                     case['input_consumption'] != 'PASS_EVERY_FRAME_BOTH_SEATS'):
                 raise ValueError('Missing strict full-game acceptance receipt')
             for _ in game_episodes(folder,case,dataset_folder,selected[game_id]):
@@ -150,6 +154,46 @@ class FeatureWriter:
                 raise ValueError('Unexpected spool artifact; preserve it for inspection')
             path.unlink()
         self.folder.rmdir()
+
+
+class LiveFeatureWriter:
+    """Spool original observations until the native KO determines the length."""
+
+    def __init__(self, spool):
+        self.spool = Path(spool)
+        self.stream = self.spool.open('xb')
+        self.frames = 0
+
+    def append(self, frame, values):
+        array = np.asarray(values)
+        if (frame != self.frames or array.shape != (2, WIDTH) or
+                array.dtype != np.float32 or not np.isfinite(array).all()):
+            raise ValueError('Consecutive finite observations for both seats required')
+        self.stream.write(array.astype('<f4', copy=False).tobytes())
+        self.frames += 1
+
+    def close(self):
+        self.stream.close()
+
+    def finish(self, target, frames):
+        self.close()
+        if frames < 1 or frames != self.frames:
+            raise ValueError('Live features do not cover the complete native game')
+        target = Path(target)
+        pending = target.with_suffix('.pending.npz')
+        if target.exists():
+            raise FileExistsError(target)
+        with self.spool.open('rb') as source:
+            with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
+                values = np.ndarray((frames, 2, WIDTH), dtype='<f4', buffer=mapping)
+                with ZipFile(pending, 'x', compression=ZIP_DEFLATED, compresslevel=1) as archive:
+                    for phase in range(4):
+                        for seat in (0, 1):
+                            with archive.open(f'observations_{phase}_{seat}.npy', 'w', force_zip64=True) as stream:
+                                np.lib.format.write_array(stream, values[phase::4, seat], allow_pickle=False)
+                del values
+        pending.rename(target)
+        self.spool.unlink()
 
 
 def observations(path, frames):

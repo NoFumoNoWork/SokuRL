@@ -11,6 +11,41 @@ from soku_rl.rl.event_feature_store import FeatureWriter, observations, phase_fr
 from soku_rl.rl.settlement_labels import SCHEMA as LABEL_SCHEMA, sha256
 
 
+def external_metadata_fixture(tmp_path,monkeypatch):
+    from soku_rl.rl import event_feature_store as store
+    root=tmp_path/'project';root.mkdir()
+    external=tmp_path/'external/run-data';external.mkdir(parents=True)
+    monkeypatch.setattr(store,'SOURCE_STORAGE_ROOTS',(external,))
+    source=external/'source.json';artifact=external/'artifact';artifact.mkdir()
+    source.write_text(json.dumps(dict(status='PASS_NATIVE_KO',frames=2,
+        initial=dict(projection=dict(players=[dict(char=1),dict(char=1)])))))
+    index=artifact/'decisions.json.gz';index.write_bytes(b'fixture index; no execution')
+    report=dict(game_id='game',frames=2,source_sha256=sha256(source),index_sha256=sha256(index))
+    (artifact/'report.json').write_text(json.dumps(report))
+    (artifact/'binding.json').write_text(json.dumps(dict(replay=report,
+        source_game=dict(game_id='game',frames=2,world_seed=7))))
+    entry=dict(game_id='game',game=dict(**report,status='PASS',source_manifest=str(source),artifact_root=str(artifact)))
+    return store,root,source,entry
+
+
+def test_verified_external_source_storage(tmp_path,monkeypatch):
+    store,root,source,entry=external_metadata_fixture(tmp_path,monkeypatch)
+    result=store.source_metadata(root,entry)
+    assert result['source']==source.resolve() and result['world_seed']==7
+
+
+def test_external_source_still_checks_original_hash(tmp_path,monkeypatch):
+    store,root,source,entry=external_metadata_fixture(tmp_path,monkeypatch)
+    source.write_text('tampered')
+    with pytest.raises(ValueError):store.source_metadata(root,entry)
+
+
+def test_unapproved_external_source_rejected(tmp_path,monkeypatch):
+    store,root,source,entry=external_metadata_fixture(tmp_path,monkeypatch)
+    entry['game']['source_manifest']=str(tmp_path/'unapproved/source.json')
+    with pytest.raises(ValueError,match='approved P data storage'):store.source_metadata(root,entry)
+
+
 @pytest.mark.parametrize('frames', [1, 2, 3, 4, 5, 6, 7, 10, 13])
 def test_every_true_frame_exactly_once_no_terminal_padding(tmp_path, frames):
     writer = FeatureWriter(tmp_path / 'spool', frames)

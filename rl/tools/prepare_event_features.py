@@ -17,19 +17,51 @@ from soku_rl.rl.event_feature_store import (SCHEMA, CONTROL, FeatureWriter,
 from soku_rl.rl.settlement_labels import SCHEMA as LABEL_SCHEMA, check_file, load_corrected_shard, read_json, sha256
 from soku_rl.rl.source_stream import SourceChunkReader, atomic_json
 from soku_rl.rl.feature_progress import write_progress
+from runtime_storage import STORAGE_ROOT, native_output_allowed
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def import_live_case(out, dataset_folder, entry):
+    source = (ROOT / entry['game']['source_manifest']).resolve()
+    receipt = source.parent.parent / 'bc-features.json'
+    if not receipt.is_file():
+        return None
+    metadata = source_metadata(ROOT, entry)
+    live = read_json(receipt)
+    origin = 'LIVE_PRE_INPUT_NATIVE_KO'
+    expected = dict(schema=SCHEMA, game_id=entry['game_id'], frames=entry['game']['frames'],
+                    source_sha256=entry['game']['source_sha256'], control_contract=CONTROL,
+                    origin=origin, shard='bc-features.npz')
+    if any(live.get(key) != value for key, value in expected.items()):
+        raise ValueError(f'Live feature binding mismatch: {receipt}')
+    shard = metadata['source'].parent.parent / live['shard']
+    check_file(shard, live['sha256'])
+    labels = load_corrected_shard(dataset_folder, entry)
+    case = dict(live, split=entry['split'], labels_sha256=entry['labels_sha256'],
+                valid_labels=len(labels['labels']), native_parity=origin,
+                input_consumption='PASS_EVERY_FRAME_BOTH_SEATS', terminal_frame=live['frames'])
+    for _ in game_episodes(shard.parent, case, dataset_folder, entry):
+        pass
+    target = out / (entry['game_id'] + '.npz')
+    if target.exists():
+        check_file(target, live['sha256'])
+    else:
+        os.link(shard, target)
+    case['shard'] = target.name
+    atomic_json(out / (entry['game_id'] + '.case.json'), case)
+    return case
+
+
 def local(path):
     path = Path(path).resolve()
-    if not path.is_relative_to(ROOT):
-        raise ValueError('Project-local paths only')
+    if not any(path.is_relative_to(root.resolve()) for root in (ROOT,STORAGE_ROOT)):
+        raise ValueError('Project or P-storage paths only')
     return path
 
 
 def identity(out):
-    paths = [Path(__file__), ROOT/'rl/run.py']
+    paths = [Path(__file__), ROOT/'rl/run.py', ROOT/'rl/tools/runtime_storage.py']
     for pattern in ('rl/src/soku_rl/rl/event_feature_store.py', 'rl/src/soku_rl/rl/danger_tokens.py',
                     'rl/src/soku_rl/rl/danger_contract.py', 'rl/src/soku_rl/rl/combat_context.py',
                     'rl/src/soku_rl/rl/source_stream.py', 'rl/src/soku_rl/rl/settlement_labels.py',
@@ -79,8 +111,8 @@ def main():
     args = parser.parse_args()
     out, dataset_path, config_path, template = map(local, (
         args.output,args.dataset,args.config,args.game_template))
-    if not out.is_relative_to(ROOT/'rl/runs') or out == ROOT/'rl/runs':
-        raise ValueError('Dedicated run output required')
+    if not native_output_allowed(out):
+        raise ValueError('Native export workspace must be under P:/SokuRL/runs; D: payloads are disabled')
     dataset = read_json(dataset_path)
     if dataset['schema'] != LABEL_SCHEMA or dataset['status'] != 'PASS':
         raise ValueError('Verified native-settlement dataset required')
@@ -123,10 +155,15 @@ def main():
                 pass
             report['cases'].append(case)
         else:
-            pending.append(entry)
+            case = import_live_case(out, dataset_path.parent, entry)
+            if case is None:
+                pending.append(entry)
+            else:
+                report['cases'].append(case)
     write_progress(out/'progress.json',report)
     if not pending:
-        report.update(status='PASS_NATIVE_FEATURE_EXPORT',seconds=time.perf_counter()-started)
+        report.update(status='PASS_NATIVE_FEATURE_EXPORT', private_dll_restored=True,
+                      seconds=time.perf_counter()-started)
         atomic_json(out/'report.json',report)
         return
     import psutil
@@ -138,8 +175,8 @@ def main():
         ownership = read_json(campaign/'campaign.json')
         if ownership['dataset_sha256'] != requested['dataset_sha256']:
             raise ValueError('Campaign dataset mismatch')
-        allowed_games = {local(job['output'])/'game/th123.exe' for job in ownership['jobs']}
-        if out/'game/th123.exe' not in allowed_games:
+        allowed_games = {(local(job['output'])/'game/th123.exe').resolve() for job in ownership['jobs']}
+        if (out/'game/th123.exe').resolve() not in allowed_games:
             raise ValueError('Worker not owned by campaign')
     for process in psutil.process_iter(['name','exe']):
         if (process.info['name'] or '').lower() == 'th123.exe' and (
@@ -183,7 +220,7 @@ def main():
     try:
         with game_view(cfg,out,'features',20261027,num_envs=1) as (raw,interface,backend):
             for entry in pending:
-                if shutil.disk_usage(ROOT).free < 8*1024**3:
+                if shutil.disk_usage(out).free < 8*1024**3:
                     raise RuntimeError('Disk reserve below8GiB')
                 metadata = source_metadata(ROOT,entry)
                 labels = load_corrected_shard(dataset_path.parent,entry)

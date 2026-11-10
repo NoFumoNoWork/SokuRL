@@ -39,12 +39,8 @@ def main():
     out.mkdir(parents=True,exist_ok=False);torch.set_num_threads(1)
     cfg=prepare_config(args.config,out);cfg['episode']['max_frames']=NATIVE_HORIZON
     game=out/'runtime/game'
-    if shutil.disk_usage(ROOT).free<8*1024**3:raise RuntimeError('Insufficient disk reserve')
-    def copy_asset(src,dst):
-        if Path(src).suffix=='.dat':os.link(src,dst);return dst
-        return shutil.copy2(src,dst)
-    shutil.copytree(args.game_directory,game,copy_function=copy_asset,ignore=shutil.ignore_patterns('replay'))
-    shutil.copy2(ROOT/'platform/build/bridge/Release/SokuRLBridge.dll',game/'modules/SokuRLBridge/SokuRLBridge.dll')
+    from event_bc import private_game
+    private_game(args.game_directory,game)
     cfg['runtime']['game_directory']=str(game)
     for key in ('SOKURL_FAST_RESET_PROVIDER','SOKURL_ISOLATED_GAME_ROOT'):os.environ.pop(key,None)
     os.environ['SOKURL_GAME_DIR']=str(game);os.environ['SOKURL_COMPACT_OBSERVATION']='0'

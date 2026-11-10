@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from soku_rl.rl.source_stream import atomic_json
+from runtime_storage import STORAGE_ROOT
 
 ROOT=Path(__file__).resolve().parents[2]
 NATIVE_HORIZON=2147483647
@@ -29,6 +30,30 @@ def remaining_assignments(games,workers,slot,completed):
 
 
 def owned_game_pid(backend):return backend.request('status',[0])[0]['pid']
+
+
+def collector_config(path, out):
+    from pilot_state_pool import prepare_config
+
+    cfg = prepare_config(path, out)
+    if cfg['runtime']['fixed_weather'] != 'clear':
+        # Platform's fresh reset contract is restricted to Clear.
+        cfg['runtime']['fresh_reset'] = False
+    if os.environ.get('SOKURL_WEATHER_HP_AUDIT') == '1':
+        # The weather sweep is capture only. Its offline ledger reconciles
+        # measured HP separately from the contact-based training reward.
+        cfg['episode']['combat_reward'] = None
+    return cfg
+
+
+def verify_weather(backend, weather):
+    from sokurl_platform.bridge_shared import FIXED_WEATHER_IDS
+
+    status = backend.request('status', [0])[0]
+    expected = FIXED_WEATHER_IDS[weather.lower()] if isinstance(weather, str) else weather
+    if status['weather'] != expected:
+        raise RuntimeError(f"Expected fixed weather {weather}, got {status['weather']}")
+    return status['weather']
 
 
 def ko_terminal(terms,truncs,hp):
@@ -55,7 +80,6 @@ def one_game(args,session=None,previous_pid=None,observation_sink=None):
     import torch
     from omegaconf import OmegaConf
     from train_takeover import game_view
-    from pilot_state_pool import prepare_config
     from collect_cross_teaching import state
     from soku_rl.env.encoding import AGENTS,decode_action
     from soku_rl.env.observation.shared_native import SCHEMA,decode_shared
@@ -72,7 +96,7 @@ def one_game(args,session=None,previous_pid=None,observation_sink=None):
         from soku_rl.rl.behavior_decisions import BehaviorDecisions as DecisionIndex,SCHEMA as DECISION_SCHEMA
     from soku_rl.rl.source_stream import SourceWriter
     out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
-    cfg=prepare_config(args.config,out)
+    cfg=collector_config(args.config,out)
     cfg['episode']['max_frames']=NATIVE_HORIZON
     cfg['runtime']['game_directory']=str(args.game_directory.resolve())
     # No artificial7200F termination. Any unexpected truncation fails the job.
@@ -83,11 +107,11 @@ def one_game(args,session=None,previous_pid=None,observation_sink=None):
     os.environ['SOKURL_GAME_DIR']=str(args.game_directory.resolve())
     spec=cfg['rl']['kickstarting']['teacher'];package=ScriptPackage(ROOT/spec['package'],ROOT/spec['api_source'])
     seed=args.seed+args.game_index*1009;split='validation' if args.game_index%10==9 else 'train'
-    game_id=f'marisa-mirror-{args.game_index:06d}'
+    game_id=f"{getattr(args, 'game_prefix', 'marisa-mirror')}-{args.game_index:06d}"
     report=dict(status='RUNNING',game_id=game_id,split=split,god_seed=seed,frames=0,
         termination='NATIVE_KO_ONLY',student_updates=0,teacher_identity=package.fingerprint,
         script='01_marisa_main.ai',teacher_seeds=[seed,seed+1],proposal_consumption_mismatches=0)
-    start=time.perf_counter();writer=None;decision_index=None
+    start=time.perf_counter();writer=None;decision_index=None;features=None
     def reference(native):
         value=projection(native)
         return dict(frame=int(native.world['frame']),projection=value,digest=digest(value))
@@ -96,6 +120,10 @@ def one_game(args,session=None,previous_pid=None,observation_sink=None):
         context=game_view(cfg,out,'source',seed,num_envs=1) if session is None else nullcontext(session)
         with context as (raw,interface,backend):
             report.update(reset_source(raw,backend,seed,previous_pid))
+            weather = cfg['runtime']['fixed_weather']
+            if weather is not None and weather != 'clear':
+                report['fixed_weather'] = weather
+                report['native_weather_at_start'] = verify_weather(backend, weather)
             learning=raw.env;observations=raw.observations[0]
             current=[decode_shared(observations[a],schema=SCHEMA) for a in AGENTS]
             if any([int(n.players[0]['char']),int(n.players[1]['char'])]!=[1,1] for n in current):
@@ -105,12 +133,27 @@ def one_game(args,session=None,previous_pid=None,observation_sink=None):
             for s,actor in enumerate(actors):actor.actor=RecordedGodActor(actor.actor.policy,seed+s,api_type=SharedNativeAPI)
             writer=SourceWriter(out/'source',reference(current[0]))
             decision_index=DecisionIndex(game_id,split,reference(current[0]))
+            if getattr(args, 'export_bc_features', False):
+                from soku_rl.rl.event_feature_store import LiveFeatureWriter
+                from soku_rl.rl.danger_tokens import DangerBuilder, DangerLayout
+                from soku_rl.env.observation.shared_native import PUBLIC_FEATURES
+                features = LiveFeatureWriter(out/'bc-features.f32')
+                builders = [[DangerBuilder(DangerLayout(0, combat_state=True, current_only=True))
+                             for _ in AGENTS] for _ in range(4)]
             frame=0
             while True:
                 if frame%256==0:
-                    if shutil.disk_usage(ROOT).free<4*1024**3:raise RuntimeError('Disk reserve below4GiB')
+                    if weather is not None and weather != 'clear':
+                        verify_weather(backend, weather)
+                    if shutil.disk_usage(out).free<4*1024**3:raise RuntimeError('Disk reserve below4GiB')
                     if psutil.virtual_memory().available<512*1024**2:raise RuntimeError('Available RAM below512MiB; no truncated game counted')
                 segment=raw.reset_infos[0]['segment']
+                if features is not None:
+                    features.append(frame, [
+                        builders[frame % 4][seat].build(observations[agent][:PUBLIC_FEATURES],
+                            current[seat], segment=segment, control=(0., 0., 0., 0.))
+                        for seat, agent in enumerate(AGENTS)
+                    ])
                 if observation_sink is not None:
                     observation_sink(frame,observations,segment)
                 if any(n.world['stage_number']!=0 or n.world['bgm_number']!=0 for n in current):
@@ -137,6 +180,8 @@ def one_game(args,session=None,previous_pid=None,observation_sink=None):
                     report.update(frames=frame,seconds=time.perf_counter()-start)
                     write_json(out/'progress.json',report)
                 if ko_terminal(result[2][0],result[3][0],info['hp']):
+                    if weather is not None and weather != 'clear':
+                        report['native_weather_at_ko'] = verify_weather(backend, weather)
                     report['terminal']=dict(terminated=True,truncated=False,hp=list(info['hp']),frame=frame,reason='NATIVE_KO')
                     break
             indexed=decision_index.finish()
@@ -147,6 +192,16 @@ def one_game(args,session=None,previous_pid=None,observation_sink=None):
                 stream_sha256=hashlib.sha256((out/'source/stream.json').read_bytes()).hexdigest(),
                 decision_schema=DECISION_SCHEMA,decision_index_file='decisions.json',
                 decision_index_sha256=hashlib.sha256((out/'decisions.json').read_bytes()).hexdigest())
+            if weather is not None and weather != 'clear':
+                game['fixed_weather'] = weather
+            if features is not None:
+                from soku_rl.rl.event_feature_store import CONTROL, SCHEMA as FEATURE_SCHEMA, sha256
+                shard = out/'bc-features.npz'
+                features.finish(shard, frame)
+                write_json(out/'bc-features.json', dict(
+                    schema=FEATURE_SCHEMA, game_id=game_id, frames=frame, shard=shard.name,
+                    sha256=sha256(shard), source_sha256=game['stream_sha256'],
+                    control_contract=CONTROL, origin='LIVE_PRE_INPUT_NATIVE_KO'))
             write_json(out/'pool-game.json',dict(game=game,nodes=indexed['starts']))
             report.update(status='PASS_NATIVE_KO',frames=frame,nodes=len(indexed['starts']),
                 decisions=len(indexed['decisions']),
@@ -161,6 +216,8 @@ def one_game(args,session=None,previous_pid=None,observation_sink=None):
             write_json(out/'decisions-incomplete.json',partial)
         raise
     finally:
+        if features is not None:
+            features.close()
         report['seconds']=time.perf_counter()-start;write_json(out/'progress.json',report)
     return report
 
@@ -169,10 +226,9 @@ def persistent_worker(args):
     import copy
     from omegaconf import OmegaConf
     from train_takeover import game_view
-    from pilot_state_pool import prepare_config
     plan=json.loads(args.slot_plan.read_text())
     indices=plan['indices'];out=args.output.resolve()
-    cfg=prepare_config(args.config,out)
+    cfg=collector_config(args.config,out)
     cfg['episode']['max_frames']=NATIVE_HORIZON
     cfg['runtime']['game_directory']=str(args.game_directory.resolve())
     for key in ('SOKURL_FAST_RESET_PROVIDER','SOKURL_ISOLATED_GAME_ROOT'):os.environ.pop(key,None)
@@ -237,7 +293,8 @@ def coordinator(args):
     out=args.output.resolve()
     if out.exists():raise ValueError('Preserve existing output')
     if psutil.virtual_memory().available<6*1024**3:raise RuntimeError('Six collectors require >=6GiB available RAM at startup')
-    if shutil.disk_usage(ROOT).free<24*1024**3:raise RuntimeError('Require24GiB disk headroom for full games')
+    if shutil.disk_usage(out.parent if out.parent.exists() else Path(out.anchor)).free<24*1024**3:
+        raise RuntimeError('Require24GiB disk headroom on the output drive')
     gate=json.loads(args.acceptance.read_text())
     if gate.get('status')!='PASS_TRAINING_BRANCH_CONTINUATION':raise RuntimeError('Existing acceptance gate required')
     out.mkdir(parents=True);mutex=threading.Lock()
@@ -252,7 +309,8 @@ def coordinator(args):
     imported=[]
     if args.resume_from is not None:
         previous=args.resume_from.resolve()
-        if not previous.is_relative_to(ROOT/'rl/runs'):raise ValueError('Project-local resume required')
+        if not any(previous.is_relative_to(root.resolve()) for root in (ROOT/'rl/runs', STORAGE_ROOT/'runs')):
+            raise ValueError('Resume must use existing project run storage')
         old_identity=json.loads((previous/'identity.json').read_text())
         if old_identity['seed']!=args.seed:raise ValueError('Resume seed identity mismatch')
         for path in sorted(previous.glob('worker-*/marisa-*/pool-game.json')):
@@ -276,7 +334,8 @@ def coordinator(args):
         attack_decisions=sum(item[2].get('attack_decisions',0) for item in completed.values()))
     write_json(out/'progress.json',status)
     source=args.game_directory.resolve()
-    if not source.is_relative_to(ROOT):raise ValueError('Project-local private game required')
+    if not any(source.is_relative_to(root.resolve()) for root in (ROOT, STORAGE_ROOT)):
+        raise ValueError('Private game template must be in project storage')
     games=[]
     def copy_asset(src,dst):
         if Path(src).name in ('th123a.dat','th123b.dat','th123c.dat','th105a.dat','th105b.dat','th105c.dat'):
@@ -292,10 +351,14 @@ def coordinator(args):
         ROOT/'rl/src/soku_rl/env/reward.py',ROOT/'rl/src/soku_rl/rl/attack_decisions.py',
         ROOT/'rl/src/soku_rl/rl/behavior_decisions.py',ROOT/'rl/src/soku_rl/rl/actual_execution.py',
         ROOT/'rl/src/soku_rl/policy/god/strategy_probe.py']
+    if args.export_bc_features:
+        source_paths.extend(ROOT/'rl/src/soku_rl/rl'/name for name in (
+            'event_feature_store.py', 'danger_tokens.py', 'danger_contract.py'))
     write_json(out/'identity.json',dict(rl_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         platform_sha=subprocess.check_output(['git','rev-parse','platform'],cwd=ROOT,text=True).strip(),dirty=True,
         source_hashes={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in source_paths},
-        seed=args.seed,index_mode=args.index_mode,immutable_dat_hardlinks=True,private_mutable_configs=True,game_directories=list(map(str,games)),
+        seed=args.seed,index_mode=args.index_mode,export_bc_features=args.export_bc_features,
+        immutable_dat_hardlinks=True,private_mutable_configs=True,game_directories=list(map(str,games)),
         resume_from=str(args.resume_from) if args.resume_from else None,imported_games=len(imported),
         process_lifetime='ONE_GAME_PROCESS_PER_SLOT_WITH_FRESH_RESET'))
     for p in source_paths:
@@ -327,6 +390,8 @@ def coordinator(args):
             '--config',str(args.config.resolve()),'--output',str(folder),'--game-directory',str(games[slot]),
             '--games',str(args.games),'--workers',str(args.workers),'--slot-plan',str(plan),'--seed',str(args.seed)]
         command.extend(['--index-mode',args.index_mode])
+        if args.export_bc_features:
+            command.append('--export-bc-features')
         with (folder/'worker.stdout.log').open('wb') as stdout,(folder/'worker.stderr.log').open('wb') as stderr:
             process=subprocess.Popen(command,cwd=ROOT,stdout=stdout,stderr=stderr,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
@@ -383,8 +448,16 @@ def main():
     p.add_argument('--workers',type=int,default=6);p.add_argument('--game-index',type=int)
     p.add_argument('--slot-plan',type=Path);p.add_argument('--resume-from',type=Path)
     p.add_argument('--index-mode',choices=('behavior','actual'),default='behavior')
+    p.add_argument('--export-bc-features', action='store_true',
+                   help='Save unshifted BC observations during the original match')
     p.add_argument('--seed',type=int,default=20261027);args=p.parse_args()
-    if not args.output.resolve().is_relative_to(ROOT/'rl/runs'):raise ValueError('Project-local output required')
+    if args.export_bc_features:
+        if not args.output.resolve().is_relative_to((STORAGE_ROOT/'runs').resolve()):
+            p.error('--export-bc-features requires an output directory under P:/SokuRL/runs')
+        if args.index_mode != 'actual':
+            p.error('--export-bc-features requires --index-mode actual for BC labels')
+    elif not args.output.resolve().is_relative_to(ROOT/'rl/runs'):
+        raise ValueError('Project-local output required')
     if not 1<=args.games<=1000 or not 1<=args.workers<=6:raise ValueError('Bounded collection quota required')
     if args.slot_plan is not None:
         persistent_worker(args)
