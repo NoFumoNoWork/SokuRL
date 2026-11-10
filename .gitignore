@@ -72,3 +72,8 @@ Thumbs.db
 
 # Local checkpoint and environment selections
 /MATCH/config.toml
+
+# Local tool installations and generated nested run directories
+/rl/.tools/
+/rl/rl/runs/
+/platform/platform/runs/
