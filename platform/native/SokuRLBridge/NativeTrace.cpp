@@ -1,5 +1,6 @@
 #include "NativeTrace.hpp"
 #include "CombatCapture.hpp"
+#include "CharacterVtables.hpp"
 
 #include <BattleManager.hpp>
 #include <CharacterManager.hpp>
@@ -8,12 +9,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace
 {
-constexpr std::uint32_t PLAYER_VTABLES[] = {0x0085BF4C, 0x0085C37C};
-constexpr std::uint32_t OBJECT_VTABLES[] = {0x0085BEBC, 0x0085C2EC};
-constexpr std::uint32_t OBJECT_LIST_VTABLES[] = {0x0085BF1C, 0x0085C34C};
+using SokuRLBridge::CHARACTER_VTABLES;
+using SokuRLBridge::ORIGINAL_CHARACTER_COUNT;
 constexpr std::size_t SET_ACTION_SLOT = 2;
 constexpr std::size_t SET_SEQUENCE_SLOT = 3;
 constexpr std::size_t LIST_CREATE_OBJECT_SLOT = 1;
@@ -30,12 +31,12 @@ using CreateObjectFunction = void *(__thiscall *)(
 SokuRLBridge::BridgeMapping *g_mapping = nullptr;
 const std::uint64_t *g_currentFrame = nullptr;
 SokuRLBridge::TraceSink g_sink = nullptr;
-SetActionFunction g_playerSetAction[2]{};
-SetSequenceFunction g_playerSetSequence[2]{};
-SetActionFunction g_objectSetAction[2]{};
-SetSequenceFunction g_objectSetSequence[2]{};
-CreateObjectFunction g_createObject[2]{};
-HandleInputsFunction g_handleInputs[2]{};
+SetActionFunction g_playerSetAction[ORIGINAL_CHARACTER_COUNT]{};
+SetSequenceFunction g_playerSetSequence[ORIGINAL_CHARACTER_COUNT]{};
+SetActionFunction g_objectSetAction[ORIGINAL_CHARACTER_COUNT]{};
+SetSequenceFunction g_objectSetSequence[ORIGINAL_CHARACTER_COUNT]{};
+CreateObjectFunction g_createObject[ORIGINAL_CHARACTER_COUNT]{};
+HandleInputsFunction g_handleInputs[ORIGINAL_CHARACTER_COUNT]{};
 
 std::uint32_t bits(float value)
 {
@@ -190,9 +191,9 @@ void __fastcall handleInputsHook(void *self, void *)
 template<std::size_t Index>
 bool installCharacterHooks()
 {
-    auto **playerVtable = reinterpret_cast<void **>(PLAYER_VTABLES[Index]);
-    auto **objectVtable = reinterpret_cast<void **>(OBJECT_VTABLES[Index]);
-    auto **listVtable = reinterpret_cast<void **>(OBJECT_LIST_VTABLES[Index]);
+    auto **playerVtable = reinterpret_cast<void **>(CHARACTER_VTABLES[Index].player);
+    auto **objectVtable = reinterpret_cast<void **>(CHARACTER_VTABLES[Index].object);
+    auto **listVtable = reinterpret_cast<void **>(CHARACTER_VTABLES[Index].objectList);
     g_playerSetAction[Index] = reinterpret_cast<SetActionFunction>(SokuLib::TamperDword(
         &playerVtable[SET_ACTION_SLOT], setActionHook<Index, true>));
     g_playerSetSequence[Index] = reinterpret_cast<SetSequenceFunction>(SokuLib::TamperDword(
@@ -211,6 +212,12 @@ bool installCharacterHooks()
     return g_playerSetAction[Index] && g_playerSetSequence[Index] &&
         g_objectSetAction[Index] && g_objectSetSequence[Index] && g_createObject[Index];
 }
+
+template<std::size_t... Indices>
+bool installRosterHooks(std::index_sequence<Indices...>)
+{
+    return (installCharacterHooks<Indices>() && ...);
+}
 }
 
 namespace SokuRLBridge
@@ -223,6 +230,6 @@ bool installNativeTraceHooks(
     g_mapping = mapping;
     g_currentFrame = currentFrame;
     g_sink = sink;
-    return installCharacterHooks<0>() && installCharacterHooks<1>();
+    return installRosterHooks(std::make_index_sequence<ORIGINAL_CHARACTER_COUNT>{});
 }
 }
