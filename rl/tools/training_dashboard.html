@@ -12,8 +12,14 @@ h2 { margin: 0 0 12px; font-size: 16px }
 p { margin: 8px 0; color: #a8bad1 }
 header { display: flex; align-items: start; justify-content: space-between; gap: 16px }
 label { color: #d3e2f6; white-space: nowrap }
+button { cursor: pointer; background: #22314a; color: #e5eefc; border: 1px solid #445a77; border-radius: 6px; padding: 7px 12px }
+.controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: flex-end }
 select { background: #22314a; color: inherit; border: 1px solid #445a77; padding: 5px }
 #cards, #charts { display: grid; gap: 14px; margin-top: 18px }
+#lanes { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 12px; color: #a8bad1 }
+#opponent-legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 8px }
+#draw-weights { margin: 6px 0 0 }
+#lanes[hidden] { display: none }
 #cards { grid-template-columns: repeat(auto-fit,minmax(135px,1fr)) }
 #charts { grid-template-columns: repeat(auto-fit,minmax(min(100%,430px),1fr)) }
 article { background: #152136; border: 1px solid #273853; border-radius: 12px; padding: 15px }
@@ -21,41 +27,83 @@ strong { font-size: 22px; display: block; margin-top: 5px; font-variant-numeric:
 small { color: #a8bad1 }
 svg { display: block; width: 100%; height: auto; overflow: visible }
 .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px }
+.chart-panel { display: flex; flex-direction: column }
+.chart-footer { margin-left: auto; color: #79e3ad; font-variant-numeric: tabular-nums }
+.chart-footer.timeout-rate { color: #ff5252 }
 .error { color: #ff9c91 }
 </style>
 <header>
-  <div><h1>SokuRL · PPO 监控</h1><p id="run">读取日志…</p></div>
-  <label>对局显示 <select id="window"><option value="1" selected>逐局原值</option><option value="5">5 局滑动平均</option><option value="10">10 局滑动平均</option><option value="20">20 局滑动平均</option></select></label>
+  <div><h1 id="heading">SokuRL · PPO 监控</h1><p id="run">读取日志…</p></div>
+  <div class="controls"><button id="language" type="button" aria-label="Switch to English">English</button><label><span id="window-label">叠加滑动平均窗口</span> <select id="window"><option value="10" selected>10 局</option><option value="25">25 局</option><option value="50">50 局</option><option value="100">100 局</option></select></label></div>
 </header>
+<p id="explanation">按对手分别绘线，同色细线为逐局值，粗线为该对手最近 N 局平均；跳过其他对手，横轴保留累计局号。</p>
 <p id="status" role="status"></p>
 <section id="cards" aria-label="摘要"></section>
+<section id="lanes" aria-label="实例对手" hidden></section>
+<section id="opponent-legend" aria-label="对手颜色"></section>
+<p id="draw-weights" hidden></p>
 <section id="charts" aria-label="趋势图"></section>
 <script>
 const byId = id => document.getElementById(id);
 const palette = ["#68d8ff", "#ffae70", "#a9a0ff"];
 const finite = Number.isFinite;
-const format = (n, digits = 2) => finite(n) ? n.toLocaleString("zh-CN", {maximumFractionDigits: digits}) : "—";
+const format = (n, digits = 2) => finite(n) ? n.toLocaleString(language === "en" ? "en-US" : "zh-CN", {maximumFractionDigits: digits}) : "—";
 let data;
+
+let language = "zh";
+try { language = localStorage.getItem("sokurl-language") === "en" ? "en" : "zh"; } catch {}
+const english = {"暂无数据": "No data yet", "完成对局": "Completed games", "同期场均伤害": "Mean damage dealt", "同期场均净伤害": "Mean net damage", "累计胜率": "Win rate", "同期平均局长（F）": "Mean duration (frames)", "逐局原值": "Per-game value", "每局累计奖励（Prize）": "Episode return (Prize)", "已完成对局": "Completed games", "实战造成伤害": "Damage dealt", "每局持续时间（游戏帧 F）": "Game duration (frames)", "实战命中次数": "Hits landed", "PPO 策略变化 · Approx KL": "PPO policy change · Approx KL", "环境步": "Environment steps", "Critic 解释方差": "Critic explained variance", "训练记录值；优化续训按10局汇总": "Logged value; optimized continuation reports every 10 games", "受击 Churn 惩罚": "Pressure Churn penalty", "参考窗口记录": "Reference-window record", "× 超时": "× Timeout", "TRAINING": "Training", "PASS_TRAINING": "Training complete", "BLOCKED": "Blocked", "PREPARING": "Preparing", "EVALUATING_PPO_AFTER": "Evaluating"};
+const t = text => language === "en" ? (english[text] ?? text) : text;
+function applyLanguage() {
+  document.documentElement.lang = language === "en" ? "en" : "zh-CN";
+  document.title = byId("heading").textContent = language === "en" ? "SokuRL · PPO Monitor" : "SokuRL · PPO 监控";
+  byId("language").textContent = language === "en" ? "中文" : "English";
+  byId("language").setAttribute("aria-label", language === "en" ? "切换为中文" : "Switch to English");
+  byId("window-label").textContent = language === "en" ? "Moving-average window" : "叠加滑动平均窗口";
+  for (const option of byId("window").options) option.textContent = language === "en" ? `${option.value} games` : `${option.value} 局`;
+  byId("explanation").textContent = language === "en" ? "Each opponent has its own color. Thin lines show raw values; thick lines show the last N games against that opponent. The x-axis keeps cumulative game numbers." : "按对手分别绘线，同色细线为逐局值，粗线为该对手最近 N 局平均；跳过其他对手，横轴保留累计局号。";
+  byId("cards").setAttribute("aria-label", language === "en" ? "Summary" : "摘要");
+  byId("charts").setAttribute("aria-label", language === "en" ? "Trends" : "趋势图");
+  if (!data) byId("run").textContent = language === "en" ? "Loading logs…" : "读取日志…";
+  render();
+}
+
 
 function series(rows, x, key, label, window = 1) {
   return {label, points: rows.map((row, i) => {
-    if (!finite(row[key])) return [row[x], null];
-    const values = rows.slice(Math.max(0, i - window + 1), i + 1).map(r => r[key]).filter(finite);
+    if (i+1<window || !finite(row[key])) return [row[x], null];
+    const values = rows.slice(i-window+1, i+1).map(r => r[key]).filter(finite);
+    if(values.length!==window)return [row[x],null];
     return [row[x], values.reduce((a, b) => a + b, 0) / values.length];
   })};
 }
 
-function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false} = {}) {
+const opponentStyles = new Map([
+  [1, ["魔理沙", "Marisa", "#ffd54f"]],
+  [0, ["灵梦", "Reimu", "#ff5252"]],
+  [16, ["琪露诺", "Cirno", "#5baaff"]],
+  [5, ["妖梦", "Youmu", "#45d987"]]
+]);
+const unknownOpponent = ["未知对手", "Unknown opponent", "#aab6c8"];
+
+function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false, markerGames = new Map(), markerKind, timeoutMargins = new Map(), footer, footerClass = ""} = {}) {
   const panel = document.createElement("article");
+  panel.className = "chart-panel";
   const header = document.createElement("h2");
-  header.textContent = title;
+  header.textContent = t(title);
   panel.append(header);
   byId("charts").append(panel);
   const points = lines.flatMap(line => line.points).filter(([, y]) => finite(y));
   if (!points.length) {
     const hint = document.createElement("p");
-    hint.textContent = empty;
+    hint.textContent = t(empty);
     panel.append(hint);
+    if (footer) {
+      const note = document.createElement("p");
+      note.className = `chart-footer ${footerClass}`.trim();
+      note.textContent = footer;
+      panel.append(note);
+    }
     return;
   }
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -75,7 +123,7 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
   const pad = (high - low) * .08 || .01;
   const bottom = min ?? low - pad, top = max ?? high + pad;
   const xAt = n => right === left ? 285 : 62 + 441 * (n - left) / (right - left);
-  const yAt = n => 160 - 145 * (n - bottom) / (top - bottom);
+  const yAt = n => 160 - 145 * (Math.max(bottom, Math.min(top, n)) - bottom) / (top - bottom);
   for (let i = 0; i <= 4; i++) {
     const value = bottom + (top - bottom) * i / 4, y = yAt(value);
     if (zeroLine && i !== 4 && Math.abs(y - yAt(0)) < 12) continue;
@@ -88,16 +136,42 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
     mark("text", {x: Math.abs(y - yAt(top)) < 12 ? 511 : 57, y: y + 4,
       "text-anchor": "end", fill: "#e5eefc", "font-size": 11}, "0");
   }
-  const tickX = left === right ? [left] : [left, Math.round((left + right) / 2), right];
+  const gameGrid = lines.some(line => line.raw);
+  let tickX = left === right ? [left] : [left, Math.round((left + right) / 2), right];
+  let gridStep;
+  if (gameGrid && right > left) {
+    const desiredStep = Math.max(1, (right - left) / 5);
+    const magnitude = 10 ** Math.floor(Math.log10(desiredStep));
+    const multiplier = [1, 2, 5, 10].find(value => value * magnitude >= desiredStep);
+    const step = multiplier * magnitude;
+    gridStep = step / 2;
+    tickX = [];
+    for (let value = Math.ceil(left / step) * step; value <= right; value += step) {
+      tickX.push(value);
+    }
+  }
+  if (gameGrid) {
+    const gridX = gridStep ? [] : tickX;
+    if (gridStep) {
+      for (let value = Math.ceil(left / gridStep) * gridStep; value <= right; value += gridStep) {
+        gridX.push(value);
+      }
+    }
+    for (const value of new Set(gridX)) {
+      mark("line", {x1: xAt(value), x2: xAt(value), y1: 15, y2: 160,
+        stroke: "#314763", "stroke-width": .7, opacity: .65});
+    }
+  }
   for (const value of new Set(tickX)) {
     mark("text", {x: xAt(value), y: 177, "text-anchor": "middle", fill: "#b7c8df", "font-size": 11}, format(value));
   }
-  mark("text", {x: 285, y: 195, "text-anchor": "middle", fill: "#b7c8df", "font-size": 12}, xLabel);
+  mark("text", {x: 285, y: 195, "text-anchor": "middle", fill: "#b7c8df", "font-size": 12}, t(xLabel));
   const legend = document.createElement("div");
   legend.className = "legend";
   panel.append(legend);
-  lines.forEach(({label, points}, index) => {
-    const color = palette[index % palette.length];
+  const legendLabels = new Set();
+  lines.forEach(({label, legendLabel, points, dim = false, color: lineColor, raw = false}, index) => {
+    const color = lineColor ?? palette[index % palette.length];
     let path = "", move = true;
     for (const [x, y] of points) {
       if (!finite(y)) { move = true; continue; }
@@ -105,62 +179,173 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
       move = false;
     }
     if (!path) return;
-    mark("path", {d: path, fill: "none", stroke: color, "stroke-width": 2});
+    mark("path", {d: path, fill: "none", stroke: color, "stroke-width": dim ? 1 : 2.5, opacity: dim ? .4 : 1});
     for (const [x, y] of points) {
       if (!finite(y)) continue;
-      const dot = mark("circle", {cx: xAt(x), cy: yAt(y), r: points.length > 200 ? 2 : 3, fill: color});
+      const marker = raw && markerGames.has(x)
+        ? opponentStyles.get(markerGames.get(x)) ?? unknownOpponent : null;
+      let dot;
+      if (marker && markerKind === "timeout") {
+        const cx = xAt(x), cy = yAt(y), radius = 4;
+        const margin = timeoutMargins.get(x);
+        let shape;
+        if (margin > 0) {
+          shape = `M${cx},${cy-radius}L${cx+radius},${cy+radius}L${cx-radius},${cy+radius}Z`;
+        } else if (margin < 0) {
+          shape = `M${cx-radius},${cy-radius}L${cx+radius},${cy-radius}L${cx},${cy+radius}Z`;
+        } else {
+          shape = `M${cx},${cy-radius}L${cx+radius},${cy}L${cx},${cy+radius}L${cx-radius},${cy}Z`;
+        }
+        dot = mark("path", {
+          d: shape, stroke: margin > 0 ? "#ffffff" : marker[2], "stroke-width": margin > 0 ? 0.8 : 1,
+          fill: finite(margin) ? marker[2] : "none", "data-timeout": "true"
+        });
+      } else {
+        dot = mark("circle", {cx: xAt(x), cy: yAt(y), r: marker ? 4 : dim ? 1.5 : points.length > 200 ? 2 : 3, fill: marker ? marker[2] : color, opacity: marker ? 1 : dim ? .4 : 1});
+      }
       const tip = document.createElementNS(svg.namespaceURI, "title");
-      tip.textContent = `${label} · ${xLabel} ${format(x)} · ${format(y, 6)}`;
+      const opponentLabel = marker ? ` · ${marker[language === "en" ? 1 : 0]}` : "";
+      tip.textContent = `${t(label)} · ${t(xLabel)} ${format(x)} · ${format(y, 6)}${opponentLabel}`;
+      if (marker && markerKind === "timeout" && finite(timeoutMargins.get(x))) {
+        tip.textContent += ` · ${language === "en" ? "Final HP difference" : "终局血量差"} ${format(timeoutMargins.get(x))}`;
+      }
       dot.append(tip);
     }
-    const key = document.createElement("span");
-    key.style.color = color;
-    key.textContent = label;
-    legend.append(key);
+    const legendText = legendLabel ?? t(label);
+    if (!legendLabels.has(legendText)) {
+      const key = document.createElement("span");
+      key.style.color = legendLabel ? "#ffffff" : color;
+      key.textContent = legendText;
+      legend.append(key);
+      legendLabels.add(legendText);
+    }
   });
+  if (markerKind) {
+    if (markerKind === "timeout") {
+      const meaning = document.createElement("span");
+      meaning.textContent = language === "en"
+        ? "▲ HP lead · ▼ HP deficit · ◆ HP tie"
+        : "▲ 优势超时 · ▼ 劣势超时 · ◆ 平血超时";
+      legend.append(meaning);
+    }
+    if (markerKind === "win") {
+      const meaning = document.createElement("span");
+      meaning.style.color = "#ffffff";
+      meaning.textContent = language === "en" ? "● Win" : "● 胜场";
+      legend.append(meaning);
+    }
+  }
+  if (footer) {
+    const note = document.createElement("span");
+    note.className = `chart-footer ${footerClass}`.trim();
+    note.textContent = footer;
+    legend.append(note);
+  }
 }
 
 function render() {
   if (!data) return;
   const n = Number(byId("window").value), games = data.games;
-  const combo = data.validation.map(row => ({...row, percent: 100 * row.accuracy}));
-  const last = combo.at(-1);
   byId("run").textContent = data.name;
   const age = Math.max(0, Math.round(Date.now() / 1000 - data.report_mtime));
-  byId("status").textContent = `日志状态 ${data.status} · PID ${data.pid ?? "—"} · 上次写入 ${age} 秒前`;
+  byId("status").textContent = language === "en" ? `Log status ${t(data.status)} · PID ${data.pid ?? "—"} · Last write ${age}s ago · ${games.length} games plotted · Summarized every ${data.summary_games ?? 1} games` : `日志状态 ${data.status} · PID ${data.pid ?? "—"} · 上次写入 ${age} 秒前 · 图表统计至第${games.at(-1)?.game ?? "—"}局 · 每${data.summary_games ?? 1}局汇总`;
   byId("status").className = "";
   byId("cards").replaceChildren();
   byId("charts").replaceChildren();
+  const lanes = byId("lanes");
+  lanes.replaceChildren();
+  lanes.hidden = !data.lanes?.length;
+  lanes.setAttribute("aria-label", language === "en" ? "Instance opponents" : "实例对手");
+  const opponentName = id => opponentStyles.get(id)?.[language === "en" ? 1 : 0] ?? "—";
+  for (const lane of data.lanes ?? []) {
+    const item = document.createElement("span");
+    const current = opponentName(lane.current), previous = opponentName(lane.previous);
+    item.textContent = language === "en"
+      ? `Instance ${lane.slot + 1}: ${current} (${previous})`
+      : `实例${lane.slot + 1}：${current}（${previous}）`;
+    lanes.append(item);
+  }
+  const roleLegend = byId("opponent-legend");
+  roleLegend.replaceChildren();
+  roleLegend.setAttribute("aria-label", language === "en" ? "Opponent colors" : "对手颜色");
+  const rolesPresent = new Set(games.map(row => row.opponent));
+  for (const lane of data.lanes ?? []) {
+    if (lane.current !== null) rolesPresent.add(lane.current);
+    if (lane.previous !== null) rolesPresent.add(lane.previous);
+  }
+  for (const id of rolesPresent) {
+    const style = opponentStyles.get(id) ?? unknownOpponent;
+    const item = document.createElement("span");
+    const dot = document.createElement("span");
+    dot.textContent = "● ";
+    dot.style.color = style[2];
+    item.append(dot, document.createTextNode(style[language === "en" ? 1 : 0]));
+    roleLegend.append(item);
+  }
+  const weights = byId("draw-weights");
+  weights.hidden = !data.draw_weights;
+  if (data.draw_weights) {
+    const title = language === "en" ? "Next draw probabilities" : "下次抽签概率";
+    const roles = [...opponentStyles.keys()].filter(id => data.draw_weights[id] !== undefined).map(id =>
+      `${opponentName(id)} ${format(100 * data.draw_weights[id], 1)}%`);
+    weights.textContent = `${title} · ${roles.join("　")}`;
+  }
   const average = key => series(games, "game", key, "", n).points.at(-1)?.[1];
   const summaries = [
-    ["完成对局", `${games.length} / ${data.target ?? "—"}`],
-    [`近 ${Math.min(n, games.length)} 局平均奖励`, format(average("reward"), 4)],
+    ["完成对局", `${data.completed ?? games.length} / ${data.target ?? "—"}`],
+    [language === "en" ? `Mean return · last ${n} games` : `最近${n}局平均奖励`, format(average("reward"), 4)],
     ["同期场均伤害", format(average("dealt"))],
     ["同期场均净伤害", format(average("net"))],
     ["累计胜率", games.some(row => finite(row.win)) ?
       `${format(100 * games.filter(row => row.win === 1).length / games.filter(row => finite(row.win)).length)}%` : "—"],
-    ["最近离线连段准确率", last ? `${format(last.percent)}% · ${last.labels} 样本` : "待验证"]
+    ["同期平均局长（F）", format(average("frames"))]
   ];
   for (const [label, value] of summaries) {
     const card = document.createElement("article");
     const title = document.createElement("small"), number = document.createElement("strong");
-    title.textContent = label;
+    title.textContent = t(label);
     number.textContent = value;
     card.append(title, number);
     byId("cards").append(card);
   }
-  const game = (key, label, window = n) => series(games, "game", key, label, window);
-  const display = n === 1 ? "逐局原值" : `${n} 局滑动平均`;
-  chart("每局累计奖励（Prize）", "已完成对局", [game("reward", display)]);
-  chart("实战造成伤害", "已完成对局", [game("dealt", display)]);
-  chart("实战命中次数", "已完成对局", [game("hits", display)]);
-  chart("离线命中连段选招准确率（%）", "checkpoint 环境步",
-    [series(combo, "step", "percent", "固定验证集 top-1")], "等待固定验证报告或 checkpoint 探针。", {min: 0, max: 100});
+  const gameLines = key => [...new Set(games.map(row => row.opponent))].flatMap(opponent => {
+    const rows = games.filter(row => row.opponent === opponent);
+    const style = opponentStyles.get(opponent) ?? unknownOpponent;
+    const name = style[language === "en" ? 1 : 0];
+    const meanLabel = language === "en" ? `${n}-game moving average` : `${n}局滑动平均`;
+    return [
+      {...series(rows, "game", key, `${name} · ${t("逐局原值")}`, 1), dim: true, raw: true, color: style[2], legendLabel: t("逐局原值")},
+      {...series(rows, "game", key, `${name} · ${meanLabel}`, n), color: style[2], legendLabel: meanLabel}
+    ];
+  });
+  chart("每局累计奖励（Prize）", "已完成对局", gameLines("reward"), "暂无数据", {zeroLine: true});
+  const winWindow = 5 * n;
+  const recentGames = games.slice(-winWindow);
+  const knownResults = recentGames.filter(row => row.win === 0 || row.win === 1);
+  const wins = knownResults.filter(row => row.win === 1).length;
+  const rate = knownResults.length ? `${format(100 * wins / knownResults.length)}%` : "—";
+  const sample = `${wins}/${knownResults.length}`;
+  const partial = recentGames.length < winWindow || knownResults.length < recentGames.length;
+  const recentWinLabel = language === "en"
+    ? `Last ${winWindow} games · Win rate ${rate} (${sample}${partial ? `; ${knownResults.length} results available` : ""})`
+    : `近${winWindow}场胜率 ${rate}（${sample}${partial ? `；现有${knownResults.length}场有效结果` : ""}）`;
+  chart("实战造成伤害", "已完成对局", gameLines("dealt"), "暂无数据",
+    {min: 0, max: 10000, markerKind: "win", markerGames: new Map(games.filter(row => row.win === 1).map(row => [row.game, row.opponent])), footer: recentWinLabel});
+  const knownTimeouts = recentGames.filter(row => typeof row.timeout === "boolean");
+  const timeoutCount = knownTimeouts.filter(row => row.timeout).length;
+  const timeoutRate = knownTimeouts.length ? `${format(100 * timeoutCount / knownTimeouts.length)}%` : "—";
+  const timeoutPartial = recentGames.length < winWindow || knownTimeouts.length < recentGames.length;
+  const recentTimeoutLabel = language === "en"
+    ? `Last ${winWindow} games · Timeout rate ${timeoutRate} (${timeoutCount}/${knownTimeouts.length}${timeoutPartial ? `; ${knownTimeouts.length} results available` : ""})`
+    : `近${winWindow}场超时率 ${timeoutRate}（${timeoutCount}/${knownTimeouts.length}${timeoutPartial ? `；现有${knownTimeouts.length}场有效结果` : ""}）`;
+  chart("每局持续时间（游戏帧 F）", "已完成对局", gameLines("frames"), "暂无数据",
+    {min: 0, max: 7200, markerKind: "timeout", timeoutMargins: new Map(games.filter(row => row.timeout).map(row => [row.game, row.timeout_margin])), markerGames: new Map(games.filter(row => row.timeout).map(row => [row.game, row.opponent])), footer: recentTimeoutLabel, footerClass: "timeout-rate"});
+  chart("实战命中次数", "已完成对局", gameLines("hits"));
   chart("PPO 策略变化 · Approx KL", "环境步", [series(data.scalars, "step", "approx_kl", "Approx KL")]);
   chart("Critic 解释方差", "环境步",
-    [series(data.scalars, "step", "explained_variance", "单个 rollout · 采样时的价值预测")],
+    [series(data.scalars, "step", "explained_variance", "训练记录值；优化续训按10局汇总")],
     "暂无数据", {max: 1, zeroLine: true});
-  chart("受击 Churn 惩罚", "环境步", [series(data.pressure, "step", "penalty", "单个参考窗口 · minibatch 均值 · 未乘系数上限")]);
+  if(data.pressure.length)chart("受击 Churn 惩罚", "环境步", [series(data.pressure, "step", "penalty", "参考窗口记录")]);
 }
 
 async function refresh() {
@@ -171,12 +356,18 @@ async function refresh() {
     data = result;
     render();
   } catch (error) {
-    byId("status").textContent = `读取失败 · ${error.message}`;
+    byId("status").textContent = `${language === "en" ? "Read failed" : "读取失败"} · ${error.message}`;
     byId("status").className = "error";
   } finally {
     setTimeout(refresh, 5000);
   }
 }
+byId("language").addEventListener("click", () => {
+  language = language === "en" ? "zh" : "en";
+  try { localStorage.setItem("sokurl-language", language); } catch {}
+  applyLanguage();
+});
+applyLanguage();
 byId("window").addEventListener("change", render);
 refresh();
 </script>

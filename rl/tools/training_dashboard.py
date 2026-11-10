@@ -2,6 +2,9 @@
 
 import argparse
 import csv
+import hashlib
+from collections import Counter
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -15,8 +18,52 @@ RUNS = ROOT / "rl/runs"
 PAGE = Path(__file__).with_suffix(".html")
 
 
-def read_report(run):
-    return json.loads((run / "report.json").read_text(encoding="utf-8-sig"))
+@lru_cache(maxsize=8)
+def _json_at(path, mtime):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def read_json(path):
+    return _json_at(str(path),path.stat().st_mtime_ns)
+
+
+def read_report(run, *, current_stage_only=False):
+    report=dict(read_json(run/'report.json'))
+    if 'additional_games' in report:
+        # Completed episodes are published immediately; report.json flushes every ten games.
+        recorded = []
+        for folder in sorted(run.glob('phase-*'), key=lambda path: int(path.name.split('-')[-1])):
+            ledger = folder / 'student-episodes.jsonl'
+            if not ledger.is_file():
+                continue
+            for line in ledger.read_text(encoding='utf-8').splitlines():
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    break  # Ignore a final line that is still being written.
+                recorded.append(dict(row, phase=int(folder.name.split('-')[-1])))
+        saved = report['additional_games']
+        if len(recorded) > len(saved) and report.get('status') != 'VERIFIED_CHECKPOINT_HANDOFF':
+            if recorded[:len(saved)] != saved:
+                raise ValueError('Completed episode ledger differs from the published report')
+            report['additional_games'] = recorded
+        if current_stage_only:
+            report['training_games'] = report['additional_games']
+            report['student_games_target'] = report['cumulative_budget'] - report['parent_games']
+            return report
+        parent=Path(report['parent']);source=read_report(parent)
+        if len(source['training_games'])!=report['parent_games']:
+            raise ValueError('Continuation parent game count differs')
+        report['training_games']=source['training_games']+report['additional_games']
+        report['student_games_target']=report['cumulative_budget']
+        report['resume_at']=report['parent_games']
+        report['scalar_parents']=source.get('scalar_parents',[])+[str(parent)]
+    if report.get('source_checkpoint') and report.get('status') == 'VERIFIED_CHECKPOINT_HANDOFF':
+        source_run = Path(report['source_checkpoint']).parents[1]
+        report.setdefault('scalar_parents', []).append(str(source_run))
+    if report.get('original_run'):
+        report['scalar_parents']=[report['original_run']]
+    return report
 
 
 def scalar(value):
@@ -29,13 +76,26 @@ def scalar(value):
 
 def scalars(run):
     points = {}
-    for path in sorted(run.glob("phase-*/scalars/progress.csv")):
+    raw=read_json(run/'report.json')
+    # Reduced-write runs omit SB3's per-rollout time dump. Their declared flush
+    # boundaries are reconstructed exactly from the saved cycle ledger.
+    flush=[];previous=raw.get('parent_games',0)//raw.get('summary_games',10)
+    if 'additional_games' in raw:
+        for cycle in raw['cycles']:
+            bucket=cycle['games']//raw.get('summary_games',10)
+            if bucket>previous or not cycle['full_rollout']:flush.append(cycle['transitions'])
+            previous=bucket
+    flush_at=0
+    for path in sorted(run.glob("phase-*/scalars/progress.csv"),key=lambda p:int(p.parts[-3].split('-')[-1])):
         last_step = None
         with path.open(encoding="utf-8", newline="") as stream:
             for row in csv.DictReader(stream):
                 step = scalar(row.get("time/total_timesteps"))
                 if step is not None:
                     last_step = int(step)
+                elif 'time/total_timesteps' not in row and 'additional_games' in raw:
+                    if flush_at>=len(flush):break  # CSV is published before its matching report.
+                    last_step=flush[flush_at];flush_at+=1
                 if last_step is None:
                     continue
                 point = points.setdefault(last_step, {"step": last_step})
@@ -46,8 +106,121 @@ def scalars(run):
     return [points[step] for step in sorted(points)]
 
 
-def snapshot(run, probe):
-    report = read_report(run)
+def draw_weights(run, phase, openings, completed):
+    """Replay the pinned trainer's draws from its chronological opening log."""
+    script = run / 'train.py'
+    versions = {
+        'ec1c89a38866c45b344d1c2c89915fa5ad748d5759b615ba40e833ee8ab24d63': ((1, 0, 5, 16), (.4, .2, .2, .2), 202611084, True),
+        '599ab3f284aabab1521dff359d14b31afb8b7ee0bf6fe08ecb6165cff29fa6f5': ((1, 5), (.4, .6), 202611085, False),
+    }
+    version = versions.get(hashlib.sha256(script.read_bytes()).hexdigest()) if script.is_file() else None
+    if version is None:
+        return None
+    chars, ratios, seed, include_parent = version
+
+    import numpy as np
+
+    report = read_json(run / 'report.json')
+    parent = read_json(Path(report['parent']) / 'report.json')
+    prior = (parent['additional_games'] if include_parent else []) + [
+        row for row in report['additional_games'] if row['phase'] < phase
+    ]
+    ratios = np.array(ratios)
+    counts = Counter()
+    for row in prior:
+        seat = row['learner_seat']
+        counts[row['context']['match'][f'player_{1-seat}']['character']] += 1
+    allocated = np.array([counts[char] for char in chars])
+    rng = np.random.default_rng(seed + phase + 101)
+    planned = {}
+    observed = {(row['lane'], row['context']['world_seed']):
+                row['context']['match'][f"player_{1-row['learner_seat']}"]['character']
+                for rows in completed.values() for row in rows}
+
+    def probabilities():
+        deficit = allocated.sum() * ratios - allocated
+        weights = ratios * np.exp(np.clip(deficit / 5, -4, 4))
+        urgent = deficit >= 5
+        if urgent.any():
+            weights[~urgent] = 0
+        return weights / weights.sum()
+
+    def draw():
+        index = int(rng.choice(len(chars), p=probabilities()))
+        allocated[index] += 5
+        return index, 5
+
+    for opening in openings:
+        slot = opening['slot']
+        if slot in planned:
+            index, left = planned[slot]
+        else:
+            index, left = draw()
+            if phase > 0:  # The trainer's final phase uses a single lane.
+                rng.integers(2)
+        key = (slot, opening['world_seed'])
+        if key in observed and observed[key] != chars[index]:
+            return None
+        planned[slot] = (index, left - 1) if left > 1 else draw()
+    return dict(zip(chars, probabilities().tolist())) if openings else None
+
+
+def lane_matchups(run, phase):
+    """Join the live Bridge snapshot to the worker's existing per-lane logs."""
+    import psutil
+    from sokurl_platform.bridge_shared import BridgeClient, BridgeUnavailable
+
+    weather_files = list(run.glob('weather-records/*/weather.jsonl'))
+    if not weather_files:
+        return [], None
+    weather = max(weather_files, key=lambda path: path.stat().st_mtime_ns)
+    starts = {}
+    openings = []
+    for line in weather.read_text(encoding='utf-8').splitlines():
+        if '"SEGMENT_START"' in line:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            openings.append(row)
+            starts[row['slot']] = row
+    ledger = run / f'phase-{phase}' / 'student-episodes.jsonl'
+    completed = {}
+    if ledger.is_file():
+        for line in ledger.read_text(encoding='utf-8').splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # The worker may be appending the final line.
+            completed.setdefault(row['lane'], []).append(row)
+    lanes = []
+    expected_exe = (run / 'game/th123.exe').resolve()
+    for slot, start in sorted(starts.items()):
+        previous = None
+        current = None
+        rows = completed.get(slot, [])
+        for row in reversed(rows):
+            context = row.get('context') or {}
+            if context.get('world_seed') != start['world_seed']:
+                seat = row['learner_seat']
+                previous = context['match'][f'player_{1-seat}']['character']
+                break
+        if rows:
+            seat = rows[-1]['learner_seat']
+            try:
+                if Path(psutil.Process(start['pid']).exe()).resolve() == expected_exe:
+                    with BridgeClient(start['pid']) as client:
+                        raw = client.snapshot().latest
+                        if (raw.segmentId, raw.randomSeed) == (start['segment'], start['world_seed']):
+                            current = (raw.p2 if seat == 0 else raw.p1).characterId
+            except (BridgeUnavailable, psutil.Error, OSError):
+                pass  # A lane can be between processes while switching opponents.
+        lanes.append(dict(slot=slot, current=current, previous=previous))
+    return lanes, draw_weights(run, phase, openings, completed)
+
+
+def snapshot(run, probe, *, current_stage_only=False, after_game=0):
+    report = read_report(run, current_stage_only=current_stage_only)
     games = []
     for index, row in enumerate(report["training_games"], 1):
         parts = row.get("reward_parts") or {}
@@ -55,10 +228,16 @@ def snapshot(run, probe):
         outcome = row.get("outcome")
         seat = row.get("learner_seat")
         win = int(outcome == f"p{seat + 1}_win") if outcome and seat in (0, 1) else None
-        games.append(dict(game=index, reward=scalar((row.get("episode") or {}).get("r")),
+        match = (row.get("context") or {}).get("match") or {}
+        opponent = (match.get(f"player_{1 - seat}") or {}).get("character") if seat in (0, 1) else None
+        games.append(dict(game=index, opponent=opponent, reward=scalar((row.get("episode") or {}).get("r")),
                           dealt=dealt, taken=taken,
                           net=dealt - taken if dealt is not None and taken is not None else None,
-                          win=win, hits=scalar(parts.get("hits"))))
+                          win=win, hits=scalar(parts.get("hits")), frames=scalar(row.get("frame")),
+                          timeout=outcome == "time_limit",
+                          timeout_margin=(row['hp'][seat] - row['hp'][1-seat]
+                                          if outcome == "time_limit" and seat in (0, 1)
+                                          and len(row.get('hp', [])) == 2 else None)))
     cycles = report["cycles"]
     pressure = []
     for row in cycles:
@@ -76,11 +255,43 @@ def snapshot(run, probe):
         if group:
             validation[step] = dict(step=step, game=game, accuracy=group["accuracy"],
                                     labels=group["labels"], nll=group["nll"], source=key)
-    return dict(name=run.name, status=report["status"], pid=report.get("pid"),
-                target=report.get("student_games_target"), games=games, pressure=pressure,
-                scalars=scalars(run), validation=[validation[s] for s in sorted(validation)],
-                report_mtime=(run / "report.json").stat().st_mtime,
-                steps=cycles[-1]["transitions"] if cycles else 0)
+    current={};stamp=(run/'report.json').stat().st_mtime
+    progress=run/'progress.json'
+    if progress.exists() and progress.stat().st_mtime>=stamp:
+        current=read_json(progress);stamp=progress.stat().st_mtime
+    history_points={}
+    scalar_parents = [] if current_stage_only else report.get('scalar_parents',[])
+    for folder in scalar_parents+[str(run)]:
+        for point in scalars(Path(folder)):history_points[point['step']]=point
+    completed = current.get('cumulative_completed', report.get('cumulative_completed'))
+    if completed is None:
+        completed = len(games)
+    elif current_stage_only and 'additional_games' in report:
+        completed -= report['parent_games']
+    completed = max(completed, len(games))
+    if after_game:
+        boundary = report
+        while boundary.get('parent_games', 0) > after_game:
+            boundary = read_json(Path(boundary['parent']) / 'report.json')
+        if boundary.get('parent_games') != after_game:
+            raise ValueError('Chart start must match a recorded continuation boundary')
+        cutoff = boundary.get('initial_transitions')
+        if cutoff is None:
+            parent = read_json(Path(boundary['parent']) / 'report.json')
+            if parent.get('cumulative_completed') != after_game:
+                raise ValueError('Parent does not match the chart boundary')
+            cutoff = parent['cycles'][-1]['transitions']
+        history_points = {step: point for step, point in history_points.items() if step > cutoff}
+        games = games[after_game:]
+    lanes, weights = lane_matchups(run, current.get('phase', report.get('phase', 0)))
+    return dict(name=run.parent.name if run.name=='train' else run.name,path=str(run),
+                status=current.get('status',report['status']),pid=report.get('pid'),
+                target=report.get('student_games_target',report.get('budget')),games=games,pressure=pressure,
+                completed=completed, lanes=lanes, draw_weights=weights,
+                resume_at=report.get('resume_at'),summary_games=report.get('summary_games',1),
+                scalars=[history_points[s] for s in sorted(history_points)],
+                validation=[validation[s] for s in sorted(validation)],report_mtime=stamp,
+                steps=current.get('transitions',cycles[-1]['transitions'] if cycles else 0))
 
 
 def probe_loop(run, output, every):
@@ -127,15 +338,36 @@ def probe_loop(run, output, every):
         time.sleep(15)
 
 
-def serve(run, port, probe):
+def serve(run, port, probe, *, current_stage_only=False, after_game=0, follow_controller=None):
+    cache={}
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            nonlocal run
+            if follow_controller is not None:
+                active = read_json(follow_controller).get("active")
+                if active:
+                    selected = Path(active).resolve()
+                    if not selected.is_relative_to(follow_controller.parent.resolve()):
+                        self.send_error(503, "Controller run escaped its directory")
+                        return
+                    if (selected / "report.json").is_file():
+                        run = selected
             if self.path == "/":
                 body, content_type, status = PAGE.read_bytes(), "text/html; charset=utf-8", 200
             elif self.path == "/api/metrics":
                 content_type = "application/json"
                 try:
-                    body = json.dumps(snapshot(run, probe), allow_nan=False).encode()
+                    paths=[run/'report.json',run/'progress.json']+list(run.glob('phase-*/scalars/progress.csv'))
+                    paths.extend(run.glob('weather-records/*/weather.jsonl'))
+                    paths.extend(run.glob('phase-*/student-episodes.jsonl'))
+                    if probe:paths.append(probe)
+                    stamp=tuple((str(p),p.stat().st_mtime_ns) for p in paths if p.exists())
+                    if cache.get('stamp')!=stamp or time.monotonic()-cache.get('checked_at', 0)>2:
+                        cache['body']=json.dumps(snapshot(run,probe,current_stage_only=current_stage_only,after_game=after_game),
+                                                 allow_nan=False).encode()
+                        cache['stamp']=stamp
+                        cache['checked_at']=time.monotonic()
+                    body=cache['body']
                     status = 200
                 except (OSError, ValueError, KeyError) as error:
                     body = json.dumps({"error": str(error)}).encode()
@@ -160,17 +392,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True, type=Path, help="PPO run with a report.json")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--current-stage-only", action="store_true",
+                        help="Display only games and metrics produced by this run")
     parser.add_argument("--probe-output", type=Path, help="Optional JSON output outside the monitored run")
     parser.add_argument("--probe-every", type=int, default=10, help="Completed games between probes")
+    parser.add_argument("--after-game", type=int, default=0, help="Plot only after this continuation boundary")
+    parser.add_argument("--follow-controller", type=Path, help="Follow active stages from an existing local controller status")
     args = parser.parse_args()
+    if args.after_game < 0 or (args.after_game and args.current_stage_only):
+        parser.error("--after-game requires a nonnegative boundary and full lineage")
     run = args.run.resolve()
-    if not run.is_relative_to(RUNS) or not (run / "report.json").is_file():
-        parser.error("--run must identify a report under rl/runs")
+    if not any(run.is_relative_to(p.resolve()) for p in (RUNS,Path('P:/SokuRL/runs'))) or not (run / "report.json").is_file():
+        parser.error("--run must identify a project or P-storage run report")
     probe = args.probe_output.resolve() if args.probe_output else None
     if probe and (not probe.is_relative_to(RUNS) or probe.is_relative_to(run)
                   or probe.suffix != ".json" or args.probe_every <= 0):
         parser.error("Use a separate JSON output under rl/runs and a positive probe interval")
-    with serve(run, args.port, probe) as server:
+    with serve(run, args.port, probe, current_stage_only=args.current_stage_only, after_game=args.after_game, follow_controller=args.follow_controller) as server:
         if probe:
             probe.parent.mkdir(parents=True, exist_ok=True)
             Thread(target=probe_loop, args=(run, probe, args.probe_every), daemon=True).start()
