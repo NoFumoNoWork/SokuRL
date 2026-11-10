@@ -371,9 +371,15 @@ def _launch_vs_group_from_title(
     cards_disabled: bool = False,
     original_replay_recording: bool = False,
     native_cpu: bool = False,
+    human_match: bool = False,
+    human_ai_seat: int = 0,
     stage: int = 0,
     music: int = 0,
 ) -> list[psutil.Process]:
+    if type(human_match) is not bool or (human_match and (native_cpu or original_replay_recording)):
+        raise ValueError('human mode requires local VS Player and native postmatch recording')
+    if type(human_ai_seat) is not int or human_ai_seat not in (0,1):
+        raise ValueError('human AI seat must be zero or one')
     if worker_count < 1:
         raise ValueError("worker_count must be positive")
     if type(native_cpu) is not bool or (native_cpu and original_replay_recording):
@@ -398,6 +404,8 @@ def _launch_vs_group_from_title(
     env = os.environ.copy()
     env.update({
         "SOKURL_VS_BOOTSTRAP": "1",
+        "SOKURL_HUMAN_MATCH": "1" if human_match else "0",
+        "SOKURL_HUMAN_AI_SEAT": str(human_ai_seat),
         "SOKURL_VS_STAGE": str(stage),
         "SOKURL_VS_MUSIC": str(music),
         "SOKURL_HEADLESS_RENDER": "1" if headless else "0",
@@ -456,8 +464,10 @@ def _launch_vs_group_from_title(
                                        f"exit=0x{exit_code & 0xFFFFFFFF:08X})")
                 raise_if_startup_error(process.pid)
                 try:
-                    _, mode, _, _, _, _ = _read_process_values(process.pid)
-                    if mode == (BATTLE_MODE_VSCOM if native_cpu else BATTLE_MODE_VSPLAYER):
+                    scene, mode, _, _, _, _ = _read_process_values(process.pid)
+                    if human_match and scene in (2, SCENE_SELECT):
+                        pending.remove(process)
+                    elif mode == (BATTLE_MODE_VSCOM if native_cpu else BATTLE_MODE_VSPLAYER):
                         pending.remove(process)
                 except OSError:
                     pass

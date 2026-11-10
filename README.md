@@ -105,6 +105,59 @@ startup as well as Clear/cards-disabled configuration; a Python flag cannot
 retroactively enable a DLL capability. No normal simulation falls back to an
 approximate rewritten engine.
 
+## Local Human vs Policy
+
+Copy `MATCH/config.example.toml` to `MATCH/config.toml` on a fresh checkout.
+Set `model.checkpoint`, the matching `model.environment`, and model seat `P1`
+or `P2`. Double-click `MATCH/start_match.cmd` to play. Run
+`start_match.cmd --check` to validate configuration without opening a game.
+The checkpoint, TH123 assets and environment are local dependencies.
+
+The launcher opens normal local character selection. The model's seat confirms
+Marisa automatically; the player chooses their own character, deck, stage and
+music. `game.human_character` sets the player's initial character. The actual
+model-side character is checked at every match entry; a mismatch displays a
+Chinese warning and releases takeover without closing the game.
+
+Focus the game during battle: arrows move, Z/X/C are A/B/C, and A is D movement.
+S/D are card change/use. Native menus use the game's profile bindings.
+`game.disable_cards = true` disables both sides' card inputs; `false` permits
+them. The current 63-command model has no card-casting actions, even when cards
+are enabled for the human. F6 pauses/resumes takeover; F10 closes the session.
+Losing window focus pauses model-controlled battle simulation.
+
+A small-round KO does not stop takeover. The native engine's round scores
+determine the whole-match result. At the deciding frame the worker consumes
+the final observation, releases both input leases and restores the original
+game loop. Postmatch dialogue, replay saving and return to selection then belong
+to TH123. The game remains open. Starting the next match creates a fresh worker
+session at real frame zero, clearing LSTM memory, command execution and history.
+
+Platform owns process/input/lifecycle transport and has no Torch dependency.
+The external `rl/tools/human_policy_worker.py` owns current factual-history
+1547D observations, 63 commands and frozen model inference. Histories/execution
+advance every native frame; the Actor LSTM advances once per 4F. Slow inference
+slows simulation instead of skipping observations. Normal background rendering
+and audio remain enabled; observation capture uses the existing state-only path
+and does not require an RGB readback on every frame.
+
+This flow requires the opt-in human-session Bridge built from
+`platform/native/SokuRLBridge`. Its lifecycle mapping is separate from ABI12;
+training uses the existing default-off path. On this machine the dedicated DLL
+is `P:/SokuRL/runtime-assets/human-match-bridge/SokuRLBridge.dll`. Build with the
+existing Win32 Bridge build entry and pass `--bridge` to select another build:
+
+```powershell
+.\.venv\python.exe -B platform/tools/human_vs_policy.py --checkpoint P:/SokuRL/models/PPO5000_261110/model.zip --environment P:/SokuRL/runs/<source-run>/environment.yaml --ai-seat 1 --bridge P:/SokuRL/runtime-assets/human-match-bridge/SokuRLBridge.dll
+```
+
+Game copies and reports are under `P:/SokuRL/runs/human-match-*`; source models
+and the original installation are preserved. The completion cleaner removes
+owned immutable archive links. Closing a session closes only its own game and
+worker. `--direct-battle` retains the earlier bounded transport test mode;
+`--smoke-inputs`, `--headless` and `--smoke-round-frames` require that explicit
+mode and a bounded `--max-frames`. These commands never train a model.
+
 ## Verification And Limits
 
 An opt-in original CPU launch is available through Platform's existing

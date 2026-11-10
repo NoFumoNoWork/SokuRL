@@ -69,3 +69,6 @@ Thumbs.db
 /.codex/
 /outputs/
 /teacher-churn-pytest-*/
+
+# Local checkpoint and environment selections
+/MATCH/config.toml

@@ -1,0 +1,24 @@
+# 双击 start_match.cmd 启动；修改此文件后下次启动生效。
+# 路径使用单引号：可以直接填写 Windows 路径，不需要转义反斜杠。
+[model]
+# 当前模型由下面的路径显式指定，不会自动切换到其他节点。
+checkpoint = 'P:/SokuRL/models/YOUR_MODEL/model.zip'
+environment = 'P:/SokuRL/models/YOUR_MODEL/environment.yaml'
+# P1 = 模型左侧、玩家右侧；P2 = 模型右侧、玩家左侧。
+# 模型所控角色必须是魔理沙；开局实际角色不符会弹窗并停止接管。
+seat = 'P2'
+# false：选择最高概率动作；true：按策略概率采样。
+sample = false
+
+[game]
+# 玩家初始选人光标：魔理沙1，灵梦0，妖梦5，琪露诺16；实际角色在选人界面选择。
+human_character = 1
+# 此种子仅供旧直进对局测试，正常选人走原版开局随机数。
+seed = 20261109
+# true：双方禁用换卡/符卡；false：保留原版符卡（当前模型本身没有施放符卡动作）。
+disable_cards = false
+
+# 操作：方向键移动，Z/X/C攻击，A为D机动。
+# 正常选人/选场景/BGM，整场决着后走原版赛后流程，下一场自动接管。
+# F6暂停接管，F10关闭本次会话；战斗期间切出窗口暂停。
+# 游戏副本与日志仍放在 P:/SokuRL/runs，人机对战不更新模型。

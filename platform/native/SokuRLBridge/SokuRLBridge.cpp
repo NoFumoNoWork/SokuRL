@@ -44,6 +44,8 @@ using ProfileInitializeMethod = void (__thiscall *)(SokuLib::Profile *, char);
 using WaitForSingleObjectFunction = DWORD (WINAPI *)(HANDLE, DWORD);
 using ActivateWeatherFunction = void (__stdcall *)(int, char);
 
+static_assert(offsetof(SokuLib::Title, menuInputHandler) == 0x610, "SokuLib Title menu layout differs");
+static_assert(offsetof(SokuLib::Select, leftSelectionStage) == 0x22C0, "SokuLib Select layout differs");
 constexpr DWORD KEYMAP_SET_INPUTS_HOOK = 0x0040A45D;
 constexpr DWORD P1_KEYMAP_MANAGER_PTR = 0x008989A0;
 constexpr DWORD P2_KEYMAP_MANAGER_PTR = 0x0089918C;
@@ -88,6 +90,22 @@ bool g_paused = false;
 bool g_inSimulationUpdate = false;
 bool g_reconstructing = false;
 bool g_battleActive = false;
+// Opt-in local human-play session. Default training/ABI12 behavior is unchanged.
+bool g_humanMatch = false;
+bool g_humanFinished = false;
+std::uint32_t g_humanAiSeat = 0;
+std::uint32_t g_humanSelectPulse = 0;
+HANDLE g_humanMappingHandle = nullptr;
+#pragma pack(push, 4)
+struct HumanMatchStatus {
+    std::uint32_t magic, version, size, sequence;
+    std::uint32_t scene, phase, match, round, leftScore, rightScore, stage, music;
+    std::uint64_t frame;
+    std::uint32_t cardsDisabled, reserved;
+};
+#pragma pack(pop)
+static_assert(sizeof(HumanMatchStatus) == 64, "Human match status ABI changed");
+HumanMatchStatus *g_humanStatus = nullptr;
 bool g_checkpointArmed = false;
 bool g_checkpointSeedRequested = false;
 std::uint32_t g_requestedCheckpointSeed = 0;
@@ -231,6 +249,45 @@ void store32(volatile std::uint32_t *target, std::uint32_t value)
     InterlockedExchange(reinterpret_cast<volatile LONG *>(target), static_cast<LONG>(value));
 }
 
+bool createHumanMapping()
+{
+    if (!g_humanMatch) return true;
+    wchar_t name[96]{};
+    swprintf_s(name, L"Local\\SokuRLHumanMatch_%lu", GetCurrentProcessId());
+    g_humanMappingHandle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+        PAGE_READWRITE, 0, sizeof(HumanMatchStatus), name);
+    if (!g_humanMappingHandle) return false;
+    g_humanStatus = static_cast<HumanMatchStatus *>(MapViewOfFile(
+        g_humanMappingHandle, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(HumanMatchStatus)));
+    if (!g_humanStatus) return false;
+    *g_humanStatus = {};
+    g_humanStatus->magic = 0x484D4B53;
+    g_humanStatus->version = 1;
+    g_humanStatus->size = sizeof(HumanMatchStatus);
+    return true;
+}
+
+void publishHumanState(std::uint32_t phase, SokuLib::BattleManager *manager = nullptr)
+{
+    if (!g_humanStatus) return;
+    InterlockedIncrement(reinterpret_cast<volatile LONG *>(&g_humanStatus->sequence));
+    MemoryBarrier();
+    g_humanStatus->scene = static_cast<std::uint32_t>(SokuLib::sceneId);
+    g_humanStatus->phase = phase; // 0 selection/menu, 1 loading, 2 owned battle, 3 decided/native postmatch
+    g_humanStatus->match = g_segmentId;
+    g_humanStatus->frame = g_currentFrame;
+    g_humanStatus->stage = SokuLib::gameParams.stageId;
+    g_humanStatus->music = SokuLib::gameParams.musicId;
+    if (manager) {
+        g_humanStatus->round = static_cast<unsigned char>(manager->currentRound);
+        g_humanStatus->leftScore = static_cast<unsigned char>(manager->leftCharacterManager.score);
+        g_humanStatus->rightScore = static_cast<unsigned char>(manager->rightCharacterManager.score);
+    }
+    g_humanStatus->cardsDisabled = g_cardsDisabled ? 1U : 0U;
+    MemoryBarrier();
+    InterlockedIncrement(reinterpret_cast<volatile LONG *>(&g_humanStatus->sequence));
+}
+
 void beginStatusWrite()
 {
     InterlockedIncrement(reinterpret_cast<volatile LONG *>(&g_control->statusSeq));
@@ -330,6 +387,8 @@ void __declspec(naked) renderBranchDispatch()
         // Preserve the original JNE first. The injected JMP does not alter EFLAGS.
         jne originalSkip
         cmp dword ptr ds:[008A0044h], 5
+        jne originalRender
+        cmp byte ptr [g_humanMatch], 0
         jne originalRender
         cmp byte ptr [g_headlessRender], 0
         jne originalSkip
@@ -827,6 +886,20 @@ void clearControlledInput(SokuRLBridge::ResultCode result, bool neutral)
     g_neutralPending = neutral;
     store32(&g_control->inputFramesRemaining, 0);
     publishResult(result);
+}
+
+void humanMenuBoundary()
+{
+    if (!g_humanMatch) return;
+    if (g_battleActive || g_humanFinished) {
+        clearControlledInput(SokuRLBridge::ResultCode::Released, false);
+        g_battleActive = false;
+        g_humanFinished = false;
+        g_stepsRemaining = 0;
+        g_paused = false;
+        setCheckpointValid(false);
+        store32(&g_control->inGameplay, 0);
+    }
 }
 
 bool isSupportedFixedWeather(std::uint32_t weather)
@@ -1363,6 +1436,15 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
         g_paused && !g_stepsRemaining && !g_captureImages)
         captureBranchCheckpoint(false);
     consumeCommand(gameplay);
+    if (g_humanMatch && g_humanFinished) {
+        publishHumanState(3, manager);
+        if (g_paused) {
+            store32(&g_control->runState, static_cast<std::uint32_t>(SokuRLBridge::RunState::Paused));
+            return 0;
+        }
+        store32(&g_control->runState, static_cast<std::uint32_t>(SokuRLBridge::RunState::Running));
+        return (manager->*g_originalBattleManagerProcess)();
+    }
     if (g_episodeResetRequested)
         return 0;
     if (!gameplay) {
@@ -1371,6 +1453,17 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
         return (manager->*g_originalBattleManagerProcess)();
     }
     if (!g_battleActive) {
+        if (g_humanMatch) {
+            ++g_segmentId;
+            g_humanFinished = false;
+            g_checkpointArmed = true;
+            g_checkpointSeedRequested = false;
+            clearControlledInput(SokuRLBridge::ResultCode::Released, false);
+            store32(&g_control->ringReadSeq, 0);
+            store32(&g_control->ringWriteSeq, 0);
+            store32(&g_control->droppedFrames, 0);
+            SokuRLBridge::resetImageCapture();
+        }
         enforceFixedWeather();
         g_battleActive = true;
         g_currentFrame = 0;
@@ -1400,6 +1493,7 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
             publishResult(SokuRLBridge::ResultCode::Complete);
             store32(&g_control->runState,
                 static_cast<std::uint32_t>(SokuRLBridge::RunState::Paused));
+            publishHumanState(2, manager);
             return 0;
         }
         publishLatest(initial);
@@ -1454,6 +1548,18 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
         if (result > 0 && result < 4)
             break;
     }
+    if (g_humanMatch) {
+        // Use the original engine's round score, never HP==0 as match completion.
+        const bool decided = static_cast<unsigned char>(manager->leftCharacterManager.score) >= 2 ||
+            static_cast<unsigned char>(manager->rightCharacterManager.score) >= 2;
+        if (decided) {
+            g_humanFinished = true;
+            clearControlledInput(SokuRLBridge::ResultCode::Released, true);
+            g_paused = true; // Host consumes the last frame, then Release+Run restores native flow.
+            g_stepsRemaining = 0;
+        }
+        publishHumanState(decided ? 3U : 2U, manager);
+    }
     if (g_paused || g_stepsRemaining == 0 && updates > 1) {
         g_paused = true;
         g_stepsRemaining = 0;
@@ -1465,16 +1571,58 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
 
 int __fastcall selectOnProcess(SokuLib::Select *select)
 {
-    if (g_checkpointArmed && SokuLib::practiceSettings)
+    humanMenuBoundary();
+    if (g_checkpointArmed && !g_humanMatch && SokuLib::practiceSettings)
         SokuLib::practiceSettings->state = SokuLib::DUMMY_STATE_2P_CONTROL;
-    const auto result = (select->*g_originalSelectProcess)();
+    int result;
+    if (g_humanMatch) {
+        // configureVsPlayer uses the same physical keyboard for both profiles.
+        // Isolate only the model's menu input for this native Select call; the
+        // human keeps the original profile input and stage/music selection.
+        // SokuLib Select/SelectCursor/ObjectSelect expose these borrowed keys.
+        SokuLib::KeymapManager aiKeys{};
+        SokuLib::KeyManager aiManager{&aiKeys};
+        auto &manager = g_humanAiSeat ? select->rightKeys : select->leftKeys;
+        auto &cursor = g_humanAiSeat ? select->rightCursor : select->leftCursor;
+        auto &selection = g_humanAiSeat ? select->rightSelect : select->leftSelect;
+        const auto selectionStage = g_humanAiSeat ? select->rightSelectionStage : select->leftSelectionStage;
+        if (selectionStage < 3 && (++g_humanSelectPulse % 12) == 0)
+            aiKeys.input.a = 1;
+        const auto originalManager = manager;
+        const auto originalCursorKeys = cursor.keys;
+        const auto originalSelectionKeys = selection.keys;
+        manager = &aiManager;
+        cursor.keys = &aiKeys.input;
+        selection.keys = &aiKeys.input;
+        result = (select->*g_originalSelectProcess)();
+        manager = originalManager;
+        cursor.keys = originalCursorKeys;
+        selection.keys = originalSelectionKeys;
+    } else {
+        result = (select->*g_originalSelectProcess)();
+    }
     if (g_checkpointArmed && g_checkpointSeedRequested)
         SokuLib::gameParams.randomSeed = g_requestedCheckpointSeed;
+    if (g_humanMatch) publishHumanState(result == SokuLib::SCENE_LOADING ? 1U : 0U);
     return result;
 }
 
 int __fastcall titleOnProcess(SokuLib::Title *title)
 {
+    humanMenuBoundary();
+    if (g_humanMatch) publishHumanState(0);
+    if (g_humanMatch) {
+        const auto nativeResult = (title->*g_originalTitleProcess)();
+        if (!g_vsBootstrapArmed || g_vsBootstrapComplete) return nativeResult;
+        // The no-joystick local path must initialize BOTH input devices before
+        // Select builds its player/profile UI (same reviewed training pointers).
+        *reinterpret_cast<signed char *>(INPUT_MANAGER_CLUSTER_DEVICE) = -1;
+        SokuLib::setBattleMode(SokuLib::BATTLE_MODE_VSPLAYER, SokuLib::BATTLE_SUBMODE_PLAYING2);
+        configureVsPlayer(SokuLib::leftPlayerInfo, false, g_vsP1Character, g_vsP1Palette, g_vsP1Deck);
+        configureVsPlayer(SokuLib::rightPlayerInfo, true, g_vsP2Character, g_vsP2Palette, g_vsP2Deck);
+        g_vsBootstrapComplete = true;
+        return SokuLib::SCENE_SELECT;
+    }
     // Scene deletion is asynchronous. A new battle must not reuse global
     // resources while the previous battle is still destroying them.
     if (g_vsBootstrapArmed && !g_vsBootstrapComplete &&
@@ -1519,6 +1667,10 @@ int __fastcall titleOnProcess(SokuLib::Title *title)
 int __fastcall battleOnProcess(SokuLib::Battle *battle)
 {
     const auto result = (battle->*g_originalBattleProcess)();
+    if (g_humanMatch && g_humanFinished && g_paused) {
+        if (g_captureStateOnly) SokuRLBridge::captureImage(g_currentFrame);
+        return SokuLib::SCENE_BATTLE; // Retain the final capture until the host releases it.
+    }
     if (g_episodeResetRequested) {
         const bool fresh = SokuRLBridge::freshResetEnabled();
         if (fresh) {
@@ -1578,7 +1730,7 @@ int __fastcall battleOnProcess(SokuLib::Battle *battle)
 int __fastcall battleOnRender(SokuLib::Battle *battle)
 {
     const auto result = (battle->*g_originalBattleRender)();
-    if (g_battleActive && g_control && isSupportedGameplay()) {
+    if (g_battleActive && g_control && isSupportedGameplay() && !(g_humanMatch && g_humanFinished)) {
         SokuRLBridge::captureImage(g_currentFrame);
         g_renderPending = false;
     }
@@ -1644,6 +1796,10 @@ bool createMapping()
 
 void closeMapping()
 {
+    if (g_humanStatus) UnmapViewOfFile(g_humanStatus);
+    if (g_humanMappingHandle) CloseHandle(g_humanMappingHandle);
+    g_humanStatus = nullptr;
+    g_humanMappingHandle = nullptr;
     SokuRLBridge::closeRealtime();
     SokuRLBridge::closeCompact();
     if (g_profile)
@@ -1735,8 +1891,15 @@ extern "C" __declspec(dllexport) bool Initialize(HMODULE, HMODULE)
     if (compactCapacity && !SokuRLBridge::initializeCompact(compactCapacity))
         return false;
     g_compactFast = compactCapacity && environmentValue(L"SOKURL_COMPACT_FAST", 0) == 1;
+    g_humanMatch = environmentValue(L"SOKURL_HUMAN_MATCH", 0) == 1;
+    g_humanAiSeat = environmentValue(L"SOKURL_HUMAN_AI_SEAT", 0);
+    if (g_humanMatch && g_humanAiSeat > 1) return false;
     if (!createMapping())
         return false;
+    if (!createHumanMapping()) {
+        closeMapping();
+        return false;
+    }
     g_headlessRender = environmentValue(L"SOKURL_HEADLESS_RENDER", 0) == 1;
     if (environmentValue(L"SOKURL_MUTE_AUDIO", g_headlessRender ? 1U : 0U) == 1 &&
         !SokuRLBridge::installAudioMute()) {
@@ -1748,7 +1911,7 @@ extern "C" __declspec(dllexport) bool Initialize(HMODULE, HMODULE)
     g_captureStateOnly = captureMode == 2;
     if (g_captureImages) {
         // Images require the original renderer, even when the window is unattended.
-        g_headlessRender = g_captureStateOnly;
+        g_headlessRender = g_captureStateOnly && !g_humanMatch;
         if (!SokuRLBridge::initializeImageCapture(captureMode == 1)) {
             closeMapping();
             return false;
