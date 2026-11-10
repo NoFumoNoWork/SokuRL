@@ -1,0 +1,4 @@
+require("passive_common.lua")
+function main()
+    passive_run("evasive_keepaway")
+end

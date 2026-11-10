@@ -1,0 +1,4 @@
+require("style_common.lua")
+function main()
+    style_run("spacing_shooter")
+end

@@ -172,6 +172,114 @@ durations are recorded rather than assumed.
 Implementation: `policy/action63.py`, `rl/action63.py`, `env/v3c.py` and
 `rl/frame_decisions.py` under `src/soku_rl/`.
 
+### Opt-in scripted opponent styles
+
+Five handwritten **Marisa** opponents provide controlled tactical variation.
+They are separate from the unchanged community God-AI scripts and are not
+automatically attached to existing PPO jobs:
+
+- `counter_guard`: hold finite standing/crouching guard choices and attempt
+  close counters after observed attacks or guard recovery. It does not initiate
+  attacks against an idle target.
+- `spacing_shooter`: choose a seeded midrange spacing band, initiate B/C
+  projectiles, then retreat, reposition or escape a corner.
+- `feint`: approach, pause and step back to draw a response; a finite feint
+  sequence can end in a committed approach/attack rather than waiting forever.
+- `pressure`: initiate close combat, distinguish observed hit/guard motion
+  feedback for bounded follow-ups, then reset its pressure.
+- `air_ground`: alternate ground setup, jump/flight approach, air attacks and
+  landing; use existing air-resource and height information.
+
+[style_opponents.py](src/soku_rl/rl/style_opponents.py) exposes
+`StyleOpponent(profile)` with the existing `spawn(seed)` opponent interface.
+[style_common.lua](config/opponents/styles/style_common.lua) and the five `.ai`
+entry scripts own the plans. Each match gets an independent Lua coroutine and
+random stream; the existing `OriginalGodPolicy` transport executes it every
+native frame, with key/data delay zero. Plans use finite held inputs and
+explicit attack release edges, not reinitialization every student 4F choice.
+Direction choices use the original API's relative front/back variables.
+Typhoon guard choices become evasion; the high-altitude scorching-sun branch
+attempts to land. These are policy heuristics, not new legality/Counter/Combo
+definitions. Phase/reason logs describe controller intent, not trusted BC labels.
+
+The bounded [probe](tools/probe_style_opponents.py) loads a frozen **1547D PPO
+ZIP** and runs each selected style on both seats using a fresh P-drive private
+game. It records source fingerprints, seeds, phase transitions, held attack/D
+key frames, HP and checkpoint identity. Example from the project root:
+
+```powershell
+.\.venv\python.exe -B rl/run.py probe_style_opponents `
+  --checkpoint P:/SokuRL/runs/<completed-run>/final.zip `
+  --output P:/SokuRL/runs/<fresh-style-probe> --weather clear --frames 768
+```
+
+`--profiles pressure feint` selects a subset; `--weather typhoon` selects fixed
+Typhoon. The checkpoint's matching `environment.yaml` is used by default.
+An existing compatible template, Platform Bridge and original `api.ai` remain
+external prerequisites. This tool performs no PPO update.
+
+Validation on 2026-11-09: **39 regression tests passed**; all five styles on
+both seats passed 768F Clear and 512F Typhoon runs (**20 bounded cases, 12,800
+native frames**). Clear runs exhibited distinct phase/input patterns, including
+pressure hit/guard follow-ups and air-to-ground cycles. The patient-guard cases
+did not initiate attacks. Frozen model parameters/counters, source ZIP and
+private DLL identity were preserved. This establishes execution and behavioral
+variation, not full-match strength or improved student initiative; the current
+training opponent schedule remains unchanged. Local receipts are under
+`P:/SokuRL/runs/style-opponents-20261109/`.
+
+### Defensive retreat opponents
+
+[passive_opponents.py](src/soku_rl/rl/passive_opponents.py) provides two separate
+Marisa controllers: `evasive_keepaway` never presses attack keys;
+`evasive_peck` additionally permits rare isolated far-range B inputs with no
+follow-up. They use an independent [Lua package](config/opponents/passive/passive_common.lua),
+so the original five style packages/fingerprints and their six-way training
+population are preserved.
+
+Defense composes the exact reviewed2011 `def_clc.lua` and
+`function_command.txt` in memory and wraps the defensive clauses from
+`01_marisa_main.ai` lines1440–1515. The original character/startup tables,
+standing/crouching guard branches, reaction timing and native-frame calculation
+coroutine remain in use. The source object predictor uses tracked object
+identity, attack boxes, motion and estimated acceleration; original Marisa
+landing/graze height bands and movement commands inform evasion. Source SHA256
+checks reject different assets. This does not execute the full attacking AI and
+then suppress its buttons, and it does not add a native reader or legality oracle.
+
+The surrounding controller prefers retreat and resource-aware flight/landing.
+A corner escape receives a finite opportunity to improve space; two failures
+switch to patient defense. Repeated HP loss or resource pressure during defense
+can trigger another movement attempt. Successful defense can persist indefinitely:
+there is no forced periodic corner escape. Remaining in a corner, holding back,
+crouching or repeatedly choosing a safe backward jump is permitted. HP cost is
+feedback, not an assertion that every loss was a wrong block or Counter Hit.
+
+The existing frozen probe accepts `--profiles evasive_keepaway evasive_peck`,
+`--frames` through7200 and an optional existing `--bridge` path. Reports include
+mode switches, source intent, separation and observed graze-state frames; graze
+frames are not a count of independently evaded projectiles. See the local
+`P:/SokuRL/runs/passive-opponents-20261110/acceptance.json` for the matched
+Clear/two-seat comparison, unchanged-model receipts and48 passing tests.
+
+`rl/run.py train_passive_curriculum --parent <completed-PPO3500-stage>
+--output <fresh-P-run>` is the explicit bounded training entry: four shared-policy
+lanes,300 `evasive_keepaway` games followed by100 original Marisa God-AI games,
+up to three cycles (3500→3800→3900→4200→4300→4600→4700). Each stage preserves
+PPO/Adam, natural weather and the inherited HP/terminal reward, starts fresh
+matches/LSTM/buffers, and verifies exact game budgets/source/DLL state before
+handoff. BC/Churn and the previously stopped3871 branch are not used.
+
+The opt-in `queue_passive_extension` entry follows a running4700 controller
+without changing its pinned source. Use `--parent-controller <controller-status.json>`
+and a fresh `--output` inside that controller run. It waits for exact4700
+completion and owner exit, then uses the verified final checkpoint/Adam for
+another300/100 three-cycle sequence through5900. It fails closed on parent
+failure, incomplete counts, identity/source/checkpoint mismatch or finite12-hour
+wait expiry. The combined `extended-controller-status.json` can be passed to the
+dashboard's `--follow-controller`. A waiting queue does not imply the4700 model
+already exists or prove improved combat performance.
+
 ## Current Training Pipeline
 
 ### Recorded native games and causal supervision
