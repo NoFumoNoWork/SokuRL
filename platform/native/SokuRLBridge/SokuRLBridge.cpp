@@ -10,6 +10,7 @@
 #include "InputIdentityTrace.hpp"
 #include "RealtimeInput.hpp"
 #include "CompactObservation.hpp"
+#include "ProfileDeck.hpp"
 
 #include <BattleManager.hpp>
 #include <BattleMode.hpp>
@@ -470,7 +471,7 @@ void configureVsPlayer(SokuLib::PlayerInfo &info, bool right, std::uint32_t char
             reinterpret_cast<SokuLib::KeyManager *>(FALLBACK_KEY_MANAGER);
         initializeProfile(&SokuLib::profile2, -1);
         info.keyManager = reinterpret_cast<SokuLib::KeyManager **>(P2_KEYMAP_MANAGER_PTR);
-        auto &source = SokuLib::profile2.cards[character][deck];
+        auto &source = SokuRLBridge::profileDeck(SokuLib::profile2, character, deck);
         for (int i = 0; i < source.size; ++i)
             info.effectiveDeck.push_back(source[i]);
         return;
@@ -481,7 +482,7 @@ void configureVsPlayer(SokuLib::PlayerInfo &info, bool right, std::uint32_t char
         reinterpret_cast<SokuLib::KeyManager *>(FALLBACK_KEY_MANAGER);
     initializeProfile(&SokuLib::profile1, -1);
     info.keyManager = reinterpret_cast<SokuLib::KeyManager **>(P1_KEYMAP_MANAGER_PTR);
-    auto &source = SokuLib::profile1.cards[character][deck];
+    auto &source = SokuRLBridge::profileDeck(SokuLib::profile1, character, deck);
     for (int i = 0; i < source.size; ++i)
         info.effectiveDeck.push_back(source[i]);
 }
