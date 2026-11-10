@@ -43,9 +43,11 @@ def run(args):
                       SOKURL_COMPACT_OBSERVATION='0', SOKURL_ANIMATION_PLAYERS_ONLY='1')
     configure_game(game)
     readers, contacts, references, counters = {}, {}, {}, Counter()
+    raw_references = {}
     resources, mismatches, owned_processes = [], [], []
     report = dict(status='RUNNING', characters=args.characters, workers=args.workers,
                   frames=args.frames, native_sample_stride=4, policy_updates=0,
+                  cold_only=bool(getattr(args, 'cold_only', False)),
                   scope='Common and character-specific current fields; future deck explicitly redacted; exercised moves only',
                   bridge_sha256=hashlib.sha256((game/'modules/SokuRLBridge/SokuRLBridge.dll').read_bytes()).hexdigest())
     launch, step = sokurl._launch_vs_group_from_title, validation.step_group
@@ -68,6 +70,11 @@ def run(args):
     def checked_step(clients, p1, p2, expected_frame, timeout=3.0):
         states = step(clients, p1, p2, expected_frame, timeout)
         for client, raw in zip(clients, states):
+            key = (int(raw.randomSeed), expected_frame)
+            if getattr(args, 'cold_only', False):
+                if key in raw_references and raw_references[key] != int(raw.stateHash):
+                    raise AssertionError(f'Independent cold raw state differs at {key}')
+                raw_references[key] = int(raw.stateHash)
             events = contacts[client.pid].drain()
             counters.update('event:'+event['kind'] for event in events)
             if expected_frame % 4:
@@ -80,7 +87,6 @@ def run(args):
             for i, player in enumerate(native.players):
                 counters[f'seat{i}:objects_seen'] += len(player['objects'])
                 counters[f'seat{i}:action:{player["act"]}'] += 1
-            key = (int(raw.randomSeed), expected_frame)
             if os.environ['SOKURL_FRESH_RESET'] == '0':
                 if key in references and references[key] != value:
                     raise AssertionError('Independent cold references disagree')
@@ -94,8 +100,35 @@ def run(args):
 
     sokurl._launch_vs_group_from_title, validation.step_group = owned_launch, checked_step
     try:
-        result = validation.run(args.workers, args.frames, 2, out/'raw-parity.json',
-                                active_reset=True, immediate_input=True, characters=tuple(args.characters))
+        if getattr(args, 'cold_only', False):
+            # Diagnose capture independently of a character's reset support.
+            # Two native seeds, each repeated in a genuinely new process.
+            result = dict(status='PASS_COLD_ONLY', fresh_reset_tested=False, runs=[])
+            for seeds in [tuple(100+i for i in range(args.workers)),
+                          tuple(200+i for i in range(args.workers))]*2:
+                os.environ['SOKURL_FRESH_RESET'] = '0'
+                processes = owned_launch(args.workers, 40, headless=True, unlimited=True,
+                    seeds=seeds, pause_at_start=True, characters=tuple(args.characters))
+                clients = [validation.b.BridgeClient(p.pid) for p in processes]
+                try:
+                    for c,p in zip(clients,processes):
+                        validation.wait_for_frame_zero(c,p.pid,40)
+                    inputs = [(validation.b.ACTION_INPUTS['C'],validation.b.ACTION_INPUTS['B'])]*8
+                    inputs += validation.fixed_trace(args.frames-8)
+                    for frame,(p1,p2) in enumerate(inputs,1):
+                        states = checked_step(clients,p1,p2,frame)
+                        for c,raw in zip(clients,states):
+                            assert raw.stateHash == validation.b.calculate_state_hash(raw)
+                            c.drain_frame_bytes()
+                    result['runs'].append(dict(seeds=seeds,rng_end=[validation.rng_hash(p.pid) for p in processes]))
+                finally:
+                    for c in clients:c.close()
+                    for p in processes:
+                        if p.is_running():sokurl.shutdown(5,p.pid)
+            assert result['runs'][:2] == result['runs'][2:], 'Cold RNG repeat differs'
+        else:
+            result = validation.run(args.workers, args.frames, 2, out/'raw-parity.json',
+                                    active_reset=True, immediate_input=True, characters=tuple(args.characters))
         report.update(status='PASS', raw_parity=result,
                       note='PASS does not cover unexercised skills, all card effects or all projectile ancestry')
     except BaseException:
@@ -121,6 +154,7 @@ if __name__ == '__main__':
     parser.add_argument('--characters', type=int, nargs=2, choices=range(20), required=True)
     parser.add_argument('--workers', type=int, choices=(1,2), default=1)
     parser.add_argument('--frames', type=int, default=1800)
+    parser.add_argument('--cold-only', action='store_true', help='No fresh-reset claim; verify independent original starts')
     args = parser.parse_args()
     if not 400 <= args.frames <= 3600:
         parser.error('Bounded400..3600 frame trace required')

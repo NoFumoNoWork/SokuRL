@@ -14,6 +14,7 @@ import time
 import traceback
 import psutil
 from analyze_pressure_retention import summary, paired, native_analysis, conditional_comparison
+from summarize_pressure_transfer import analyze as pressure_analysis
 
 ROOT=Path(__file__).resolve().parents[2]
 PROTECTED=Path('P:/SokuRL/models/PPO5000_261110/model.zip')
@@ -34,10 +35,29 @@ def main(args):
     def save(): (out/'report.json').write_text(json.dumps(report,indent=2),encoding='utf8')
     save()
     controller=args.course/'controller.json'; initial=read(controller)
+    arms={arm:args.course/f'{arm}-main' for arm in ('A','B')}
+    if args.recovered_b: arms['B']=args.recovered_b
+    report['authoritative_arms']={arm:str(path) for arm,path in arms.items()}
     driver=ROOT/'rl/tools/evaluate_pressure_roster.py'; driver_sha=digest(driver)
     try:
         deadline=time.monotonic()+24*3600
         while True:
+            if args.recovered_b:
+                states={arm:read(path/'report.json') for arm,path in arms.items()}
+                if any(value['status']=='BLOCKED' for value in states.values()):
+                    raise RuntimeError('Authoritative recovered course failed; no automatic retry')
+                if all(value['status']=='PASS' for value in states.values()):
+                    stage=dict(actual_completed=sum(value['total_training_games'] for value in states.values()),
+                               comparison={arm:value['evaluation_summary'] for arm,value in states.items()})
+                    break
+                for value in states.values():
+                    if value['status']=='PASS': continue
+                    owner=psutil.Process(value['pid'])
+                    if abs(owner.create_time()-value['process_created'])>.1:
+                        raise RuntimeError('Authoritative trainer identity changed')
+                if time.monotonic()>deadline: raise TimeoutError('24h dependency bound reached')
+                time.sleep(30)
+                continue
             stage=read(controller)
             if stage['status']=='COMPLETE': break
             if stage['status']=='BLOCKED': raise RuntimeError('Approved pressure controller failed')
@@ -49,10 +69,10 @@ def main(args):
         if stage['actual_completed']!=500 or digest(PROTECTED)!=EXPECTED:
             raise RuntimeError('Training ledger or protected checkpoint differs')
         for arm in ('A','B'):
-            completed=read(args.course/f'{arm}-main/report.json')
+            completed=read(arms[arm]/'report.json')
             if completed['status']!='PASS' or completed['total_training_games']!=250:
                 raise RuntimeError('No verified completed course')
-            if digest(args.course/f'{arm}-main/final.zip')!=completed['final_sha256']:
+            if digest(arms[arm]/'final.zip')!=completed['final_sha256']:
                 raise RuntimeError('Completed checkpoint hash differs')
         # Native pressure transfer checks finish inside the parent before this job.
         # Wait for bounded spare capacity; do not terminate other jobs or applications.
@@ -68,7 +88,7 @@ def main(args):
                 target=out/f'{arm}-{name}'
                 command=[sys.executable,'-B','-X','utf8',str(ROOT/'rl/run.py'),'evaluate_pressure_roster',
                          '--character',str(character),'--output',str(target),'--capture-context',
-                         '--completed-pressure-run',str(args.course/f'{arm}-main')]
+                         '--completed-pressure-run',str(arms[arm])]
                 with (out/f'{arm}-{name}.stdout.log').open('wb') as stdout,(out/f'{arm}-{name}.stderr.log').open('wb') as stderr:
                     child=subprocess.Popen(command,cwd=ROOT,stdout=stdout,stderr=stderr,creationflags=subprocess.CREATE_NO_WINDOW)
                 children.append(child)
@@ -90,12 +110,13 @@ def main(args):
                 rows=read(target/'evaluation.json')['games']
                 analysis=native_analysis(target/'evaluation-context')
                 (target/'native-analysis.json').write_text(json.dumps(analysis,indent=2))
-                conditional_comparison(target/'evaluation-context',PROTECTED,args.course/f'{arm}-main/final.zip',target/'conditional.json')
+                conditional_comparison(target/'evaluation-context',PROTECTED,arms[arm]/'final.zip',target/'conditional.json')
+                (target/'pressure-transfer.json').write_text(json.dumps(pressure_analysis(target/'evaluation-context'),indent=2))
                 report['results'][name][arm]=dict(after=summary(rows),paired=paired(baseline,rows),
                     checkpoint=receipt['checkpoint'],checkpoint_sha256=receipt['checkpoint_sha256'])
                 save()
         report.update(status='COMPLETE_FROZEN_RETENTION_REPORT',finished=time.time(),
-                      evaluation_games_added=120,course_comparison=read(controller)['comparison'],
+                      evaluation_games_added=120,course_comparison=stage['comparison'],
                       limitation='Completion is not proof of learning or universal pressure transfer. Interpret crush/KO and retention jointly.')
     except BaseException:
         report.update(status='BLOCKED',finished=time.time(),error=traceback.format_exc())
@@ -108,4 +129,5 @@ if __name__=='__main__':
     parser.add_argument('--course',type=Path,required=True)
     parser.add_argument('--baseline',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--recovered-b',type=Path)
     main(parser.parse_args())
