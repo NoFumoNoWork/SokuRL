@@ -1,0 +1,356 @@
+"""Four fixed-lane BO3 card PPO. Pilot8/320F or explicitly selected100/7200F.
+
+Launch only after resource coordination. Imports have no native side effects.
+"""
+import argparse
+from contextlib import ExitStack
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
+import traceback
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ENV = Path('P:/SokuRL/runs/curriculum3100-3500-20261109/cirno100-second/environment.yaml')
+SETTINGS = dict(learning_rate=3e-5, n_steps=256, batch_size=256, n_epochs=4,
+               gamma=1., gae_lambda=.99, ent_coef=.01, clip_range=.2)
+SCHEMA = 'bo3_cards_ppo_v1'
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check(path, expected):
+    if sha(path) != expected:
+        raise ValueError('SHA256 mismatch: '+str(path))
+
+
+def budget(args):
+    if args.mode == 'pilot':
+        return 8, 320
+    if args.mode == 'train':
+        return 100, 7200
+    raise ValueError('Explicit pilot/train mode required')
+
+
+def effective_settings(model):
+    return dict(**{k:getattr(model,k) for k in ('n_steps','batch_size','n_epochs','gamma',
+        'gae_lambda','ent_coef','vf_coef','max_grad_norm','normalize_advantage','target_kl')},
+        learning_rate=model.lr_schedule(1.), clip_range=model.clip_range(1.),
+        optimizer_groups=[{k:v for k,v in g.items() if k in ('group_name','lr','eps','betas')}
+                          for g in model.policy.optimizer.param_groups],
+        actions=int(model.action_space.n), observation_width=int(model.observation_space.shape[0]),
+        actor_lstm_hidden=model.policy.lstm_actor.hidden_size,
+        critic_lstm_hidden=model.policy.lstm_critic.hidden_size)
+
+
+def run(args):
+    import torch
+    import psutil
+    from omegaconf import OmegaConf
+    from stable_baselines3.common.callbacks import BaseCallback, CallbackList
+    from stable_baselines3.common.logger import configure
+    from event_bc import private_game, package
+    from game_runtime.startup import configure_game
+    from soku_rl.env.hisouten_env import EpisodeConfig
+    from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
+    from soku_rl.rl.bo3_training_env import native_batch, BO3World, BO3Vec, LANES, retire_lanes
+    from soku_rl.rl.cross_teaching import OriginalGodPolicy
+    from soku_rl.rl.passive_opponents import PassiveOpponent
+    from soku_rl.rl.factual65_policy import CardFactualPPO, Action65View
+    from soku_rl.rl.factual_history_ppo import FactualHistoryView
+    from soku_rl.rl.card_checkpoint import initialize_card_ppo, initialize_card_from_ppo
+    from soku_rl.rl.card_use_accounting import CardUseAccounting
+    from soku_rl.rl.frame_decisions import NativeDurationCallback
+    from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
+    from soku_rl.rl.fast_rollout import fast_runtime
+    from soku_rl.rl.source_stream import atomic_json
+    from soku_rl.rl.ppo import parameter_hash
+    from train_grounded_ppo import save_verified, measure_update, rng_state, preserve_rng
+    from train_factual_history_bc import pin_sources
+
+    target, limit = budget(args)
+    out = args.output.resolve()
+    game = args.prepared_game.resolve() if args.prepared_game else out/'game'
+    if out.exists() or not out.is_relative_to(Path('P:/SokuRL/runs').resolve()):
+        raise ValueError('Fresh P:/SokuRL/runs output required')
+    check(args.checkpoint, args.checkpoint_sha)
+    check(args.bridge, args.bridge_sha)
+    if any((p.info['name'] or '').lower() == 'th123.exe' for p in psutil.process_iter(['name'])):
+        raise RuntimeError('Coordinate existing native owners before four-lane launch')
+    if psutil.virtual_memory().available < 4*2**30:
+        raise RuntimeError('Four-lane admission requires4GiB:2GiB estimate plus2GiB reserve')
+    out.mkdir(parents=True)
+    report = dict(schema=SCHEMA, status='PREPARING', mode=args.mode, pid=os.getpid(),
+        process_created=psutil.Process().create_time(), started=time.time(), seed=args.seed,
+        source_kind=args.source_kind, source_checkpoint=str(args.checkpoint.resolve()),
+        source_sha256=args.checkpoint_sha, bridge=str(args.bridge.resolve()), bridge_sha256=args.bridge_sha,
+        training_games=[], student_games_target=target, course_target=target, cumulative_completed=0,
+        parent_games=1600 if args.source_kind == 'ppo1600' else 0, display_offset=0, game_offset=0,
+        round_limit_frames=limit, short_round_engineering_only=args.mode == 'pilot',
+        weather='clear', cards_disabled=False, reward=dict(signed_net_hp_scale=10000,
+            timeout_round=-1, match_win=1, match_loss=-1, synthetic_hp_and_refill_excluded=True),
+        lfo=dict(status='disabled_pending_inverse_calibration', updates=0), bc_updates=0,
+        cycles=[], checkpoints=[], discarded_rollouts=[], resets=[], lanes=[],
+        dll_restored=None, engineering_gate=dict(full_updates=0, same_pid_resets=0))
+    atomic_json(out/'report.json', report)
+    cfg = OmegaConf.to_container(OmegaConf.load(args.config), resolve=True)
+    episode = EpisodeConfig.from_dict(cfg['episode'])
+    episode = replace(episode, max_frames=3*limit+10000, combat_reward=None)
+    learning = LearningConfig(**cfg['wrappers'])
+    if learning.action_set != 'combat':
+        raise ValueError('Existing combat primitive interface required')
+    learning = replace(learning, health_potential_scale=0.)
+    interface = LearningInterface(episode, learning)
+    scripts = package(args.config)
+    cfg['episode'] = {**cfg['episode'], 'max_frames':episode.max_frames, 'combat_reward':None}
+    cfg['runtime'].update(game_directory=str(game), fixed_weather='clear',
+                          fresh_reset=True, cards_disabled=False)
+    cfg['wrappers']['health_potential_scale'] = 0.
+    OmegaConf.save(OmegaConf.create(cfg), out/'environment.yaml')
+    model = world = batch = raw = base = view = history = None
+    old_env = {}
+    pins = {}
+    card_books = {}
+    saved_count = -1
+
+    def env(key, value):
+        old_env.setdefault(key, os.environ.get(key))
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = str(value)
+
+    def sync():
+        if world is not None:
+            report['training_games'] = world.games
+            report['cumulative_completed'] = len(world.games)
+            report['lane_completed'] = list(world.counts)
+            report['resets'] = world.resets
+            report['forfeits'] = batch.forfeits
+            report['engineering_gate']['same_pid_resets'] = sum(r['same_pid'] is True for r in world.resets)
+            report['lanes'] = [dict(slot=s, role=LANES[s][0], learner_seat=LANES[s][1],
+                current=1, character=1, profile=LANES[s][0], completed=world.counts[s],
+                pid=batch.processes[s].pid if s in batch.processes else None) for s in range(4)]
+        if model is not None:
+            report['effective_settings'] = effective_settings(model)
+            report['updates'] = model._n_updates
+            report['transitions'] = model.num_timesteps
+
+    def publish(boundary):
+        nonlocal saved_count
+        sync()
+        number = len(report['checkpoints'])
+        folder = out/'checkpoints'/f'{number:04d}'
+        folder.mkdir(parents=True)
+        pending = folder/'pending.zip'
+        save_verified(model, pending, model_class=CardFactualPPO)
+        final = folder/'model.zip'
+        os.replace(pending, final)
+        ledger = folder/'ledger.json'
+        atomic_json(ledger, report['training_games'])
+        state = folder/'rng.pt'
+        torch.save(rng_state(), state)
+        receipt = dict(path=str(final), sha256=sha(final), completed_games=len(report['training_games']),
+            updates=model._n_updates, transitions=model.num_timesteps, boundary=boundary,
+            ledger=str(ledger), ledger_sha256=sha(ledger), rng=str(state), rng_sha256=sha(state),
+            native_resume='fresh matches only; live states and partial buffer not checkpointed')
+        atomic_json(folder/'receipt.json', receipt)
+        report['checkpoints'].append(receipt)
+        saved_count = len(world.games)
+        atomic_json(out/'report.json', report)
+        return final
+
+    def frame_hook(slot, native, timestep, step):
+        if int(native.frameId) == 0:
+            card_books[slot] = CardUseAccounting(LANES[slot][1], int(native.segmentId))
+        data = timestep.diagnostics
+        card_books[slot].observe(int(native.frameId), data['shared_native_context'][0].players,
+            events=data.get('native_combat_events'), complete='native_combat_events' in data)
+        if world is not None:
+            world.card_counts[slot] = card_books[slot].summary()
+
+    try:
+        torch.set_num_threads(1)
+        for key in ('TEMP', 'TMP', 'TORCH_HOME', 'CUDA_CACHE_PATH', 'MPLCONFIGDIR'):
+            folder = out/key; folder.mkdir(); env(key, folder)
+        for key, value in dict(SOKURL_GAME_DIR=game, SOKURL_TRAINING_BO3='1', SOKURL_FRESH_RESET='1',
+            SOKURL_HUMAN_MATCH='0', SOKURL_NATIVE_INPUT_COUNTERS='1', SOKURL_IDLE_WAIT='1',
+            SOKURL_MUTE_AUDIO='1', SOKURL_COMBAT_EVENTS='1', SOKURL_COMBAT_PROVENANCE_V10='1',
+            SOKURL_ANIMATION_PLAYERS_ONLY='1', SOKURL_COMPACT_OBSERVATION='0',
+            SOKURL_WEATHER_HP_AUDIT='1').items():
+            env(key, value)
+        for key in ('SOKURL_FAST_RESET_PROVIDER','SOKURL_FIXED_WEATHER',
+                    'SOKURL_ISOLATED_GAME_ROOT'):
+            env(key, None)
+        if args.prepared_game:
+            from bo3_native_smoke import reopen_private_game
+            check(game/'modules/SokuRLBridge/SokuRLBridge.dll', args.bridge_sha)
+            if not game.is_relative_to(Path('P:/SokuRL').resolve()):
+                raise ValueError('Prepared private game must be on P')
+            reopen_private_game(game, out)
+        else:
+            private_game(ROOT/'rl/runs/post-reboot-startup-20261101/game', game, bridge=args.bridge)
+        configure_game(str(game))
+        batch = native_batch(limit, frame_hook=frame_hook)
+        batch.fresh_reset = True  # Both-seat cards-enabled BO3 reset accepted by main.
+        batch.cards_disabled = False
+        batch.fixed_weather = 'clear'
+        batch.configure_observation(episode.backend_observation())
+        world = BO3World(batch, episode, interface, dict(
+            MarisaGod=OriginalGodPolicy(scripts,'01_marisa_main.ai'),
+            MarisaPassive=PassiveOpponent('evasive_keepaway')), args.seed, target//4)
+        raw = BO3Vec(world)
+        base = Action65View(raw, interface, scripts)
+        view = FactualHistoryView(base)
+        if args.source_kind == 'card65':
+            model = CardFactualPPO.load(args.checkpoint, env=view, device='cpu')
+            receipt = dict(source=str(args.checkpoint), source_sha256=args.checkpoint_sha,
+                           mode='explicit_card65_checkpoint', original=getattr(model,'card_initialization',None))
+        else:
+            initialize = initialize_card_from_ppo if args.source_kind == 'ppo1600' else initialize_card_ppo
+            model, receipt = initialize(args.checkpoint, view, SETTINGS, args.seed, device='cpu')
+        for key, value in SETTINGS.items():
+            actual = getattr(model, key)
+            if callable(actual):actual = actual(1.)
+            if actual != value:raise ValueError('Unexpected PPO setting: '+key)
+        report['initialization'] = receipt
+        report['initial_updates'] = model._n_updates
+        report['initial_transitions'] = model.num_timesteps
+        atomic_json(out/'initialization.json', receipt)
+        pins = pin_sources(out)
+        model.set_logger(configure(str(out/'scalars'), ['csv']))
+        history = ActualRecurrentHistory()
+
+        class Audit(BaseCallback):
+            def _on_step(self):
+                self.last_obs = self.locals['new_obs'].copy()
+                self.last_dones = self.locals['dones'].copy()
+                for action, info in zip(self.locals['actions'], self.locals['infos']):
+                    if int(action) != info['decision_action'] or info['actor_source'] != 'student':
+                        raise RuntimeError('On-policy action provenance mismatch')
+                sync()
+                if any('episode' in i for i in self.locals['infos']):
+                    atomic_json(out/'report.json', report)
+                return not raw.retire and not (out/'STOP').exists()
+
+        audit = Audit()
+        callbacks = CallbackList([history, NativeDurationCallback(), audit])
+        publish('initialized_offline')
+        with fast_runtime() as fast_counts:
+            report['status'] = 'TRAINING'
+            for cycle in range(args.max_cycles):
+                check(args.bridge, args.bridge_sha)
+                if (out/'STOP').exists():
+                    report['status'] = 'STOPPED'; break
+                before = parameter_hash(model.policy)
+                updates = model._n_updates
+                start, cpu = time.perf_counter(), time.process_time()
+                with measure_update(model) as timing:
+                    model.learn(model.n_steps*view.num_envs, callback=callbacks,
+                                reset_num_timesteps=False, log_interval=None)
+                full = bool(model.rollout_buffer.full)
+                sync()
+                scalars = {k:float(v) for k,v in model.logger.name_to_value.items()
+                           if k.startswith('train/') and isinstance(v,(float,int,np.number))}
+                if full:
+                    if model._n_updates <= updates or parameter_hash(model.policy) == before:
+                        raise RuntimeError('Full rollout did not update PPO')
+                    if not all(np.isfinite(v) for v in scalars.values()):
+                        raise RuntimeError('Nonfinite PPO metric')
+                    if not all(torch.isfinite(p).all() for p in model.policy.parameters()):
+                        raise RuntimeError('Nonfinite model parameter')
+                    history.refresh(model)
+                    report['engineering_gate']['full_updates'] += 1
+                else:
+                    report['discarded_rollouts'].append(dict(cycle=cycle,
+                        stored_decisions=int(model.rollout_buffer.pos), lanes=view.num_envs,
+                        reason='quota or STOP; all completed matches charged'))
+                    if model._n_updates != updates:raise RuntimeError('Partial rollout updated PPO')
+                pids = [p.pid for p in batch.processes.values()]
+                if psutil.virtual_memory().available < 2*2**30:
+                    raise RuntimeError('Native runtime memory reserve fell below2GiB')
+                if len(set(pids)) != view.num_envs:
+                    raise RuntimeError('Native process count differs from actual rollout lanes')
+                report['cycles'].append(dict(cycle=cycle, games=len(world.games),
+                    transitions=model.num_timesteps, updates=model._n_updates, full_rollout=full,
+                    rollout_shape=[model.n_steps,view.num_envs], native_pids=pids,
+                    seconds=time.perf_counter()-start, cpu_seconds=time.process_time()-cpu,
+                    update_seconds=timing['seconds'], update_cpu_seconds=timing['cpu_seconds'], scalars=scalars))
+                report['fast_runtime'] = fast_counts
+                for relative, digest in pins.items():
+                    if (cycle == 0 or len(world.games)-saved_count >= 4) and sha(ROOT/relative) != digest:
+                        raise RuntimeError('Pinned source changed: '+relative)
+                if raw.retire:
+                    checkpoint = publish('quota_boundary_partial_buffer_discarded')
+                    retained = retire_lanes(view, history, model, audit.last_obs, audit.last_dones)
+                    if retained is None:
+                        report['status'] = 'PASS_PILOT' if args.mode == 'pilot' else 'PASS_TRAINING'
+                        break
+                    with preserve_rng():
+                        model = CardFactualPPO.load(checkpoint, env=view, device='cpu')
+                    model._last_obs, model._last_episode_starts = retained
+                    model.set_logger(configure(str(out/f'scalars-{view.num_envs}'), ['csv']))
+                    history.refresh(model)
+                elif full and (len(world.games)-saved_count >= 4 or report['engineering_gate']['full_updates'] <= 2):
+                    publish('full_update')
+                model.logger.dump(model.num_timesteps)
+                atomic_json(out/'report.json', report)
+            else:
+                raise RuntimeError('Bounded rollout safety cap exhausted')
+        if report['status'].startswith('PASS'):
+            if world.counts != [target//4]*4 or not report['engineering_gate']['full_updates']:
+                raise RuntimeError('Exact BO3 budgets/full update gate failed')
+            if args.mode == 'pilot' and report['engineering_gate']['same_pid_resets'] < 4:
+                raise RuntimeError('Pilot did not prove a subsequent same-PID match in every lane')
+        publish('final_fresh_match_resume_only')
+    except BaseException:
+        report['status'] = 'FAILED'
+        report['error'] = traceback.format_exc()
+        raise
+    finally:
+        sync()
+        if world:
+            report['unfinished_matches'] = [dict(slot=s, frame=world.episodes[s].frame,
+                context=world.context.get(s)) for s in batch.processes if not world.episodes[s].ended]
+        try:
+            if batch:batch.close()
+            report['native_closed'] = not batch or not batch.processes
+        except BaseException:
+            report['cleanup_error'] = traceback.format_exc()
+            report['native_closed'] = False
+            report['status'] = 'FAILED'
+        private_dll = game/'modules/SokuRLBridge/SokuRLBridge.dll'
+        report['private_dll_unchanged'] = private_dll.exists() and sha(private_dll) == args.bridge_sha
+        report['dll_restored'] = report['private_dll_unchanged'] and report.get('native_closed',False)
+        report['finished'] = time.time()
+        atomic_json(out/'report.json', report)
+        for key, value in old_env.items():
+            if value is None:os.environ.pop(key,None)
+            else:os.environ[key] = value
+    return report
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--checkpoint', type=Path, required=True)
+    p.add_argument('--checkpoint-sha', required=True)
+    p.add_argument('--source-kind', choices=('ppo1600','bc4200','card65'), required=True)
+    p.add_argument('--bridge', type=Path, required=True)
+    p.add_argument('--bridge-sha', required=True)
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--prepared-game', type=Path)
+    p.add_argument('--config', type=Path, default=DEFAULT_ENV)
+    p.add_argument('--mode', choices=('pilot','train'), default='pilot')
+    p.add_argument('--seed', type=int, default=20261112)
+    p.add_argument('--max-cycles', type=int, default=10000)
+    return p
+
+
+if __name__ == '__main__':
+    run(parser().parse_args())

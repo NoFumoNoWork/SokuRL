@@ -45,3 +45,69 @@ def test_legacy_scalar_timestamps_still_supported(tmp_path):
     path=tmp_path/'phase-0/scalars/progress.csv';path.parent.mkdir(parents=True)
     path.write_text('time/total_timesteps,train/approx_kl\n100,\n,0.002\n')
     assert dashboard.scalars(tmp_path)==[dict(step=100,approx_kl=.002)]
+
+
+def test_bo3_card_curves_preserve_missing_zero_role_and_kinds(tmp_path):
+    kinds = dict(system=0, skill=2, battle_spell=0)
+    rows = [dict(game(), role='MarisaGod', teacher_card_uses=2,
+                 teacher_card_uses_by_kind=kinds, student_card_uses=0,
+                 student_card_uses_by_kind=dict.fromkeys(kinds, 0)),
+            dict(game(), role='MarisaPassive')]
+    write(tmp_path/'report.json', dict(schema='bo3_cards_ppo_v1', status='TRAINING',
+        training_games=rows, cycles=[], student_games_target=100,
+        lanes=[dict(slot=0, role='MarisaGod'), dict(slot=1, role='MarisaPassive')]))
+    value = dashboard.snapshot(tmp_path, None)
+    assert value['match_format'] == 'bo3'
+    assert value['games'][0]['teacher_card_uses'] == 2
+    assert value['games'][0]['student_card_uses'] == 0
+    assert value['games'][0]['teacher_card_uses_by_kind']['skill'] == 2
+    assert value['games'][1]['teacher_card_uses'] is None
+    assert value['games'][1]['opponent'] == 'passive_marisa'
+    assert value['lanes'][1]['current'] == 'passive_marisa'
+
+
+@pytest.mark.parametrize('value', [True, -1, 1.5, '2', None])
+def test_invalid_card_count_is_missing(value):
+    assert dashboard.card_metrics(dict(teacher_card_uses=value))['teacher_card_uses'] is None
+
+
+def test_card_breakdown_mismatch_not_silently_normalized():
+    row = dict(student_card_uses=2, student_card_uses_by_kind=dict(system=0, skill=3, battle_spell=0))
+    assert dashboard.card_metrics(row)['student_card_uses_by_kind'] is None
+
+
+@pytest.mark.parametrize('seat', [0, 1])
+@pytest.mark.parametrize('scores', [(2, 0), (2, 1), (0, 2), (1, 2)])
+def test_bo3_win_is_native_score_not_damage_outcome_or_duration(seat, scores):
+    row = dict(game(30000), learner_seat=seat, scores=scores,
+               outcome='incorrect_stale_outcome', frame=23000,
+               rounds=[dict(reason='ko') for _ in range(sum(scores))])
+    result = dashboard.bo3_result_metrics(row)
+    assert result == dict(win=int(scores[seat] == 2), timeout=False, timeout_margin=None)
+
+
+@pytest.mark.parametrize('scores', [None, [], [1, 0], [2, 2], [3, 0], [2., 0], [True, 2]])
+def test_bo3_missing_invalid_score_does_not_fabricate_win(scores):
+    assert dashboard.bo3_result_metrics(dict(game(30000), scores=scores))['win'] is None
+
+
+def test_bo3_any_round_timeout_even_in_won_short_match_and_missing_is_unknown():
+    row = dict(learner_seat=0, scores=[2, 1], frame=1600,
+               rounds=[dict(reason='timeout'), dict(reason='ko'), dict(reason='ko')], hp=[10000, 0])
+    assert dashboard.bo3_result_metrics(row) == dict(win=1, timeout=True, timeout_margin=None)
+    row['rounds'] = [dict(reason='ko')]
+    assert dashboard.bo3_result_metrics(row)['timeout'] is None
+    row['rounds'] = None
+    assert dashboard.bo3_result_metrics(row)['timeout'] is None
+
+
+def test_bo3_snapshot_score_and_round_rules_do_not_change_legacy(tmp_path):
+    row = dict(game(27000), role='MarisaGod', learner_seat=0, scores=[0, 2],
+               outcome='p1_win', frame=23000, rounds=[dict(reason='ko'), dict(reason='ko')])
+    for schema, expected_win in [('bo3_cards_ppo_v1', 0), ('grounded_fixed_seat_course_v1', 1)]:
+        run = tmp_path/schema
+        write(run/'report.json', dict(schema=schema, status='TRAINING', training_games=[row],
+            cycles=[], student_games_target=100, lanes=[]))
+        result = dashboard.snapshot(run, None)['games'][0]
+        assert result['win'] == expected_win and result['timeout'] is False
+        assert result['dealt'] == 27000 and result['frames'] == 23000

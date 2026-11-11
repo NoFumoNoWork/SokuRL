@@ -49,6 +49,7 @@ const palette = ["#68d8ff", "#ffae70", "#a9a0ff"];
 const finite = Number.isFinite;
 const format = (n, digits = 2) => finite(n) ? n.toLocaleString(language === "en" ? "en-US" : "zh-CN", {maximumFractionDigits: digits}) : "—";
 let data;
+let cardKind = 'battle_spell';
 
 let language = "zh";
 try { language = localStorage.getItem("sokurl-language") === "en" ? "en" : "zh"; } catch {}
@@ -87,7 +88,7 @@ const opponentStyles = new Map([
 ]);
 const unknownOpponent = ["未知对手", "Unknown opponent", "#aab6c8"];
 
-function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false, markerGames = new Map(), markerKind, timeoutMargins = new Map(), footer, footerClass = ""} = {}) {
+function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false, markerGames = new Map(), markerKind, timeoutMargins = new Map(), pointLabels = new Map(), footer, footerClass = ""} = {}) {
   const panel = document.createElement("article");
   panel.className = "chart-panel";
   const header = document.createElement("h2");
@@ -105,7 +106,7 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
       note.textContent = footer;
       panel.append(note);
     }
-    return;
+    return panel;
   }
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 520 200");
@@ -186,7 +187,7 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
       const marker = raw && markerGames.has(x)
         ? opponentStyles.get(markerGames.get(x)) ?? unknownOpponent : null;
       let dot;
-      if (marker && markerKind === "timeout") {
+      if (marker && (markerKind === "timeout" || markerKind === "round_timeout")) {
         const cx = xAt(x), cy = yAt(y), radius = 4;
         const margin = timeoutMargins.get(x);
         let shape;
@@ -207,6 +208,7 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
       const tip = document.createElementNS(svg.namespaceURI, "title");
       const opponentLabel = marker ? ` · ${marker[language === "en" ? 1 : 0]}` : "";
       tip.textContent = `${t(label)} · ${t(xLabel)} ${format(x)} · ${format(y, 6)}${opponentLabel}`;
+      if (pointLabels.has(x)) tip.textContent += ` · ${pointLabels.get(x)}`;
       if (marker && markerKind === "timeout" && finite(timeoutMargins.get(x))) {
         tip.textContent += ` · ${language === "en" ? "Final HP difference" : "终局血量差"} ${format(timeoutMargins.get(x))}`;
       }
@@ -229,6 +231,11 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
         : "▲ 优势超时 · ▼ 劣势超时 · ◆ 平血超时";
       legend.append(meaning);
     }
+    if (markerKind === "round_timeout") {
+      const meaning = document.createElement("span");
+      meaning.textContent = language === "en" ? "◇ At least one round forfeited on timeout" : "◇ 至少一回合超时弃权";
+      legend.append(meaning);
+    }
     if (markerKind === "win") {
       const meaning = document.createElement("span");
       meaning.style.color = "#ffffff";
@@ -242,6 +249,7 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
     note.textContent = footer;
     legend.append(note);
   }
+  return panel;
 }
 
 function render() {
@@ -320,6 +328,36 @@ function render() {
     ];
   });
   chart("每局累计奖励（Prize）", "已完成对局", gameLines("reward"), "暂无数据", {zeroLine: true});
+  const cardLabel = language === "en" ? "Confirmed card activations per match" : "每场已确认卡牌激活次数";
+  const cardNote = language === "en"
+    ? "Observed lower bounds, not F attempts or cards spent as cost. Gaps mean missing data. Passive counts are opponent activity, not teacher demonstrations. Skill/system/spell are separate; native spell-demo validation pending."
+    : "已确认激活下界，不是 F 尝试或支付张数；缺失处断线。Passive 计对手活动，不计教师示范均值。技能／系统／战斗符卡分开；战斗符卡尚待原生演示验证。";
+  const cardLines = kind => ['teacher', 'student'].map((actor, i) => ({
+    label: language === 'en' ? (i ? 'Student' : 'Teacher / opponent') : (i ? '学生' : '教师／对手'),
+    color: i ? '#ffae70' : '#68d8ff',
+    points: games.map(row => [row.game, kind ? row[`${actor}_card_uses_by_kind`]?.[kind] ?? null : row[`${actor}_card_uses`]])
+  }));
+  const cardRoles = new Map(games.map(row => [row.game, row.role ?? (language === 'en' ? 'Unknown role' : '角色未记录')]));
+  const cardKinds = [['all', '全部卡牌', 'All card types'], ['skill', '技能卡（100系）', 'Skill cards (100s)'],
+    ['battle_spell', '战斗符卡（200系）', 'Battle spell cards (200s)'], ['system', '系统卡', 'System cards']];
+  const selectedCardKind = cardKinds.find(([kind]) => kind === cardKind);
+  const cardPanel = chart(`${cardLabel} · ${selectedCardKind[language === 'en' ? 2 : 1]}`,
+    "已完成对局", cardLines(cardKind === 'all' ? null : cardKind), "暂无数据",
+    {min: 0, footer: cardNote, pointLabels: cardRoles});
+  const cardControl = document.createElement('label');
+  cardControl.textContent = language === 'en' ? 'Card type ' : '卡牌类型 ';
+  const cardSelect = document.createElement('select');
+  cardSelect.setAttribute('aria-label', language === 'en' ? 'Card type' : '卡牌类型');
+  for (const [kind, zh, en] of cardKinds) {
+    const option = document.createElement('option');
+    option.value = kind;
+    option.textContent = language === 'en' ? en : zh;
+    cardSelect.append(option);
+  }
+  cardSelect.value = cardKind;
+  cardSelect.addEventListener('change', () => { cardKind = cardSelect.value; render(); });
+  cardControl.append(cardSelect);
+  cardPanel.insertBefore(cardControl, cardPanel.children[1]);
   const winWindow = 5 * n;
   const recentGames = games.slice(-winWindow);
   const knownResults = recentGames.filter(row => row.win === 0 || row.win === 1);
@@ -330,17 +368,21 @@ function render() {
   const recentWinLabel = language === "en"
     ? `Last ${winWindow} games · Win rate ${rate} (${sample}${partial ? `; ${knownResults.length} results available` : ""})`
     : `近${winWindow}场胜率 ${rate}（${sample}${partial ? `；现有${knownResults.length}场有效结果` : ""}）`;
-  chart("实战造成伤害", "已完成对局", gameLines("dealt"), "暂无数据",
-    {min: 0, max: 10000, markerKind: "win", markerGames: new Map(games.filter(row => row.win === 1).map(row => [row.game, row.opponent])), footer: recentWinLabel});
+  const isBO3 = data.match_format === 'bo3';
+  chart(isBO3 ? (language === 'en' ? 'Total damage across the BO3 match' : '整场 BO3 累计伤害') : "实战造成伤害", "已完成对局", gameLines("dealt"), "暂无数据",
+    {min: 0, max: data.match_format === 'bo3' ? undefined : 10000, markerKind: "win", markerGames: new Map(games.filter(row => row.win === 1).map(row => [row.game, row.opponent])), footer: recentWinLabel});
   const knownTimeouts = recentGames.filter(row => typeof row.timeout === "boolean");
   const timeoutCount = knownTimeouts.filter(row => row.timeout).length;
   const timeoutRate = knownTimeouts.length ? `${format(100 * timeoutCount / knownTimeouts.length)}%` : "—";
   const timeoutPartial = recentGames.length < winWindow || knownTimeouts.length < recentGames.length;
-  const recentTimeoutLabel = language === "en"
+  let recentTimeoutLabel = language === "en"
     ? `Last ${winWindow} games · Timeout rate ${timeoutRate} (${timeoutCount}/${knownTimeouts.length}${timeoutPartial ? `; ${knownTimeouts.length} results available` : ""})`
     : `近${winWindow}场超时率 ${timeoutRate}（${timeoutCount}/${knownTimeouts.length}${timeoutPartial ? `；现有${knownTimeouts.length}场有效结果` : ""}）`;
-  chart("每局持续时间（游戏帧 F）", "已完成对局", gameLines("frames"), "暂无数据",
-    {min: 0, max: 7200, markerKind: "timeout", timeoutMargins: new Map(games.filter(row => row.timeout).map(row => [row.game, row.timeout_margin])), markerGames: new Map(games.filter(row => row.timeout).map(row => [row.game, row.opponent])), footer: recentTimeoutLabel, footerClass: "timeout-rate"});
+  if (isBO3) recentTimeoutLabel = language === 'en'
+    ? `Matches with any timeout round: ${timeoutRate} (${timeoutCount}/${knownTimeouts.length}); native transitions included in duration`
+    : `含超时回合的比赛：${timeoutRate}（${timeoutCount}/${knownTimeouts.length}）；时长包含原生回合过渡`;
+  chart(isBO3 ? (language === 'en' ? 'Full BO3 duration (native frames)' : '整场 BO3 时长（原生帧 F）') : "每局持续时间（游戏帧 F）", "已完成对局", gameLines("frames"), "暂无数据",
+    {min: 0, max: isBO3 ? undefined : 7200, markerKind: isBO3 ? "round_timeout" : "timeout", timeoutMargins: isBO3 ? new Map() : new Map(games.filter(row => row.timeout).map(row => [row.game, row.timeout_margin])), markerGames: new Map(games.filter(row => row.timeout).map(row => [row.game, row.opponent])), footer: recentTimeoutLabel, footerClass: "timeout-rate"});
   chart("实战命中次数", "已完成对局", gameLines("hits"));
   chart("PPO 策略变化 · Approx KL", "环境步", [series(data.scalars, "step", "approx_kl", "Approx KL")]);
   if (data.scalars.some(p => Number.isFinite(p.grounding_loss))) {

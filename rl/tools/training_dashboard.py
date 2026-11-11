@@ -74,6 +74,40 @@ def scalar(value):
     return number if math.isfinite(number) else None
 
 
+def card_metrics(row):
+    """Explicit confirmed-use telemetry only; absent/invalid never becomes zero."""
+    result = {'card_use_metric': row.get('card_use_metric')}
+    for actor in ('teacher', 'student'):
+        key = f'{actor}_card_uses'
+        value = row.get(key)
+        result[key] = value if type(value) is int and value >= 0 else None
+        kinds = row.get(key+'_by_kind')
+        valid = (isinstance(kinds, dict) and set(kinds) == {'system', 'skill', 'battle_spell'}
+                 and all(type(v) is int and v >= 0 for v in kinds.values())
+                 and result[key] is not None and sum(kinds.values()) == result[key])
+        result[key+'_by_kind'] = dict(kinds) if valid else None
+    return result
+
+
+def bo3_result_metrics(row):
+    """Full-match outcomes come from native scores; timeout belongs to rounds."""
+    scores, seat = row.get('scores'), row.get('learner_seat')
+    final = (isinstance(scores, (list, tuple)) and len(scores) == 2
+             and all(type(n) is int for n in scores)
+             and tuple(scores) in ((2, 0), (2, 1), (0, 2), (1, 2)))
+    win = int(scores[seat] == 2) if final and type(seat) is int and seat in (0, 1) else None
+    rounds = row.get('rounds')
+    timeout = None
+    if isinstance(rounds, list):
+        if any(isinstance(r, dict) and r.get('reason') == 'timeout' for r in rounds):
+            timeout = True
+        elif (final and len(rounds) == sum(scores)
+              and all(isinstance(r, dict) and r.get('reason') in ('ko', 'double_ko') for r in rounds)):
+            timeout = False
+    # Final HP includes forced zero and is not an advantage/deficit at timeout.
+    return dict(win=win, timeout=timeout, timeout_margin=None)
+
+
 def scalars(run):
     points = {}
     raw=read_json(run/'report.json')
@@ -171,10 +205,12 @@ def draw_weights(run, phase, openings, completed):
 def lane_matchups(run, phase):
     """Join the live Bridge snapshot to the worker's existing per-lane logs."""
     report = read_report(run, current_stage_only=True)
-    if report.get('schema') in ('grounded_four_role_course_v1', 'grounded_fixed_seat_course_v1'):
+    if report.get('schema') in ('grounded_four_role_course_v1', 'grounded_fixed_seat_course_v1', 'bo3_cards_ppo_v1'):
         lanes = []
         for row in report.get('lanes', []):
             current = 'passive_marisa' if row.get('profile') == 'evasive_keepaway' else row.get('current')
+            if row.get('role') in ('MarisaGod', 'MarisaPassive'):
+                current = 'passive_marisa' if row['role'] == 'MarisaPassive' else 1
             previous = row.get('previous')
             if isinstance(previous, dict):
                 previous = 'passive_marisa' if previous.get('profile') == 'evasive_keepaway' else previous.get('character')
@@ -234,6 +270,7 @@ def lane_matchups(run, phase):
 
 def snapshot(run, probe, *, current_stage_only=False, after_game=0):
     report = read_report(run, current_stage_only=current_stage_only)
+    bo3 = report.get('schema') == 'bo3_cards_ppo_v1'
     games = []
     for index, row in enumerate(report["training_games"], 1):
         parts = row.get("reward_parts") or {}
@@ -245,6 +282,8 @@ def snapshot(run, probe, *, current_stage_only=False, after_game=0):
         opponent = (match.get(f"player_{1 - seat}") or {}).get("character") if seat in (0, 1) else None
         if str((row.get('context') or {}).get('opponent', '')).startswith('passive:'):
             opponent = 'passive_marisa'
+        if row.get('role') in ('MarisaGod', 'MarisaPassive'):
+            opponent = 'passive_marisa' if row['role'] == 'MarisaPassive' else 1
         games.append(dict(game=index, opponent=opponent, reward=scalar((row.get("episode") or {}).get("r")),
                           dealt=dealt, taken=taken,
                           net=dealt - taken if dealt is not None and taken is not None else None,
@@ -252,7 +291,10 @@ def snapshot(run, probe, *, current_stage_only=False, after_game=0):
                           timeout=outcome == "time_limit",
                           timeout_margin=(row['hp'][seat] - row['hp'][1-seat]
                                           if outcome == "time_limit" and seat in (0, 1)
-                                          and len(row.get('hp', [])) == 2 else None)))
+                                          and len(row.get('hp', [])) == 2 else None),
+                          role=row.get('role'), **card_metrics(row)))
+        if bo3:
+            games[-1].update(bo3_result_metrics(row))
     cycles = report["cycles"]
     pressure = []
     for row in cycles:
@@ -302,6 +344,7 @@ def snapshot(run, probe, *, current_stage_only=False, after_game=0):
     return dict(name=run.parent.name if run.name=='train' else run.name,path=str(run),
                 status=current.get('status',report['status']),pid=report.get('pid'),
                 target=report.get('student_games_target',report.get('budget')),games=games,pressure=pressure,
+                match_format='bo3' if bo3 else None,
                 completed=completed, lanes=lanes, draw_weights=weights,
                 resume_at=report.get('resume_at'),summary_games=report.get('summary_games',1),
                 scalars=[history_points[s] for s in sorted(history_points)],

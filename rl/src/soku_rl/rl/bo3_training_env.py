@@ -1,0 +1,345 @@
+"""BO3 learning integration over existing Platform capture and scheduling.
+
+No native readers or score synthesis. One policy episode is one complete match;
+native rounds preserve observations, LSTM history, hands and world continuity.
+"""
+from dataclasses import asdict, replace
+import time
+
+import numpy as np
+from stable_baselines3.common.vec_env import VecEnv
+
+from soku_rl.env.encoding import AGENTS, decode_action
+from soku_rl.env.hisouten_env import Episode
+from soku_rl.env.wrappers.learning import LearningEpisode
+from soku_rl.pomg import Outcome
+from .bo3_contract import BO3Config
+from .bo3_native_adapter import NativeBO3Adapter
+from .bo3_result_reward import BO3ResultReward, BO3ResultRewardConfig
+
+RESULT_REWARD = BO3ResultRewardConfig(-10000., 10000., -10000., 10000.)
+LANES = (("MarisaGod", 0), ("MarisaGod", 1),
+         ("MarisaPassive", 0), ("MarisaPassive", 1))
+
+
+def match_inventory(players):
+    """Existing public frame-zero inventory, absolute seat order."""
+    if len(players) != 2:
+        raise ValueError('Two cold-match player inventories required')
+    result = []
+    for player in players:
+        cards, skills = tuple(player['cards']), tuple(player['skills'])
+        if len(cards) != 10 or len(skills) != 16:
+            raise ValueError('Native cards10/skills16 required')
+        result.append(dict(character=int(player['char']), cards=cards, skills=skills))
+    return result
+
+
+def validate_new_match_inventory(players, cold):
+    actual = match_inventory(players)
+    if actual != cold:
+        raise RuntimeError('New-match native hand/skill state differs from same-lane cold frame zero')
+    return actual
+
+
+class BO3FrameAccounting:
+    def __init__(self, seat, round_limit=7200):
+        self.seat = seat
+        self.adapter = NativeBO3Adapter(seat, BO3Config(round_limit_frames=round_limit))
+        self.results = BO3ResultReward(seat, RESULT_REWARD)
+        self.net_hp = 0.
+        self.total = 0.
+        self.damage_dealt = self.damage_taken = 0
+
+    def observe(self, status, raw, *, synthetic=False):
+        book = self.adapter.accounting
+        previous = book.last
+        active = previous is not None and book.phase == 'battle' and book.pending is None
+        step = self.adapter.observe(status, raw, synthetic_hp_zero=synthetic)
+        hp = (int(raw.p1.hp), int(raw.p2.hp))
+        # Signed HP includes genuine healing. Exclude the intervention, native
+        # refill and the whole settled-round interval, not just negative deltas.
+        net = 0.
+        if active and not synthetic and 'round_started' not in step.events:
+            delta = tuple(max(0, hp[i])-max(0, previous.hp[i]) for i in (0, 1))
+            net = float(delta[self.seat]-delta[1-self.seat])
+        result = self.results.step(step)
+        reward = net/RESULT_REWARD.scale_hp + result.reward
+        self.net_hp += net
+        self.total += reward
+        self.damage_dealt += step.damage_dealt
+        self.damage_taken += step.damage_taken
+        return step, reward, dict(signed_net_hp=net, **asdict(result))
+
+
+def native_batch(round_limit, *, timeout=45., frame_hook=None):
+    """Construct an unlaunched local batch, reusing original native APIs.
+
+    frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
+    It must not control inputs or provide PPO targets implicitly.
+    """
+    from game_runtime.batch import SokuGameBatch
+    from sokurl_platform.human_session import HumanMatchClient
+
+    class Batch(SokuGameBatch):
+        def __init__(self):
+            super().__init__(timeout)
+            self.lifecycle = {}
+            self.books = {}
+            self.forfeits = []
+
+        def _observe(self, slot, raw, dropped, *, snapshot_validated=False):
+            result = super()._observe(slot, raw, dropped, snapshot_validated=snapshot_validated)
+            pid = self.processes[slot].pid
+            if slot not in self.lifecycle:
+                self.lifecycle[slot] = HumanMatchClient(pid)
+            status = self.lifecycle[slot].snapshot()
+            if status.cards_disabled:
+                raise RuntimeError('BO3 card training requires native cards enabled')
+            if int(raw.frameId) == 0:
+                self.books[slot] = BO3FrameAccounting(LANES[slot][1], round_limit)
+            book = self.books[slot]
+            step, reward, parts = book.observe(status, raw)
+            if step.truncated:
+                raise RuntimeError('Native BO3 interrupted; no match loss may be inferred')
+            # A dead fighter is not a terminal match. Only native two-win score
+            # acknowledged by accounting produces the PPO terminal.
+            outcome = (Outcome.P1_WIN if step.match_winner == 0 else Outcome.P2_WIN
+                       ) if step.terminated else Outcome.ONGOING
+            rewards = (reward, -reward) if book.seat == 0 else (-reward, reward)
+            diagnostics = dict(result.diagnostics, bo3=asdict(step), bo3_reward=parts,
+                bo3_rounds=list(book.adapter.accounting.rounds),
+                signed_net_hp_total=book.net_hp, bo3_return=book.total,
+                bo3_damage=dict(damage_dealt=book.damage_dealt, damage_taken=book.damage_taken))
+            result = replace(result, outcome=outcome, rewards=rewards, diagnostics=diagnostics)
+            if frame_hook:
+                frame_hook(slot, raw, result, step)
+            if step.request_forfeit:
+                client = self.clients[slot]
+                ack = client.wait_for_ack(client.forfeit_round(book.seat), timeout=5.)
+                if ack.result_name != 'COMPLETE' or ack.game_frame != int(raw.frameId):
+                    raise RuntimeError('Native forfeit rejected or advanced unexpectedly')
+                changed = client.snapshot().latest
+                synthetic_step, synthetic_reward, _ = book.observe(
+                    self.lifecycle[slot].snapshot(), changed, synthetic=True)
+                if synthetic_reward != 0 or synthetic_step.terminated:
+                    raise RuntimeError('Forfeit command fabricated reward/result before native settlement')
+                self.forfeits.append(dict(slot=slot, match=int(raw.segmentId),
+                    frame=int(raw.frameId), seat=book.seat, damage_reward=0.))
+            return result
+
+        def _close_slots(self, slots):
+            for slot in slots:
+                life = self.lifecycle.pop(slot, None)
+                if life is not None:
+                    life.close()
+            return super()._close_slots(slots)
+
+    return Batch()
+
+
+class BO3Episode(Episode):
+    def _infos(self, time_step, outcome):
+        result = super()._infos(time_step, outcome)
+        for info in result.values():
+            info.update({key: time_step.diagnostics[key] for key in (
+                'bo3', 'bo3_reward', 'bo3_rounds', 'signed_net_hp_total', 'bo3_return', 'bo3_damage')})
+        return result
+
+
+class BO3World:
+    """Fixed slot identities and live games survive VecEnv lane retirement."""
+    def __init__(self, batch, episode_config, interface, opponents, seed, quota,
+                 *, on_frame=None):
+        if type(quota) is not int or not 1 <= quota <= 25:
+            raise ValueError('Explicit per-lane quota1..25 required')
+        if episode_config.combat_reward is not None or interface.config.health_potential_scale:
+            raise ValueError('BO3 accounting owns HP/result reward; duplicate shaping forbidden')
+        self.batch, self.interface, self.seed, self.quota = batch, interface, seed, quota
+        self.episodes = {slot: BO3Episode(episode_config) for slot in range(4)}
+        self.transforms = {slot: LearningEpisode(interface) for slot in range(4)}
+        self.opponents = opponents
+        self.on_frame = on_frame
+        self.actors, self.observations, self.infos, self.context = {}, {}, {}, {}
+        self.counts = [0]*4
+        self.games, self.resets = [], []
+        self.decisions = [0]*4
+        self.card_counts = {}
+        self.cold_inventory = {}
+
+    def reset_slots(self, slots):
+        seeds = {}
+        for slot in slots:
+            if self.counts[slot] >= self.quota:
+                raise RuntimeError('Refusing reset beyond completed match quota')
+            world_seed, actor_seed = np.random.SeedSequence(
+                [self.seed, slot, self.counts[slot]]).generate_state(2)
+            world_seed, actor_seed = int(world_seed % 0xFFFFFFFF), int(actor_seed % 0xFFFFFFFF)
+            role, seat = LANES[slot]
+            self.context[slot] = dict(lane_id=slot, role=role, player=seat,
+                match_ordinal=self.counts[slot], world_seed=world_seed, opponent_seed=actor_seed)
+            self.actors[slot] = self.opponents[role].spawn(actor_seed)
+            self.decisions[slot] = 0
+            seeds[slot] = world_seed
+        before = {s: self.batch.processes[s].pid for s in slots if s in self.batch.processes}
+        start = time.perf_counter()
+        states = self.batch.reset_slots(seeds)
+        elapsed = time.perf_counter()-start
+        for slot in slots:
+            players = states[slot].diagnostics['shared_native_context'][0].players
+            if slot not in self.cold_inventory:
+                self.cold_inventory[slot] = match_inventory(players)
+            inventory = validate_new_match_inventory(players, self.cold_inventory[slot])
+            obs, infos = self.episodes[slot].reset(states[slot], seeds[slot])
+            obs, infos = self.transforms[slot].reset(obs, infos)
+            self.observations[slot], self.infos[slot] = obs, infos
+            self.resets.append(dict(slot=slot, match_ordinal=self.counts[slot], seconds=elapsed,
+                pid_before=before.get(slot), pid_after=self.batch.processes[slot].pid,
+                same_pid=before.get(slot) == self.batch.processes[slot].pid if slot in before else None,
+                inventory=inventory, inventory_matches_cold=True))
+
+    def step(self, slots, actions):
+        commands = {}
+        previous = {}
+        for index, slot in enumerate(slots):
+            seat = LANES[slot][1]
+            previous[slot] = self.observations[slot]
+            student = self.interface.command(int(actions[index]))
+            teacher = self.actors[slot].act(previous[slot][AGENTS[1-seat]]).command
+            commands[slot] = {AGENTS[seat]: student, AGENTS[1-seat]: teacher}
+            self.episodes[slot].submit(commands[slot])
+        # Consume the existing per-frame control queue exactly once; bypassing
+        # inputs() leaves next_frame stale and rejects the second submit.
+        states = self.batch.step({s: self.episodes[s].inputs() for s in slots})
+        output = {}
+        for slot in slots:
+            result = self.episodes[slot].step(states[slot])
+            result = self.transforms[slot].step(commands[slot], result)
+            self.observations[slot], self.infos[slot] = result[0], result[4]
+            if self.on_frame:
+                self.on_frame(slot, previous[slot], result[0], commands[slot], states[slot])
+            output[slot] = result
+        return output
+
+
+class BO3Vec(VecEnv):
+    """Primitive1F learner view. Student macro decisions remain above this view."""
+    def __init__(self, world, slots=(0, 1, 2, 3)):
+        self.world, self.slots = world, list(slots)
+        self.render_mode = None
+        self.pending = None
+        self.retire = set()
+        super().__init__(len(slots), world.interface.observation_space, world.interface.action_space)
+
+    def stack(self):
+        values = [self.world.observations[s][AGENTS[LANES[s][1]]] for s in self.slots]
+        from soku_rl.env.observation.shared_native import SharedFrame
+        return values if isinstance(values[0], SharedFrame) else np.stack(values)
+
+    def update_reset_infos(self):
+        self.reset_infos = [self.world.infos[s][AGENTS[LANES[s][1]]] for s in self.slots]
+
+    def reset(self):
+        self.world.reset_slots(self.slots)
+        self.update_reset_infos()
+        return self.stack()
+
+    def step_async(self, actions):
+        if self.pending is not None or self.retire:
+            raise RuntimeError('Pending step or retired lanes require caller handling')
+        if np.asarray(actions).shape != (self.num_envs,):
+            raise ValueError('One primitive action per live lane required')
+        self.pending = np.asarray(actions).copy()
+
+    def step_wait(self):
+        if self.pending is None:
+            raise RuntimeError('step_async required')
+        actions, self.pending = self.pending, None
+        rows = self.world.step(self.slots, actions)
+        rewards, dones, infos, reset = [], [], [], []
+        for slot in self.slots:
+            obs, reward, term, trunc, details = rows[slot]
+            seat = LANES[slot][1]
+            info = dict(details[AGENTS[seat]], learner_seat=seat,
+                        source_truncated=False, **{'TimeLimit.truncated': False})
+            if trunc[AGENTS[seat]]:
+                raise RuntimeError('BO3 safety horizon reached without native match terminal')
+            done = bool(term[AGENTS[seat]])
+            info['episode_id'] = info.pop('episode')
+            if done:
+                info['terminal_observation'] = obs[AGENTS[seat]].copy()
+                info['episode'] = dict(r=info['bo3_return'], l=info['frame'])
+                info['training_context'] = dict(self.world.context[slot])
+                record = dict(index=len(self.world.games)+1, lane_id=slot,
+                    learner_seat=seat, role=LANES[slot][0], context=info['training_context'],
+                    frame=info['frame'], hp=info['hp'], outcome=info['outcome'],
+                    scores=info['bo3']['scores'], rounds=info['bo3_rounds'],
+                    episode=info['episode'], signed_net_hp=info['signed_net_hp_total'],
+                    reward_parts=dict(info['bo3_damage']),
+                    teacher_card_uses=None, student_card_uses=None,
+                    card_use_status='pending_verified_counter', source_truncated=False)
+                record.update(self.world.card_counts.get(slot, {}))
+                record['card_use_status'] = ('confirmed_lower_bound' if all(
+                    record[k] is not None for k in ('teacher_card_uses','student_card_uses'))
+                    else 'incomplete_evidence')
+                self.world.games.append(record)
+                self.world.counts[slot] += 1
+                if self.world.counts[slot] == self.world.quota:
+                    self.retire.add(slot)
+                else:
+                    reset.append(slot)
+            rewards.append(reward[AGENTS[seat]])
+            dones.append(done)
+            infos.append(info)
+        if reset:
+            self.world.reset_slots(reset)
+        self.update_reset_infos()
+        return self.stack(), np.asarray(rewards, np.float32), np.asarray(dones, bool), infos
+
+    def close(self):
+        pass  # Runner owns batch lifetime, including retirement/failure cleanup.
+
+    def get_attr(self, name, indices=None):
+        return [getattr(self, name) for _ in self._get_indices(indices)]
+
+    def set_attr(self, *args, **kwargs):
+        raise NotImplementedError('Fixed BO3 lane bindings')
+
+    def env_method(self, *args, **kwargs):
+        raise NotImplementedError('Use the explicitly owned world')
+
+    def env_is_wrapped(self, wrapper_class, indices=None):
+        return [False for _ in self._get_indices(indices)]
+
+
+def retire_lanes(view, history, model, new_obs, dones):
+    """Shrink only finished lanes, retaining every unfinished native match.
+
+    Caller reloads the same checkpoint with the smaller env, assigns returned
+    observations/episode starts, then history.refresh restores causal LSTM state.
+    No partial PPO buffer is retained or claimed resumable.
+    """
+    base, raw = view.venv, view.venv.venv
+    keep = [i for i, slot in enumerate(raw.slots) if slot not in raw.retire]
+    retired = set(raw.retire)
+    raw.world.batch._close_slots(retired)
+    if not keep:
+        return None
+    raw.slots = [raw.slots[i] for i in keep]
+    raw.retire.clear()
+    for obj in (raw, base, view):
+        obj.num_envs = len(keep)
+        obj._seeds = [None]*len(keep)
+        obj._options = [{} for _ in keep]
+        obj.reset_infos = [obj.reset_infos[i] for i in keep]
+    for name in ('controllers', 'builders'):
+        setattr(base, name, [getattr(base, name)[i] for i in keep])
+    base.current = [base.current[i] for i in keep]
+    base.policy_observations = base.policy_observations[keep]
+    base.last_durations = base.last_durations[keep]
+    base.native_frames = base.native_frames[keep]
+    base.terminal_context.clear()
+    view.rings = [view.rings[i] for i in keep]
+    view.terminals.clear()
+    history.histories = [history.histories[i] for i in keep]
+    return np.asarray(new_obs)[keep].copy(), np.asarray(dones)[keep].copy()
