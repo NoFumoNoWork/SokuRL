@@ -53,7 +53,20 @@ def replay_targets(path, sources, heldout_seed):
     return [min(result, key=lambda item: item['frame'])]
 
 
-def prepare(runs, heldout_seed, output, *, replay=None):
+def _review_frozen_pair(path):
+    report = json.loads(path.read_text(encoding='utf-8'))
+    if (report.get('schema') != 'bo3_lfo_frozen_pairs_v1' or report.get('status') != 'PASS'
+            or not report.get('native_closed') or not report.get('source_unchanged')
+            or report.get('ppo_updates') != 0 or report.get('lfo_updates') != 0):
+        raise ValueError('Completed frozen BO3 comparison required')
+    arms = report['arms']
+    if (set(arms) != {'baseline', 'lfo'} or arms['baseline']['lanes'] != arms['lfo']['lanes']
+            or any(len(arm['games']) != 2 for arm in arms.values())):
+        raise ValueError('Two complete paired outcomes required')
+    return dict(path=str(path.resolve()), sha256=sha(path))
+
+
+def prepare(runs, heldout_seed, output, *, replay=(), frozen_evaluation=None):
     by_seed = {}
     sources = []
     for run in runs:
@@ -76,17 +89,43 @@ def prepare(runs, heldout_seed, output, *, replay=None):
     if any(not counts['on_grid_matches'] or counts['on_grid_matches'] != counts['on_grid_candidates']
            for counts in audit.values()):
         raise ValueError(f'Held-out E/F timing calibration did not pass: {audit}')
-    verified_spells = replay_targets(replay, sources, heldout_seed)
+    verified_spells = [target for path in replay for target in replay_targets(path, sources, heldout_seed)]
+    event_keys = {(item['seed'], item['seat'], item['frame']) for item in verified_spells}
+    if len(event_keys) != len(verified_spells):
+        raise ValueError('Distinct verified battle spell decisions required')
+    formal_evidence = None
+    if frozen_evaluation:
+        if len({item['seed'] for item in verified_spells}) < 2 or len({item['card_id'] for item in verified_spells}) < 2:
+            raise ValueError('Formal dataset requires distinct replay-verified spell and seed evidence')
+        formal_evidence = _review_frozen_pair(frozen_evaluation)
+
+    inferred_by_seed = {seed: candidates(trial) for seed, trial in by_seed.items()}
+    selection_keys = None
+    if formal_evidence:
+        # There are many repeated hand rotations and few verified uses. Keep a
+        # bounded amount of E supervision, focused on selecting the two spells.
+        selection_keys = set()
+        for spell in verified_spells:
+            eligible = [(seed, item['seat'], item['frame'])
+                        for seed, inferred in inferred_by_seed.items() for item in inferred
+                        if item['action'] == 63 and item['frame'] % 4 == 0
+                        and item['card_id'] == spell['card_id']]
+            if not eligible:
+                raise ValueError(f"No observed selection of verified spell {spell['card_id']}")
+            positions = np.linspace(0, len(eligible)-1, min(len(eligible), 2), dtype=int)
+            selection_keys.update(eligible[i] for i in positions)
 
     observations, starts, rows, actions, kinds = [], [], [], [], []
     offset = 0
     for seed, trial in by_seed.items():
-        found = candidates(trial)
+        found = inferred_by_seed[seed]
         for seat in (0, 1):
             labels = [item for item in found if item['seat'] == seat and item['frame'] % 4 == 0]
             if verified_spells:
                 labels = [item for item in labels if item['action'] == 63]
-                if len(labels) > 4:
+                if selection_keys is not None:
+                    labels = [item for item in labels if (seed, seat, item['frame']) in selection_keys]
+                elif len(labels) > 4:
                     # Keep samples across the prefix without overcounting repeated rotations.
                     labels = [labels[i] for i in np.linspace(0, len(labels)-1, 4, dtype=int)]
                 labels += [item for item in verified_spells if item['seed'] == seed and item['seat'] == seat]
@@ -118,14 +157,15 @@ def prepare(runs, heldout_seed, output, *, replay=None):
     np.savez_compressed(data, observations=np.concatenate(observations), episode_starts=np.concatenate(starts),
                         rows=np.asarray(rows, np.int64), actions=np.asarray(actions, np.int64),
                         legal_masks=np.tile(character_mask(1), (len(rows), 1)))
-    manifest = dict(schema=SCHEMA, accepted_for='pilot' if verified_spells else 'diagnostic',
+    manifest = dict(schema=SCHEMA, accepted_for=('formal' if formal_evidence else
+                    'pilot' if verified_spells else 'diagnostic'),
                     teacher_actions_used_for_labels=False,
                     data_file=data.name, data_sha256=sha(data), collection_reports=sources,
                     train_seeds=list(by_seed), heldout_seed=heldout_seed,
                     heldout_input_audit=audit, targets=kinds,
-                    battle_replay=(dict(path=str(replay.resolve()), sha256=sha(replay),
-                                        targets=verified_spells) if verified_spells else None),
-                    mask='Marisa catalog. Native effect observed at t+1; no executor busy state in teacher input.')
+                    battle_replays=[dict(path=str(path.resolve()), sha256=sha(path)) for path in replay],
+                    frozen_evaluation=formal_evidence,
+                    mask='Marisa catalog. Switch effect at t+1; battle spell input timing established by replay.')
     path = output / 'manifest.json'
     path.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     return path, manifest
@@ -135,10 +175,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, nargs='+', required=True)
     parser.add_argument('--holdout-seed', type=int, required=True)
-    parser.add_argument('--replay', type=Path, help='Successful native 4F replay report for a training spell.')
+    parser.add_argument('--replay', type=Path, nargs='+', default=(),
+                        help='Successful native 4F replay reports for training spells.')
+    parser.add_argument('--frozen-evaluation', type=Path, help='Complete paired BO3 report required for formal mode.')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    path, manifest = prepare(args.run, args.holdout_seed, args.output, replay=args.replay)
+    path, manifest = prepare(args.run, args.holdout_seed, args.output, replay=args.replay,
+                             frozen_evaluation=args.frozen_evaluation)
     print(json.dumps(dict(manifest=str(path), sha256=sha(path), targets=len(manifest['targets']),
                           audit=manifest['heldout_input_audit'])))
 
