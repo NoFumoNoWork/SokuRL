@@ -126,6 +126,26 @@ def test_self_fit_requires_executed_commands_and_explicit_known_mask():
         lfo.fit_inverse(model, trace)
 
 
+@pytest.mark.parametrize('command', [63, 64])
+def test_card_command_survives_inverse_inference_student_loss_and_audit(command):
+    teacher = packed()
+    model = lfo.TemporalInverse(actions=65)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+        model.network[-1].bias[command] = 15
+        model.supported_actions[command] = True
+        model.fitted.fill_(True)
+    inferred = lfo.infer_actions(model, teacher)
+    batch = lfo.student_batch(teacher, inferred)
+    assert batch['labels'][batch['accepted']].tolist() == [command] * 5
+    assert lfo.audit_original_truth(inferred, true_commands=[command] * 8)['correct'] == 5
+    logits = torch.zeros((8, 65), requires_grad=True)
+    lfo.imitation_loss(logits, batch).backward()
+    assert (logits.grad[:5, command] < 0).all()
+    assert (logits.grad[5:] == 0).all()
+
+
 def test_masked_imitation_has_no_rejected_gradient_and_truth_is_audit_only():
     logits = torch.tensor([[1.,0.,0.], [0.,2.,0.]], requires_grad=True)
     batch = dict(labels=torch.tensor([0,-1]), accepted=torch.tensor([True,False]))

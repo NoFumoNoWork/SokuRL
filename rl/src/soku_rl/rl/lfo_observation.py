@@ -31,6 +31,7 @@ SCHEMA = 'lfo_observations1541_v1'
 SELF_SCHEMA = 'lfo_self_executed_commands_v1'
 WIDTH = 1541
 MAX_ROWS = 4096
+MAX_ACTIONS = 65
 INDICES = np.r_[0:299, 303:327, 329:1547]
 INCOMPLETE, REJECTED, AMBIGUOUS, ACCEPTED = range(4)
 FIELDS = {'schema', 'observations', 'frames', 'episode_starts'}
@@ -153,7 +154,7 @@ class TemporalInverse(nn.Module):
     """Small CPU inverse model; fitting labels must be self-executed commands."""
     def __init__(self, *, actions=63, past=2, future=3, hidden=64):
         super().__init__()
-        if (type(actions) is not int or not 2 <= actions <= 63 or type(hidden) is not int
+        if (type(actions) is not int or not 2 <= actions <= MAX_ACTIONS or type(hidden) is not int
                 or not 1 <= hidden <= 256 or type(past) is not int or not 0 <= past <= 16
                 or type(future) is not int or not 1 <= future <= 16):
             raise ValueError('Bounded action/window/hidden dimensions required')
@@ -223,7 +224,7 @@ Ambiguous candidates are diagnostic only. Only ACCEPTED labels enter imitation.
 Confidence is not an OOD detector or proof of correctness on teacher trajectories.
 """
     p = np.asarray(probabilities)
-    if p.ndim != 2 or not 2 <= p.shape[1] <= 63:
+    if p.ndim != 2 or not 2 <= p.shape[1] <= MAX_ACTIONS:
         raise ValueError('Action probability matrix required')
     p = _array(p, p.shape, 'probabilities')
     if (p < 0).any() or not np.allclose(p.sum(1), 1, atol=1e-6, rtol=0):
@@ -258,7 +259,15 @@ def infer_actions(model, teacher_observations, *, confidence=.8, margin=.2):
     labels = select_labels(probabilities, windows['complete'], model.supported_actions.numpy(),
                            confidence=confidence, margin=margin)
     labels['fingerprint'] = windows['fingerprint']
+    labels['action_count'] = model.actions
     return labels
+
+
+def _inferred_action_count(inferred):
+    actions = inferred.get('action_count', 63)
+    if type(actions) is not int or not 2 <= actions <= MAX_ACTIONS:
+        raise ValueError('Invalid inverse action count')
+    return actions
 
 
 def student_batch(teacher_observations, inferred, *, past=2):
@@ -270,7 +279,7 @@ prototype format is not a drop-in1547 pretrained-policy input adapter.
     windows = temporal_windows(teacher_observations, past=past, future=0)
     if windows['fingerprint'] != inferred['fingerprint']:
         raise ValueError('Pseudo-labels belong to a different observation trajectory')
-    labels = _commands(inferred['labels'], len(windows['complete']), 63)
+    labels = _commands(inferred['labels'], len(windows['complete']), _inferred_action_count(inferred))
     accepted = _flags(inferred['accepted'], len(labels), 'accepted')
     if not np.array_equal(accepted, labels >= 0):
         raise ValueError('Rejected/ambiguous labels must remain -1 with no fallback')
@@ -288,8 +297,9 @@ def imitation_loss(logits, batch):
 
 def audit_original_truth(inferred, *, true_commands):
     """Post-hoc audit ONLY; returns counts, never labels or a training dataset."""
-    labels = np.asarray(inferred['labels'])
-    truth = _commands(true_commands, len(labels), 63)
+    actions = _inferred_action_count(inferred)
+    labels = _commands(inferred['labels'], len(inferred['labels']), actions)
+    truth = _commands(true_commands, len(labels), actions)
     accepted = _flags(inferred['accepted'], len(labels), 'accepted')
     known = truth >= 0
     scored = accepted & known

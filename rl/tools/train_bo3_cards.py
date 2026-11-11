@@ -34,6 +34,8 @@ def budget(args):
     if args.mode == 'pilot':
         return 8, 320
     if args.mode == 'train':
+        if not getattr(args, 'ppo_only_control', False):
+            raise ValueError('LfO is not wired into this runner. --mode train requires --ppo-only-control.')
         return 100, 7200
     raise ValueError('Explicit pilot/train mode required')
 
@@ -50,6 +52,7 @@ def effective_settings(model):
 
 
 def run(args):
+    target, limit = budget(args)
     import torch
     import psutil
     from omegaconf import OmegaConf
@@ -74,7 +77,6 @@ def run(args):
     from train_grounded_ppo import save_verified, measure_update, rng_state, preserve_rng
     from train_factual_history_bc import pin_sources
 
-    target, limit = budget(args)
     out = args.output.resolve()
     game = args.prepared_game.resolve() if args.prepared_game else out/'game'
     if out.exists() or not out.is_relative_to(Path('P:/SokuRL/runs').resolve()):
@@ -87,6 +89,7 @@ def run(args):
         raise RuntimeError('Four-lane admission requires4GiB:2GiB estimate plus2GiB reserve')
     out.mkdir(parents=True)
     report = dict(schema=SCHEMA, status='PREPARING', mode=args.mode, pid=os.getpid(),
+        experiment='ppo_only_control' if args.mode == 'train' else 'ppo_engineering_pilot',
         process_created=psutil.Process().create_time(), started=time.time(), seed=args.seed,
         source_kind=args.source_kind, source_checkpoint=str(args.checkpoint.resolve()),
         source_sha256=args.checkpoint_sha, bridge=str(args.bridge.resolve()), bridge_sha256=args.bridge_sha,
@@ -347,6 +350,8 @@ def parser():
     p.add_argument('--prepared-game', type=Path)
     p.add_argument('--config', type=Path, default=DEFAULT_ENV)
     p.add_argument('--mode', choices=('pilot','train'), default='pilot')
+    p.add_argument('--ppo-only-control', action='store_true',
+                   help='Explicitly select the no-LfO control for --mode train.')
     p.add_argument('--seed', type=int, default=20261112)
     p.add_argument('--max-cycles', type=int, default=10000)
     return p
