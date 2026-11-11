@@ -171,7 +171,7 @@ def draw_weights(run, phase, openings, completed):
 def lane_matchups(run, phase):
     """Join the live Bridge snapshot to the worker's existing per-lane logs."""
     report = read_report(run, current_stage_only=True)
-    if report.get('schema') == 'grounded_four_role_course_v1':
+    if report.get('schema') in ('grounded_four_role_course_v1', 'grounded_fixed_seat_course_v1'):
         lanes = []
         for row in report.get('lanes', []):
             current = 'passive_marisa' if row.get('profile') == 'evasive_keepaway' else row.get('current')
