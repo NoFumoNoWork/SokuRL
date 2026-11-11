@@ -55,6 +55,7 @@ def main():
     ap.add_argument('--student-hp', type=int, default=10000)
     ap.add_argument('--opponent-hp', type=int, default=10000)
     ap.add_argument('--default-off', action='store_true')
+    ap.add_argument('--verify-reset', action='store_true', help='Fresh reset completed BO3 in the same PID')
     args = ap.parse_args()
     if not all(1 <= x <= 10000 for x in (args.student_hp, args.opponent_hp)):
         raise ValueError('Positive test HP required')
@@ -79,6 +80,9 @@ def main():
                           SOKURL_MUTE_AUDIO='1', SOKURL_COMBAT_EVENTS='1')
         for key in ('SOKURL_FAST_RESET_PROVIDER', 'SOKURL_FRESH_RESET', 'SOKURL_FIXED_WEATHER'):
             os.environ.pop(key, None)
+        if args.verify_reset:
+            if args.default_off: raise ValueError('BO3 completed reset probe requires enabled mode')
+            os.environ['SOKURL_FRESH_RESET']='1'
         # Platform launcher resolves these constants at import, before CLI setup.
         sokurl.GAME_DIR = game
         sokurl.GAME_EXE = game/'th123.exe'
@@ -182,6 +186,23 @@ def main():
             state = engine.step(InputPair(NEUTRAL, NEUTRAL))
         else:
             raise RuntimeError('Native BO3 failed to complete within5000frames')
+        if args.verify_reset:
+            before_segment=int(state.segmentId)
+            reset_seed=2026111207
+            started=time.perf_counter()
+            sequence=client.reset_episode(reset_seed)
+            state=client.wait_for_reset(sequence,before_segment+1,reset_seed,10.)
+            reset_seconds=time.perf_counter()-started
+            status=lifecycle.snapshot()
+            if (status.phase!='battle' or status.scores!=(0,0) or status.round!=0
+                    or min(state.p1.hp,state.p2.hp)<=0):
+                raise RuntimeError('Completed BO3 fresh reset did not restore a living score0:0 match')
+            # Rebuild only Python validation cursors; original game/PID remains.
+            engine=PracticeInstance(process,client,0)
+            for _ in range(32):state=engine.step(InputPair(NEUTRAL,NEUTRAL))
+            report['completed_match_reset']=dict(pid=process.pid,same_pid=True,seconds=reset_seconds,
+                segment_before=before_segment,segment_after=int(state.segmentId),
+                scores=status.scores,round=status.round,following_frames=int(state.frameId))
     except BaseException:
         report.update(status='FAILED', error=traceback.format_exc())
         raise

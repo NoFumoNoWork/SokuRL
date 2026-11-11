@@ -1079,6 +1079,12 @@ void consumeCommand(bool gameplay)
         g_vsSeed = static_cast<std::uint32_t>(argument);
         g_vsSeedRequested = true;
         g_episodeResetRequested = true;
+        // A completed training BO3 holds its final capture until an explicit
+        // ResetEpisode. Release that latch only after reset validation above;
+        // otherwise battleOnProcess would return before servicing this reset.
+        // Human MATCH retains its separate postmatch release/menu lifecycle.
+        if (g_trainingMatch)
+            g_humanFinished = false;
         g_paused = true;
         g_stepsRemaining = 0;
         clearControlledInput(SokuRLBridge::ResultCode::Restarting, true);
@@ -1486,7 +1492,11 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
     }
     if (!g_battleActive) {
         if (g_trainingMatch) {
-            ++g_segmentId;
+            // Initial launch needs a nonzero match identity. ResetEpisode and
+            // restart already advance it; incrementing again breaks the public
+            // exact next-segment reset acknowledgement.
+            if (g_segmentId == 0)
+                ++g_segmentId;
             g_humanFinished = false;
         }
         if (g_humanMatch) {

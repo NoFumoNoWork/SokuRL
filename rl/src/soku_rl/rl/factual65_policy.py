@@ -63,6 +63,9 @@ class CardFeatures1547(CurrentFeatures1547):
         missing = ids == -1
         visible = obs.clone()
         visible[:,ENEMY_ID] = ids.clamp_min(0)
+        # Preserve the pretrained numeric executor feature for the original63
+        # commands. Masks still consume the actual65-normalized input.
+        visible[:,ACTION63_CONTROL_INDEX] *= 65/63
         return super().forward(visible) + missing[:,None]*self.missing_enemy_id
 
 
@@ -76,6 +79,7 @@ class NoEnemyIDCurrentResidual(NormalizedCurrentStateBranch):
 
     def inputs(self,obs):
         safe = obs.clone();safe[:,ENEMY_ID] = 0
+        safe[:,ACTION63_CONTROL_INDEX] *= 65/63
         encoded = super().inputs(safe)
         # Each fighter:15 numeric +2 stages +64 flags +4 character +16 action.
         enemy_embedding = 2*(15+2+64+4+16)-16
@@ -155,7 +159,15 @@ class CardFactualPolicy(RecurrentActorCriticPolicy):
 
     def _distribution(self,obs,latent):
         logits = self.action_net(latent)+self.state_branch(obs)
-        return self.action_dist.proba_distribution(action_logits=logits.masked_fill(~self.action_masks(obs),-torch.inf))
+        mask = self.action_masks(obs)
+        # New card heads express log odds against the existing legal-action
+        # partition. Absolute old BC logits have an arbitrary offset: constant
+        # new logits otherwise made card exploration ~1e-6 after migration.
+        # Differentiable normalization preserves the old63 conditional policy;
+        # the new heads freely learn their probability mass through PPO.
+        partition = torch.logsumexp(logits[:,:63].masked_fill(~mask[:,:63],-torch.inf),dim=1,keepdim=True)
+        logits = torch.cat((logits[:,:63],logits[:,63:]+partition),dim=1)
+        return self.action_dist.proba_distribution(action_logits=logits.masked_fill(~mask,-torch.inf))
 
     def _latents(self,obs,states,starts):
         pi,vf,next_states = RecurrentAction63Policy._latents(self,obs,states,starts)
