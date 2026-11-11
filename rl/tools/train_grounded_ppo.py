@@ -288,7 +288,7 @@ def effective_settings(model):
         learning_rate=model.lr_schedule(1), clip_range=model.clip_range(1),
         optimizer_groups=[{k:v for k,v in group.items() if k in ('group_name','lr','eps','betas','weight_decay')}
                           for group in model.policy.optimizer.param_groups],
-        observation_width=model.observation_space.shape[0], actions=model.action_space.n,
+        observation_width=int(model.observation_space.shape[0]), actions=int(model.action_space.n),
         actor_lstm_hidden=model.policy.lstm_actor.hidden_size,
         critic_lstm_hidden=model.policy.lstm_critic.hidden_size,
         decision_frames=4, device=str(model.device), cpu_threads=1)

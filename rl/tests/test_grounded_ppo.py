@@ -57,6 +57,9 @@ def parent(tmp_path):
 def test_conversion_exact_actor_critic_adam_and_new_head_restore(tmp_path):
     old, file = parent(tmp_path)
     new = GroundedPPO.from_factual(file)
+    import json
+    from train_grounded_ppo import effective_settings
+    assert json.loads(json.dumps(effective_settings(new)))['actions'] == 63
     for name, value in old.policy.state_dict().items():
         assert torch.equal(value, new.policy.state_dict()[name])
     a, b = old.policy.optimizer.state_dict(), new.policy.optimizer.state_dict()
