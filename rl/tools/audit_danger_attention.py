@@ -90,7 +90,12 @@ def audit(args):
         raise ValueError('Fresh output required')
     args.output.mkdir(parents=True)
     torch.set_num_threads(1)
-    model = FactualHistoryPPO.load(args.checkpoint, device='cpu')
+    if getattr(args, 'loader', 'factual') == 'grounded':
+        from soku_rl.rl.grounded_ppo import GroundedPPO
+        loader = GroundedPPO
+    else:
+        loader = FactualHistoryPPO
+    model = loader.load(args.checkpoint, device='cpu')
     model.policy.set_training_mode(False)
     policy = model.policy
     feature = policy.features_extractor
@@ -179,6 +184,7 @@ def audit(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path, required=True)
+    parser.add_argument('--loader', choices=('factual', 'grounded'), default='factual')
     parser.add_argument('--context', type=Path, nargs='+', required=True)
     parser.add_argument('--output', type=Path, required=True)
     audit(parser.parse_args())

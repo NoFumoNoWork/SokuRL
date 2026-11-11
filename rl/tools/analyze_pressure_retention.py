@@ -109,14 +109,21 @@ def native_analysis(folder):
     return results
 
 
-def conditional_comparison(folder, old_path, new_path, output):
+def conditional_comparison(folder, old_path, new_path, output, *, new_loader='factual'):
     import torch
     from soku_rl.rl.factual_history_ppo import FactualHistoryPPO
     from soku_rl.rl.recurrent_action63 import causal_actor_distribution
     torch.set_num_threads(1)
     probabilities = {}
     for label, path in [('old',old_path),('new',new_path)]:
-        model = FactualHistoryPPO.load(path,device='cpu'); model.policy.set_training_mode(False)
+        loader = FactualHistoryPPO
+        if label == 'new':
+            if new_loader == 'grounded':
+                from soku_rl.rl.grounded_ppo import GroundedPPO
+                loader = GroundedPPO
+            elif new_loader != 'factual':
+                raise ValueError('Explicit factual or grounded loader required')
+        model = loader.load(path,device='cpu'); model.policy.set_training_mode(False)
         rows = []
         with torch.no_grad():
             for name,terminal,data,_ in contexts(folder):

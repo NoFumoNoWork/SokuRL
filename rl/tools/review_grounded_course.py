@@ -93,6 +93,16 @@ def review(args):
                 # Full causal histories are evaluated only; never return to training.
                 from audit_grounded_predictions import audit
                 audit(Path(job['checkpoint']),[folder/'evaluation-context'],folder/'prediction-quality.json')
+                from analyze_pressure_retention import native_analysis, conditional_comparison
+                atomic_json(folder/'native-behavior.json', native_analysis(folder/'evaluation-context'))
+                if key.startswith('800-'):
+                    from types import SimpleNamespace
+                    from audit_danger_attention import audit as audit_attention
+                    conditional_comparison(folder/'evaluation-context',
+                        Path('P:/SokuRL/models/PPO5000_261110/model.zip'), Path(job['checkpoint']),
+                        folder/'same-history-choices.json', new_loader='grounded')
+                    audit_attention(SimpleNamespace(checkpoint=Path(job['checkpoint']), loader='grounded',
+                        context=[folder/'evaluation-context'], output=folder/'danger-attention'))
                 job['status']='PASS'
             # At most two extra private frozen games beside the four learners.
             while queue and len(children)<2 and psutil.virtual_memory().available>4*1024**3:
