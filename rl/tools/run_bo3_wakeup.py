@@ -82,7 +82,10 @@ def main():
             result = subprocess.run([str(args.codex_exe.resolve()), 'queue', '--thread', thread,
                 '--resume', '--message', message], cwd=ROOT, capture_output=True,
                 encoding='utf-8', errors='replace', timeout=30)
-            payload.update(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+            queued = result.returncode == 0 and 'Queued message' in result.stdout
+            resume_requested = queued and 'could not resume thread' not in result.stderr
+            payload.update(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr,
+                           queued=queued, resume_requested=resume_requested)
         except (OSError, subprocess.TimeoutExpired) as error:
             payload['error'] = str(error)
         pending = path.with_suffix('.tmp')

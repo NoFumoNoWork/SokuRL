@@ -435,6 +435,32 @@ function render() {
   cardPanel.insertBefore(cardControl, cardPanel.children[1]);
   const winWindow = 5 * n;
   const recentGames = games.slice(-winWindow);
+  if (isBO3) {
+    const damageTypes = [
+      ['teacher', 'hit_damage', '对手命中', 'Opponent hit', '#68d8ff'],
+      ['teacher', 'chip_damage', '对手削血', 'Opponent chip', '#7589ff'],
+      ['student', 'hit_damage', '学生命中', 'Student hit', '#ffae70'],
+      ['student', 'chip_damage', '学生削血', 'Student chip', '#f77cb5'],
+    ];
+    const damageLines = damageTypes.map(([actor, key, zh, en, color]) => ({
+      label: language === 'en' ? en : zh, color,
+      points: games.map(row => [row.game, row[`${actor}_spell_damage`]?.[key] ?? null]),
+    }));
+    const castRates = ['teacher', 'student'].map((actor, i) => {
+      const stats = recentGames.map(row => row[`${actor}_spell_damage`]).filter(Boolean);
+      const total = key => stats.reduce((sum, row) => sum + row[key], 0);
+      const label = language === 'en' ? (i ? 'Student' : 'Opponent') : (i ? '学生' : '对手');
+      if (!stats.length || !total('casts')) return `${label} —`;
+      const damaging = total('damaging_casts'), casts = total('casts'), bound = total('bound_casts');
+      return language === 'en' ? `${label} damaging ${damaging}/${casts}, linked ${bound}/${casts}`
+        : `${label}有伤害 ${damaging}/${casts}，可归属 ${bound}/${casts}`;
+    });
+    chart(language === 'en' ? 'Confirmed direct battle spell damage (HP)' : '战斗符卡直接伤害（HP）',
+      '已完成对局', damageLines, '暂无数据', {
+        min: 0, pointLabels: cardRoles,
+        footer: `${language === 'en' ? `Last ${winWindow} matches` : `近${winWindow}场`} · ${castRates.join(' · ')}`,
+      });
+  }
   const knownResults = recentGames.filter(row => row.win === 0 || row.win === 1);
   const wins = knownResults.filter(row => row.win === 1).length;
   const rate = knownResults.length ? `${format(100 * wins / knownResults.length)}%` : "—";

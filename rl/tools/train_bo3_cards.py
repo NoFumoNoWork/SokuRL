@@ -67,6 +67,47 @@ def phase_plan(target, *, serial, pilot=False):
     return result
 
 
+def stopped_trial_prefix(args, plan):
+    path = getattr(args, 'resume_stopped_trial', None)
+    if path is None:
+        return None
+    if (args.mode != 'train' or args.max_round != 100 or not args.serial_tasks
+            or args.source_kind != 'card65'):
+        raise ValueError('Stopped-trial resume requires a serial 100-match card65 trial')
+    import json
+    previous = json.loads(path.read_text(encoding='utf-8'))
+    if (previous.get('schema') != SCHEMA or previous.get('status') != 'STOPPED'
+            or previous.get('phase_index') != 0 or previous.get('seed') != args.seed
+            or previous.get('max_round') != 100 or previous.get('native_closed') is not True
+            or previous.get('dll_restored') is not True):
+        raise ValueError('Expected a cleanly stopped phase-zero trial at the same seed')
+    receipt = previous['checkpoints'][-1]
+    games, counts = previous['training_games'], previous['lane_completed']
+    if (receipt['boundary'] != 'final_fresh_match_resume_only' or
+            Path(receipt['path']).resolve() != args.checkpoint.resolve() or
+            receipt['sha256'] != args.checkpoint_sha or
+            receipt['completed_games'] != len(games) or sum(counts) != len(games) or
+            not 0 < len(games) < plan['target'] or
+            any(not 0 <= count < quota for count, quota in zip(counts, plan['quotas'], strict=True))):
+        raise ValueError('Final checkpoint or first-phase completed budget mismatch')
+    for slot, count in enumerate(counts):
+        rows = [row for row in games if row['lane_id'] == slot]
+        role, seat = plan['lanes'][slot]
+        if len(rows) != count or any(
+                (row['phase'], row['role'], row['learner_seat'], row['context']['match_ordinal'])
+                != (0, role, seat, ordinal) for ordinal, row in enumerate(rows)):
+            raise ValueError('Stopped-trial seat, role or seed ordinals differ from the phase plan')
+    if [row['index'] for row in games] != list(range(1, len(games)+1)):
+        raise ValueError('Stopped-trial match ledger has nonconsecutive indices')
+    ledger, rng = Path(receipt['ledger']), Path(receipt['rng'])
+    check(ledger, receipt['ledger_sha256'])
+    check(rng, receipt['rng_sha256'])
+    if json.loads(ledger.read_text(encoding='utf-8')) != games:
+        raise ValueError('Saved checkpoint ledger differs from the stopped-trial report')
+    return dict(report=str(path.resolve()), games=games, counts=counts, receipt=receipt,
+                parent_games=previous['parent_games'])
+
+
 def rebind_rollout(model, view, history, *, retained=None):
     """Change only live sampling state; retain the very same policy and Adam."""
     import torch
@@ -125,6 +166,7 @@ def run(args):
     target, limit = budget(args)
     serial = getattr(args, 'serial_tasks', False)
     plans = phase_plan(target, serial=serial, pilot=args.mode == 'pilot')
+    prefix = stopped_trial_prefix(args, plans[0])
     phase_index = 0
     lfo_manifest = getattr(args, 'lfo_manifest', None)
     lfo_sha = getattr(args, 'lfo_sha', None)
@@ -156,7 +198,7 @@ def run(args):
     from soku_rl.rl.fast_rollout import fast_runtime
     from soku_rl.rl.source_stream import atomic_json
     from soku_rl.rl.ppo import parameter_hash
-    from train_grounded_ppo import save_verified, measure_update, rng_state, preserve_rng
+    from train_grounded_ppo import save_verified, measure_update, rng_state, preserve_rng, restore_rng
     from train_factual_history_bc import pin_sources
     from audit_bo3_lfo_update import state_sha  # Pin the exact transition verifier before learning.
 
@@ -180,13 +222,18 @@ def run(args):
         training_games=[], student_games_target=target, course_target=target, cumulative_completed=0,
         parent_games=1600 if args.source_kind == 'ppo1600' else 0, display_offset=0, game_offset=0,
         round_limit_frames=limit, short_round_engineering_only=args.mode == 'pilot',
-        weather='clear', cards_disabled=False, reward=dict(signed_net_hp_scale=10000,
+        weather='clear', cards_disabled=False, compact_observations=args.compact_observations,
+        reward=dict(signed_net_hp_scale=10000,
             timeout_round=-1, match_win=1, match_loss=-1, synthetic_hp_and_refill_excluded=True),
         lfo=dict(status='disabled_pending_inverse_calibration', updates=0), bc_updates=0,
         cycles=[], checkpoints=[], discarded_rollouts=[], resets=[], lanes=[],
         dll_restored=None, engineering_gate=dict(full_updates=0, same_pid_resets=0))
     report.update(serial_tasks=serial, max_round=target, phases=[dict(p, status='PENDING',
         completed=0, full_updates=0) for p in plans], phase_index=0, optimizer_transitions=[])
+    if prefix:
+        report['parent_games'] = prefix['parent_games']
+        report['resume'] = dict(source_report=prefix['report'], completed=len(prefix['games']),
+                                lane_counts=prefix['counts'], fresh_matches=True)
     if lfo_batch:
         report['lfo'] = dict(status='active', updates=0, manifest=str(lfo_manifest.resolve()),
                              manifest_sha256=lfo_sha, calibration=lfo_evidence,
@@ -275,13 +322,17 @@ def run(args):
     def make_phase():
         nonlocal batch, world, raw, base, view
         plan = plans[phase_index]
-        batch = native_batch(limit, frame_hook=frame_hook, lanes=plan['lanes'])
+        batch = native_batch(limit, frame_hook=frame_hook, lanes=plan['lanes'],
+                             compact_observations=args.compact_observations)
         batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, 'clear'
         batch.configure_observation(episode.backend_observation())
         world = BO3World(batch, episode, interface, dict(
             MarisaGod=OriginalGodPolicy(scripts,'01_marisa_main.ai'),
             MarisaPassive=PassiveOpponent('evasive_keepaway')), args.seed, plan['quotas'],
             lanes=plan['lanes'], phase=phase_index, game_offset=len(completed_games))
+        if prefix and phase_index == 0:
+            world.games.extend(prefix['games'])
+            world.counts[:] = prefix['counts']
         raw = BO3Vec(world)
         base = Action65View(raw, interface, scripts)
         view = FactualHistoryView(base)
@@ -296,7 +347,8 @@ def run(args):
         for key, value in dict(SOKURL_GAME_DIR=game, SOKURL_TRAINING_BO3='1', SOKURL_FRESH_RESET='1',
             SOKURL_HUMAN_MATCH='0', SOKURL_NATIVE_INPUT_COUNTERS='1', SOKURL_IDLE_WAIT='1',
             SOKURL_MUTE_AUDIO='1', SOKURL_COMBAT_EVENTS='1', SOKURL_COMBAT_PROVENANCE_V10='1',
-            SOKURL_ANIMATION_PLAYERS_ONLY='1', SOKURL_COMPACT_OBSERVATION='0',
+            SOKURL_ANIMATION_PLAYERS_ONLY='1', SOKURL_COMPACT_FAST='0',
+            SOKURL_COMPACT_OBSERVATION='32' if args.compact_observations else '0',
             SOKURL_WEATHER_HP_AUDIT='1').items():
             env(key, value)
         for key in ('SOKURL_FAST_RESET_PROVIDER','SOKURL_FIXED_WEATHER',
@@ -316,6 +368,11 @@ def run(args):
             model = CardFactualPPO.load(args.checkpoint, env=view, device='cpu')
             receipt = dict(source=str(args.checkpoint), source_sha256=args.checkpoint_sha,
                            mode='explicit_card65_checkpoint', original=getattr(model,'card_initialization',None))
+            if prefix:
+                source = prefix['receipt']
+                if (model._n_updates, model.num_timesteps) != (source['updates'], source['transitions']):
+                    raise ValueError('Stopped-trial optimizer counters differ from receipt')
+                restore_rng(torch.load(source['rng'], map_location='cpu', weights_only=False))
         else:
             initialize = initialize_card_from_ppo if args.source_kind == 'ppo1600' else initialize_card_ppo
             model, receipt = initialize(args.checkpoint, view, SETTINGS, args.seed, device='cpu')
@@ -489,6 +546,10 @@ def parser():
     p.add_argument('--bridge-sha', required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--prepared-game', type=Path)
+    p.add_argument('--resume-stopped-trial', type=Path,
+                   help='Verified STOPPED phase-zero trial report; completed matches count toward 100.')
+    p.add_argument('--compact-observations', action='store_true',
+                   help='Use the verified cards-enabled compact Bridge on Clear Marisa mirrors.')
     p.add_argument('--config', type=Path, default=DEFAULT_ENV)
     p.add_argument('--mode', choices=('pilot','train'), default='pilot')
     p.add_argument('--max-round', type=int, choices=(100,800), default=100,

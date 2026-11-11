@@ -85,7 +85,7 @@ class BO3FrameAccounting:
         return step, reward, dict(signed_net_hp=net, **asdict(result))
 
 
-def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES):
+def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, compact_observations=False):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -97,6 +97,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES):
     class Batch(SokuGameBatch):
         def __init__(self):
             super().__init__(timeout)
+            self.compact_card_transport = compact_observations
             self.lifecycle = {}
             self.books = {}
             self.forfeits = []

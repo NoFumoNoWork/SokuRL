@@ -77,6 +77,7 @@ def scalar(value):
 def card_metrics(row):
     """Explicit confirmed-use telemetry only; absent/invalid never becomes zero."""
     result = {'card_use_metric': row.get('card_use_metric')}
+    damage_keys = ('casts', 'bound_casts', 'damaging_casts', 'hit_damage', 'chip_damage')
     for actor in ('teacher', 'student'):
         key = f'{actor}_card_uses'
         value = row.get(key)
@@ -86,6 +87,15 @@ def card_metrics(row):
                  and all(type(v) is int and v >= 0 for v in kinds.values())
                  and result[key] is not None and sum(kinds.values()) == result[key])
         result[key+'_by_kind'] = dict(kinds) if valid else None
+        damage_key = f'{actor}_spell_damage'
+        damage = row.get(damage_key)
+        result[damage_key] = None
+        if (row.get('spell_damage_metric') == 'native_spell_root_damage_lower_bound_v1'
+                and isinstance(damage, dict)
+                and all(type(damage.get(k)) is int and damage[k] >= 0 for k in damage_keys)
+                and damage['damaging_casts'] <= damage['bound_casts'] <= damage['casts']
+                and valid and damage['casts'] == kinds['battle_spell']):
+            result[damage_key] = {k: damage[k] for k in damage_keys}
     return result
 
 

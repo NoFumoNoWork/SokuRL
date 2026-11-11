@@ -66,6 +66,23 @@ def test_spell_cost_three_cards_is_one_use_and_alt_effect_not_second_use():
     assert book.summary()['student_card_uses'] == 1
 
 
+def test_spell_damage_follows_native_root_and_keeps_hit_and_chip_separate():
+    book = CardUseAccounting(0, 1)
+    a = players(200)
+    book.observe(0, a, complete=True)
+    a[0]['act'], a[0]['cards'] = 600, [-1]*10
+    book.observe(1, a, [event(1, 0, 600, 42)], complete=True)
+    a[0]['act'] = 400
+    hit = dict(kind='HIT_RESOLUTION', frame=2, segment=1, attacker_seat=0, defender_seat=1,
+               attack_instance=42, lineage='CHILD', hp_before=10000, hp_after=9750)
+    chip = dict(hit, kind='BLOCK_HIGH_RESOLUTION', hp_before=9750, hp_after=9700)
+    book.observe(2, a, [hit, chip, dict(hit, attack_instance=43), dict(hit, lineage='UNKNOWN')], complete=True)
+    damage = book.summary()['student_spell_damage']
+    assert damage['by_card']['200'] == dict(casts=1, bound_casts=1, damaging_casts=1,
+                                          hit_damage=250, chip_damage=50)
+    assert damage['hit_damage'] == 250 and damage['chip_damage'] == 50
+
+
 def test_failed_setter_and_no_scope_do_not_confirm_activation():
     book = CardUseAccounting(0, 1); a = players(); book.observe(0, a, complete=True)
     rejected = event(1, 0, 690); rejected['accepted'] = False

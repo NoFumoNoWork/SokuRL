@@ -8,7 +8,7 @@ import pytest
 from sokurl_platform.bridge_shared import RawFrameState
 from sokurl_platform.human_session import HumanMatchSnapshot
 from soku_rl.rl.bo3_training_env import (BO3FrameAccounting, BO3World, retire_lanes,
-    match_inventory, validate_new_match_inventory)
+    match_inventory, native_batch, validate_new_match_inventory)
 from train_bo3_cards import budget, SETTINGS
 
 
@@ -60,6 +60,29 @@ def test_global_match_frames_exceed7200_without_global_timeout():
     book.observe(*facts(7000,hp=(10000,0),scores=(1,0),round=1))
     book.observe(*facts(7300,scores=(1,0),round=1))
     assert not book.observe(*facts(7400,scores=(1,0),round=1))[0].request_forfeit
+
+
+def test_compact_cards_transport_requires_explicit_clear_marisa_mirror(monkeypatch):
+    monkeypatch.setenv('SOKURL_COMPACT_OBSERVATION', '32')
+    marisa = dict(character=1, palette=0, deck=0)
+    visibility = dict(pixel_quantum=1, minimum_alpha=.1, hp_quantum=.01, spirit_quantum=.01,
+                      player_width=32, player_height=64, object_diameter=8, minimum_visible_fraction=.1)
+    config = dict(mode='animation', visibility=visibility, max_frames=31600,
+                  shared_teacher_context=True, match=dict(player_0=marisa, player_1=marisa))
+    standard = native_batch(7200)
+    standard.fixed_weather = 'clear'
+    with pytest.raises(ValueError, match='explicit Marisa mirror'):
+        standard.configure_observation(config)
+
+    compact = native_batch(7200, compact_observations=True)
+    compact.fixed_weather = 'clear'
+    compact.configure_observation(config)
+    config['match']['player_1'] = dict(marisa, character=0)
+    with pytest.raises(ValueError, match='explicit Marisa mirror'):
+        compact.configure_observation(config)
+    compact.fixed_weather = None
+    with pytest.raises(ValueError, match='requires Clear'):
+        compact.configure_observation(config)
 
 
 def test_retirement_preserves_unfinished_world_and_history():

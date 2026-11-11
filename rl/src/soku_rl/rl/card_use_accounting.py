@@ -16,6 +16,7 @@ from collections import Counter
 
 KINDS = ('system', 'skill', 'battle_spell')
 METRIC = 'confirmed_activation_lower_bound_v1'
+SPELL_DAMAGE_METRIC = 'native_spell_root_damage_lower_bound_v1'
 
 
 def _player(row):
@@ -71,6 +72,8 @@ class CardUseAccounting:
         self.records = []
         self.seen_scopes = set()
         self.pending_card = [None, None]
+        self.spell_casts = [[], []]
+        self.spell_roots = {}
 
     def observe(self, frame, players, events=None, *, complete):
         if type(frame) is not int or frame < 0 or type(complete) is not bool:
@@ -101,6 +104,7 @@ class CardUseAccounting:
             evidence = None
             new_event = False
             scopes = []
+            roots = set()
             for event in events:
                 if (event.get('kind') != 'ACTION_TRANSITION' or event.get('attacker_seat') != seat
                         or event.get('accepted') is not True or event.get('lineage') != 'DIRECT'):
@@ -115,6 +119,7 @@ class CardUseAccounting:
                     if key not in self.seen_scopes:
                         evidence = 'accepted_native_card_activation'
                         new_event = True
+                        roots.add(instance)
             if removed and kind == 'skill' and now['skills'][card-100] > old['skills'][card-100]:
                 evidence = 'selected_skill_removed_and_level_increased'
             elif (removed and now['act'] != old['act']
@@ -127,17 +132,57 @@ class CardUseAccounting:
                 self.counts[seat][kind] += 1
                 self.records.append(dict(frame=frame, seat=seat, card_id=card,
                                          kind=kind, evidence=evidence))
+                if kind == 'battle_spell':
+                    root = next(iter(roots)) if len(roots) == 1 else None
+                    cast = dict(card_id=card, root=root, hit_damage=0, chip_damage=0)
+                    self.spell_casts[seat].append(cast)
+                    if root is not None:
+                        key = (seat, root)
+                        if key in self.spell_roots:
+                            raise ValueError('Multiple spell activations share one native attack root')
+                        self.spell_roots[key] = cast
             if removed and self.pending_card[seat] == card:
                 self.pending_card[seat] = None
             if new_event and not removed:
                 self.pending_card[seat] = card
             self.seen_scopes.update(scopes)
+        if continuous and self.spell_roots:
+            for event in events:
+                kind = event['kind']
+                if kind not in ('HIT_RESOLUTION', 'BLOCK_HIGH_RESOLUTION', 'BLOCK_LOW_RESOLUTION'):
+                    continue
+                seat = event['attacker_seat']
+                cast = self.spell_roots.get((seat, event.get('attack_instance')))
+                if cast is None or event.get('lineage') not in ('DIRECT', 'CHILD', 'CREATOR_VERIFIED'):
+                    continue
+                if seat not in (0, 1) or event.get('defender_seat') != 1-seat:
+                    raise ValueError('Invalid spell contact owner')
+                before, after = event.get('hp_before'), event.get('hp_after')
+                if type(before) is not int or type(after) is not int or before < after:
+                    raise ValueError('Invalid spell contact HP')
+                cast['hit_damage' if kind == 'HIT_RESOLUTION' else 'chip_damage'] += before - after
         self.frame, self.previous = frame, current
 
     def summary(self):
-        result = dict(card_use_metric=METRIC, card_use_evidence=list(self.records))
+        result = dict(card_use_metric=METRIC, card_use_evidence=list(self.records),
+                      spell_damage_metric=SPELL_DAMAGE_METRIC)
         for name, seat in (('student', self.student_seat), ('teacher', 1-self.student_seat)):
             valid = self.available[seat] and self.frame is not None
             result[f'{name}_card_uses'] = sum(self.counts[seat].values()) if valid else None
             result[f'{name}_card_uses_by_kind'] = dict(self.counts[seat]) if valid else None
+            per_card = {}
+            for cast in self.spell_casts[seat]:
+                values = per_card.setdefault(str(cast['card_id']), dict(casts=0, bound_casts=0,
+                    damaging_casts=0, hit_damage=0, chip_damage=0))
+                values['casts'] += 1
+                values['bound_casts'] += cast['root'] is not None
+                values['damaging_casts'] += cast['hit_damage'] + cast['chip_damage'] > 0
+                for key in ('hit_damage', 'chip_damage'):
+                    values[key] += cast[key]
+            if valid:
+                totals = {key: sum(row[key] for row in per_card.values()) for key in
+                          ('casts', 'bound_casts', 'damaging_casts', 'hit_damage', 'chip_damage')}
+                result[f'{name}_spell_damage'] = dict(totals, by_card=per_card)
+            else:
+                result[f'{name}_spell_damage'] = None
         return result

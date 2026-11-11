@@ -1,6 +1,7 @@
 """Use the same paused-frame observations for live environments and replays."""
 import os
 from copy import deepcopy
+from dataclasses import replace
 from soku_rl.env.observation.visible_state import observe_visible_states
 from soku_rl.env.observation.animation import observe_animation
 from soku_rl.env.combat_events import CombatEventTracker
@@ -40,13 +41,14 @@ class ObservationReader:
     expected_battle_mode = 3
 
     def __init__(self, pid, mode, visibility, animation_slots=16, horizon=7200, passive_policy=None,
-                 shared_teacher_context=False):
+                 shared_teacher_context=False, compact_transport_only=False):
         if mode not in {"privileged_state", "image", "state", "diagnostic_state", "animation"}:
             raise ValueError("unsupported observation mode")
         self.pid, self.mode, self.visibility = pid, mode, visibility
         if type(shared_teacher_context) is not bool or (shared_teacher_context and mode != 'animation'):
             raise ValueError('shared context requires opt-in animation mode')
         self.shared_teacher_context = shared_teacher_context
+        self.compact_transport_only = compact_transport_only
         self.animation_players_only = os.environ.get('SOKURL_ANIMATION_PLAYERS_ONLY', '0') == '1'
         if self.animation_players_only and not shared_teacher_context:
             raise ValueError('player-only animation requires explicit shared context')
@@ -129,6 +131,8 @@ class ObservationReader:
                 reference = self.reference_reader.observe(raw, bridge)
                 if any(a.world != b.world or a.players != b.players for a,b in zip(native,reference)):
                     raise RuntimeError('compact/reference native observation mismatch')
+            if self.compact_transport_only:
+                native = tuple(replace(row, coverage=None) for row in native)
             after = bridge.snapshot()
             if (after.run_state_name != 'PAUSED' or after.game_frame != raw.frameId or
                     after.latest.segmentId != raw.segmentId):

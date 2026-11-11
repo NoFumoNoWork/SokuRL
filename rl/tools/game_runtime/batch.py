@@ -8,6 +8,8 @@ from game_runtime.offline_snapshot import offline_snapshot_requested
 
 
 class SokuGameBatch(EngineBatch):
+    compact_card_transport = False
+
     def configure_observation(self, configuration):
         mode = configuration["mode"]
         if os.environ.get('SOKURL_NATIVE_INPUT_COUNTERS')=='1' and mode!='animation':
@@ -28,17 +30,25 @@ class SokuGameBatch(EngineBatch):
         self.shared_teacher_context=configuration.get('shared_teacher_context',False)
         if type(self.shared_teacher_context) is not bool or (self.shared_teacher_context and mode!='animation'):
             raise ValueError('shared context requires opt-in animation mode')
-        if os.environ.get('SOKURL_COMPACT_OBSERVATION','0')!='0' and not self.shared_teacher_context:
+        compact = os.environ.get('SOKURL_COMPACT_OBSERVATION', '0') != '0'
+        if compact and not self.shared_teacher_context:
             raise ValueError('compact training transport requires explicit shared animation context')
-        if os.environ.get('SOKURL_COMPACT_OBSERVATION','0')!='0' and (not self.cards_disabled or self.fixed_weather!='clear'):
-            raise ValueError('compact v2 training capture is scoped to Clear/cards-disabled')
+        if compact and self.fixed_weather != 'clear':
+            raise ValueError('compact v2 training capture requires Clear')
+        if compact and not self.cards_disabled and (
+                not self.compact_card_transport or
+                (self.match.player_0.character, self.match.player_1.character) != (1, 1)):
+            raise ValueError('compact cards-enabled capture requires the explicit Marisa mirror BO3 transport')
         if type(self.max_frames) is not int or self.max_frames < 1:
             raise ValueError("a positive episode frame limit is required")
 
     def _create_reader(self, pid):
+        kwargs = {'shared_teacher_context': True} if getattr(self, 'shared_teacher_context', False) else {}
+        if self.compact_card_transport:
+            kwargs['compact_transport_only'] = True
         return ObservationReader(pid, self.observation_mode, self.visibility,
                                  self.animation_slots, self.max_frames, self.passive_policy,
-                                 **({'shared_teacher_context':True} if getattr(self,'shared_teacher_context',False) else {}))
+                                 **kwargs)
 
     def _create_recording(self, pid, slot, seed):
         from game_runtime.recording import EpisodeRecording
