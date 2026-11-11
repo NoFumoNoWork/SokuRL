@@ -21,6 +21,7 @@ SETTINGS = dict(learning_rate=3e-5, n_steps=256, batch_size=256, n_epochs=4,
 LFO_LEARNING_RATE = 1e-3
 SCHEMA = 'bo3_cards_ppo_v1'
 MIN_AVAILABLE_BYTES = 2 * 2**30
+ONEDNN_CACHE_CAPACITY = 8
 LEGACY_LOW_MEMORY_ERROR = 'RuntimeError: Native runtime memory reserve fell below2GiB'
 
 
@@ -268,7 +269,8 @@ def run(args):
         dll_restored=None, engineering_gate=dict(full_updates=0, same_pid_resets=0))
     report.update(serial_tasks=serial, max_round=target, phases=[dict(p, status='PENDING',
         completed=0, full_updates=0) for p in plans], phase_index=phase_index, optimizer_transitions=[],
-        memory=dict(starting_available_bytes=starting_memory, reserve_bytes=MIN_AVAILABLE_BYTES))
+        memory=dict(starting_available_bytes=starting_memory, reserve_bytes=MIN_AVAILABLE_BYTES,
+                    onednn_primitive_cache_capacity=os.environ.get('ONEDNN_PRIMITIVE_CACHE_CAPACITY')))
     if prefix:
         report['parent_games'] = prefix['parent_games']
         report['resume'] = dict(source_report=prefix['report'], completed=len(prefix['games']),
@@ -665,4 +667,7 @@ def parser():
 
 
 if __name__ == '__main__':
+    # Match histories generate many distinct LSTM sequence shapes. Bound the
+    # learner-local primitive cache before importing Torch or creating a model.
+    os.environ['ONEDNN_PRIMITIVE_CACHE_CAPACITY'] = str(ONEDNN_CACHE_CAPACITY)
     run(parser().parse_args())
