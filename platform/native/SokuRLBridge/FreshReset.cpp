@@ -29,17 +29,38 @@ bool matches(const Settings &a, const Settings &b)
     return a.character == b.character && a.side == b.side && a.palette == b.palette &&
         a.deck == b.deck && a.keys == b.keys;
 }
-void __fastcall create(void *manager, void *, int index, void *info, int flags)
+bool __cdecl prepareCreate(int index, void *info)
 {
-    if (!reuseCharacters) {
-        originalCreate(manager, index, info, flags);
-        if (index >= 0 && index < 2) {
-            std::lock_guard<std::mutex> lock(settingsMutex);
-            settings[index] = readSettings(*static_cast<SokuLib::PlayerInfo *>(info));
-        }
+    if (reuseCharacters) return false;
+    if (index >= 0 && index < 2) {
+        std::lock_guard<std::mutex> lock(settingsMutex);
+        settings[index] = readSettings(*static_cast<SokuLib::PlayerInfo *>(info));
     }
-    // Original onArenaStart next invokes 479520, including each original
-    // character's virtual reset and object-list cleanup. No frame snapshot.
+    return true;
+}
+// Preserve the original call site's stack and return address for construction.
+// The only intentional alternative is the existing reuse path (ret 12).
+__declspec(naked) void create()
+{
+    __asm {
+        pushfd
+        pushad
+        mov eax, [esp + 40]
+        mov edx, [esp + 44]
+        push edx
+        push eax
+        call prepareCreate
+        add esp, 8
+        test al, al
+        jz reused
+        popad
+        popfd
+        jmp dword ptr [originalCreate]
+    reused:
+        popad
+        popfd
+        ret 12
+    }
 }
 }
 
@@ -69,7 +90,9 @@ bool installFreshReset()
 
 static bool testedCharacter(unsigned character)
 {
-    return character <= 1 || character == 5 || character == 16;
+    // Original20-character cold/fresh state/RNG and readout parity verified.
+    // Mod characters and Namazu require separate validation.
+    return character < 20;
 }
 
 bool canStartFreshWorld(SokuLib::BattleManager *manager)
