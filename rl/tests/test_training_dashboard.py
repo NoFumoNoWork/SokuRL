@@ -265,14 +265,15 @@ def test_actual_frontend_grouped_rounds_means_markers_and_legacy(tmp_path):
             # Equal weighting: mean([mean(1000,2000,3000),mean(6000,8000)])=4500.
             mean=page.evaluate("roundPlot(data.games,'damage_dealt',2).lines[1].points[1][1]")
             assert mean==4500
-            page.screenshot(path=str(tmp_path/'bo3-rounds-reward.png'),full_page=True)
-            # Missing per-round reward must not be inferred from whole-match return.
+            # Prize stays at one total per match, even with complete round rewards.
+            prize=page.locator('article').filter(has=page.get_by_role('heading',name='整场累计奖励（Prize）',exact=True))
+            assert prize.count()==1 and prize.locator('[data-round-mark]').count()==0
             changed=deepcopy(payload)
             for g in changed['games']:
                 for r in g['bo3']['rounds']:r['reward']=None
             page.evaluate('(value)=>{data=value;render()}',changed)
             assert page.get_by_role('heading',name='整场累计奖励（Prize）',exact=True).count()==1
-            assert page.get_by_text('未记录实际回合奖励，保留整场奖励，不拆分推算。',exact=True).count()==1
+            assert prize.locator('[data-round-mark]').count()==0
             # Keep card selector across render and a language change.
             page.get_by_label('卡牌类型',exact=True).select_option('skill')
             page.evaluate("language='en';applyLanguage()")

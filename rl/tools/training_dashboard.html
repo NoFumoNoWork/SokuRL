@@ -310,14 +310,14 @@ function roundPlot(games, key, n) {
     complete: means.filter(g => finite(g.value)).length};
 }
 
-function roundChart(games, key, n, title, {zeroLine = false, footer = ''} = {}) {
+function roundChart(games, key, n, title, {footer = ''} = {}) {
   const plot = roundPlot(games, key, n);
   if (!plot.hasValues) return null;
   const note = language === 'en'
     ? `Complete round measurements: ${plot.complete}/${games.length} matches. Each match has equal weight; missing rounds break the mean. ${footer}`
     : `完整回合记录 ${plot.complete}/${games.length} 场；每场等权，缺回合数据时均线断开。${footer}`;
   return chart(title, '已完成对局', plot.lines, '暂无数据',
-    {min: zeroLine ? undefined : 0, zeroLine, roundGroups: plot.groups, footer: note});
+    {min: 0, roundGroups: plot.groups, footer: note});
 }
 
 function render() {
@@ -401,10 +401,8 @@ function render() {
       {...series(rows, "game", key, `${name} · ${meanLabel}`, n), color: style[2], legendLabel: meanLabel}
     ];
   });
-  if (!isBO3 || !roundChart(games, 'reward', n, language === 'en' ? 'Round return (Prize) · student' : '每回合奖励（Prize）· 学生视角', {zeroLine: true})) {
-    chart(isBO3 ? (language === 'en' ? 'Full-match return (Prize)' : '整场累计奖励（Prize）') : "每局累计奖励（Prize）", "已完成对局", gameLines("reward"), "暂无数据",
-      {zeroLine: true, footer: isBO3 ? (language === 'en' ? 'Round rewards were not recorded; no split inferred.' : '未记录实际回合奖励，保留整场奖励，不拆分推算。') : undefined});
-  }
+  chart(isBO3 ? (language === 'en' ? 'Full-match return (Prize)' : '整场累计奖励（Prize）') : '每局累计奖励（Prize）',
+    '已完成对局', gameLines('reward'), '暂无数据', {zeroLine: true});
   const cardLabel = language === "en" ? "Confirmed card activations per match" : "每场已确认卡牌激活次数";
   const cardNote = language === "en"
     ? "Counts confirmed activations. Gaps indicate missing data. Passive opponents do not supply teacher demonstrations."
