@@ -29,6 +29,7 @@ void combatActionEnd(void *, unsigned, unsigned, unsigned, bool, CombatActionTok
 CombatSpawnToken combatSpawnBegin(void *, void *, void *creator=nullptr,
     std::uint32_t caller=0, std::uint32_t helperReturn=0);
 void combatSpawnEnd(void *, void *, void *, CombatSpawnToken);
+void combatObjectSequence(void *, unsigned caller, unsigned before, unsigned after);
 void beginCombatFrame(SokuLib::BattleManager *, std::uint64_t, std::uint32_t);
 void endCombatFrame();
 void closeCombatCapture();

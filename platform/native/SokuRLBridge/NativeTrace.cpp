@@ -136,6 +136,8 @@ void __fastcall setSequenceHook(void *self, void *, short sequence)
     const auto oldSequence = static_cast<std::uint32_t>(object->actionBlockId);
     auto function = Player ? g_playerSetSequence[Index] : g_objectSetSequence[Index];
     function(self, sequence);
+    if (!Player) SokuRLBridge::combatObjectSequence(self, ret, oldSequence,
+        static_cast<unsigned>(object->actionBlockId));
     const std::uint32_t args[16] = {
         oldSequence, static_cast<std::uint16_t>(sequence),
         static_cast<std::uint32_t>(object->actionBlockId),

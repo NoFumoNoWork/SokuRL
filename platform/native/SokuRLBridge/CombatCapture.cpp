@@ -37,11 +37,20 @@ struct ObjectIdentity {
     std::uint32_t creator, creatorSerial, caller, helperReturn;
 };
 ObjectIdentity g_objects[2048]{};
+// TH123 1.10a Youmu writes a command at +8D2, then her persistent object899
+// consumes it. Keep the issuing action, not whichever action is current when
+// the object eventually hits. These are native command identities, not labels.
+struct PersistentCommand {
+    std::uint32_t root, command, caller;
+    std::uint64_t frame;
+};
+PersistentCommand g_persistent[2]{};
 struct CombatCheckpoint {
     void *players[2];
     std::uint64_t frame;
     std::uint32_t generation[2], nextGeneration, nextObject, inputScope[2], nextInputScope;
     ObjectIdentity objects[2048];
+    PersistentCommand persistent[2];
 };
 CombatCheckpoint g_saved{};
 bool g_savedValid=false;
@@ -191,6 +200,33 @@ __declspec(naked) void factor() {
     }
 }
 struct Site { unsigned address, target; void *replacement; };
+std::uint32_t g_youmuCommandContinuation = 0x47A9E0;
+void __cdecl recordYoumuCommand(void *owner, unsigned caller) {
+    const auto index = seat(owner);
+    if (!g_active || !g_provenance || index < 0) return;
+    g_persistent[index] = {g_generation[index], load<unsigned short>(owner,0x8D2), caller, g_frame};
+}
+__declspec(naked) void youmuCommand() {
+    __asm {
+        pushfd
+        pushad
+        mov ecx, [esp + 24]
+        mov edx, [esp + 36]
+        sub esp, 528
+        lea ebx, [esp + 15]
+        and ebx, -16
+        fxsave [ebx]
+        push edx
+        push ecx
+        call recordYoumuCommand
+        add esp, 8
+        fxrstor [ebx]
+        add esp, 528
+        popad
+        popfd
+        jmp dword ptr [g_youmuCommandContinuation]
+    }
+}
 }
 namespace SokuRLBridge {
 bool installCombatCapture() {
@@ -205,6 +241,20 @@ bool installCombatCapture() {
         {0x47C6AE,0x47C2E0,reinterpret_cast<void *>(blockLow)},
         {0x47C6D6,0x47C2E0,reinterpret_cast<void *>(blockLow)},
         {0x464A84,0x463F50,reinterpret_cast<void *>(factor)},
+        // Each original CALL immediately follows the owner's +8D2 write.
+        // Tail dispatch preserves the original constructor/update call context.
+        {0x571019,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x5710A3,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x571117,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x5711EB,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x57131B,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x5751FE,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x57528E,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x57532A,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x5753C6,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x575462,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x57552B,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
+        {0x575634,0x47A9E0,reinterpret_cast<void *>(youmuCommand)},
     };
     // Validate every original CALL before touching any one of them.
     for (const auto &s : sites) {
@@ -224,7 +274,7 @@ bool installCombatCapture() {
     char provenance[8]{};
     g_provenance=GetEnvironmentVariableA("SOKURL_COMBAT_PROVENANCE_V10",provenance,sizeof(provenance)) && provenance[0]=='1';
     g_map->header.magic=0x31564543;
-    g_map->header.version=g_provenance ? (g_replayInputs ? 11 : 10) : (g_replayInputs ? 9 : 8);
+    g_map->header.version=g_provenance ? 12 : (g_replayInputs ? 9 : 8);
     wchar_t counters[8]{};
     g_map->header.reserved=1U | ((GetEnvironmentVariableW(L"SOKURL_NATIVE_INPUT_COUNTERS",counters,8)
         && counters[0]==L'1') ? 2U : 0U) | (g_replayInputs ? 4U : 0U);
@@ -243,6 +293,7 @@ bool saveCombatCheckpoint() {
     std::memcpy(g_saved.inputScope,g_inputScope,sizeof(g_inputScope));
     g_saved.nextInputScope=g_nextInputScope;
     std::memcpy(g_saved.objects,g_objects,sizeof(g_objects));
+    std::memcpy(g_saved.persistent,g_persistent,sizeof(g_persistent));
     g_savedValid=true;
     return true;
 }
@@ -257,6 +308,7 @@ bool restoreCombatCheckpoint(std::uint32_t segment) {
     std::memcpy(g_inputScope,g_saved.inputScope,sizeof(g_inputScope));
     g_nextInputScope=g_saved.nextInputScope;
     std::memcpy(g_objects,g_saved.objects,sizeof(g_objects));
+    std::memcpy(g_persistent,g_saved.persistent,sizeof(g_persistent));
     g_spawnDepth[0]=g_spawnDepth[1]=0;
     InterlockedExchange(&g_map->header.read,0);
     InterlockedExchange(&g_map->header.write,0);
@@ -267,6 +319,7 @@ void beginCombatFrame(SokuLib::BattleManager *manager, std::uint64_t frame, std:
     if (!g_map) return;
     if (segment!=g_segment || frame<=g_frame) {
         std::memset(g_objects,0,sizeof(g_objects));
+        std::memset(g_persistent,0,sizeof(g_persistent));
         g_generation[0]=g_generation[1]=0; g_nextGeneration=0; g_nextObject=2;
         g_spawnDepth[0]=g_spawnDepth[1]=0;
         g_inputScope[0]=g_inputScope[1]=0; g_nextInputScope=0;
@@ -437,6 +490,41 @@ void combatSpawnEnd(void *object, void *parent, void *owner, CombatSpawnToken to
 std::uint32_t combatObjectSerial(void *object) {
     const auto *id = identity(object);
     return id ? id->serial : 0;
+}
+void combatObjectSequence(void *object, unsigned caller, unsigned previous, unsigned current) {
+    if (!g_active || !g_provenance || load<unsigned short>(object,0x13C)!=899) return;
+    void *owner=load<void *>(object,0x16C);
+    const auto index=seat(owner);
+    if (index<0) return;
+    const auto command=g_persistent[index];
+    // Original object899 update consumes command1/2/3 immediately before these
+    // exact virtual calls. Other sequence changes and unverified spell commands
+    // do not acquire an attack root from proximity or the owner's current move.
+    const bool accepted=(caller==0x581356 &&
+        ((command.command==1 && current==2) || (command.command==3 && current==5))) ||
+        (caller==0x58144C && command.command==2 && current==3);
+    if (!accepted || !command.root) {
+        // A different sequence is not evidence that the last activation still
+        // owns this object's contacts. Leave unsupported activations unbound.
+        if (auto *old=identity(object)) { old->root=0; old->provenance=0; }
+        return;
+    }
+    g_persistent[index]={};
+    auto *id=identity(object,true);
+    if (!id) return;
+    *id={object,++g_nextObject,command.root,1,reinterpret_cast<unsigned>(owner),
+        static_cast<unsigned>(index+1),command.caller,caller};
+    Event e{};
+    e.value[0]=static_cast<unsigned>(g_frame);e.value[1]=static_cast<unsigned>(g_frame>>32);
+    e.value[2]=g_segment;e.value[3]=++g_order;e.value[4]=9;
+    e.value[5]=e.value[6]=index;e.value[7]=reinterpret_cast<unsigned>(object);
+    e.value[8]=899;e.value[9]=current;e.value[10]=previous;e.value[11]=command.command;
+    e.value[13]=command.caller;e.value[14]=caller;
+    e.value[15]=static_cast<unsigned>(command.frame);e.value[16]=static_cast<unsigned>(command.frame>>32);
+    e.value[30]=id->serial;e.value[31]=id->root;e.value[32]=1;
+    e.value[33]=reinterpret_cast<unsigned>(owner);e.value[34]=index+1;
+    e.value[35]=g_generation[index];
+    publish(e);
 }
 void closeCombatCapture() {
     if (g_map) UnmapViewOfFile(g_map);

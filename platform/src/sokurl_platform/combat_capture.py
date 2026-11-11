@@ -26,7 +26,7 @@ def rate(value):
 
 
 def decode_event(values, version=3):
-    if len(values) not in (30,34,35,52) or values[4] not in (1,2,3,4,5,6,7,8):
+    if len(values) not in (30,34,35,52) or values[4] not in (1,2,3,4,5,6,7,8,9):
         raise ValueError('invalid native contact event')
     seats = (0,1,2) if values[4]==8 else (0,1)
     if values[5] not in seats or values[6] not in seats:
@@ -50,6 +50,15 @@ def decode_event(values, version=3):
                         source_instance=None,attack_instance=None,lineage='UNKNOWN')
     common = dict(frame=values[0]+(values[1]<<32),segment=values[2],order=values[3],
                   attacker_seat=values[5],source_address=values[7],**identity)
+    if values[4] == 9:
+        if version<12 or len(values)!=52 or not values[30] or not values[31]:
+            raise ValueError('persistent activation requires ABI12 and native command/source identities')
+        return dict(**common,kind='OBJECT_ACTIVATED',action=values[8],sequence=values[9],
+            sequence_before=values[10],command=values[11],command_callsite=values[13],
+            activation_callsite=values[14],command_frame=values[15]+(values[16]<<32),
+            creator_address=values[33],creator_instance=values[34],
+            source_state_instance=values[35] or None,
+            evidence='NATIVE_OWNER_COMMAND_CONSUMED_BY_PERSISTENT_OBJECT')
     if values[4] in (6,7):
         if version<(6 if values[4]==6 else 7) or len(values)!=52:
             raise ValueError('input samples require combat ABI6')
@@ -116,7 +125,7 @@ class CombatCaptureClient:
             header=HEADER.unpack(ctypes.string_at(header_view,HEADER.size))
         finally:
             kernel.UnmapViewOfFile(header_view)
-        valid = {1:EVENT_V1,2:EVENT,3:EVENT,4:EVENT_V4,5:EVENT_V5,6:EVENT_V5,7:EVENT_V5,8:EVENT_V5,9:EVENT_V5,10:EVENT_V5,11:EVENT_V5}
+        valid = {1:EVENT_V1,2:EVENT,3:EVENT,4:EVENT_V4,5:EVENT_V5,6:EVENT_V5,7:EVENT_V5,8:EVENT_V5,9:EVENT_V5,10:EVENT_V5,11:EVENT_V5,12:EVENT_V5}
         if header[0]!=0x31564543 or header[1] not in valid or header[3]!=CAPACITY or header[2]!=valid[header[1]].size:
             kernel.CloseHandle(self.handle)
             raise RuntimeError('unsupported native combat ABI')

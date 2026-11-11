@@ -11,7 +11,8 @@ class CreatorEvidence:
         self.objects = {}
 
     def observe(self, event):
-        if event['kind'] != 'OBJECT_CREATED' and event['kind'] not in CONTACT_KINDS:
+        source_event = event['kind'] in ('OBJECT_CREATED', 'OBJECT_ACTIVATED')
+        if not source_event and event['kind'] not in CONTACT_KINDS:
             return event
         scope = event['segment'], event['attacker_seat']
         identity = (*scope, event.get('source_instance'), event['source_address'])
@@ -22,7 +23,7 @@ class CreatorEvidence:
             if site in self.sites and self.objects.get(creator) == root and root in self.roots:
                 if event['kind'] == 'OBJECT_CREATED' or self.objects.get(identity) == root:
                     event = dict(event, lineage='CREATOR_VERIFIED', creator_static_verification='PASS')
-        if (event['kind'] == 'OBJECT_CREATED' and root in self.roots and
+        if (source_event and root in self.roots and
                 event.get('source_instance') and event['lineage'] in ('DIRECT', 'CHILD', 'CREATOR_VERIFIED')):
             self.objects[identity] = root
         return event

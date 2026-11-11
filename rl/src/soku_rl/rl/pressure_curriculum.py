@@ -97,8 +97,8 @@ class PressureLedger:
                 continue
             if event.get('hit_or_block') == 'HIT':
                 self.hits += 1
-                if event.get('attack_root_id') is not None:
-                    self.hit_roots.add(event['attack_root_id'])
+                if event.get('attack_instance') is not None:
+                    self.hit_roots.add(event['attack_instance'])
             elif event.get('hit_or_block') == 'BLOCK':
                 self.blocks += 1
         if not terminal:
