@@ -111,6 +111,26 @@ def bo3_result_metrics(row):
 def scalars(run):
     points = {}
     raw=read_json(run/'report.json')
+    if raw.get('schema') == 'bo3_cards_ppo_v1':
+        # The cycle ledger survives logger-directory changes when lanes retire.
+        # Partial rollouts can retain metrics from the previous update.
+        for cycle in raw.get('cycles', []):
+            if cycle.get('full_rollout') is not True:
+                continue
+            step = cycle.get('transitions')
+            if type(step) is not int or step < 0:
+                continue
+            row = cycle.get('scalars')
+            if not isinstance(row, dict):
+                continue
+            point = {'step': step}
+            for key in ('approx_kl', 'explained_variance', 'value_loss', 'clip_fraction'):
+                value = scalar(row.get(f'train/{key}'))
+                if value is not None:
+                    point[key] = value
+            if len(point) > 1:
+                points[step] = point
+        return [points[step] for step in sorted(points)]
     # Reduced-write runs omit SB3's per-rollout time dump. Their declared flush
     # boundaries are reconstructed exactly from the saved cycle ledger.
     flush=[];previous=raw.get('parent_games',0)//raw.get('summary_games',10)

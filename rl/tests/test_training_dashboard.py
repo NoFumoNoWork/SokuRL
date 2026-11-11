@@ -47,6 +47,39 @@ def test_legacy_scalar_timestamps_still_supported(tmp_path):
     assert dashboard.scalars(tmp_path)==[dict(step=100,approx_kl=.002)]
 
 
+def test_bo3_cycle_scalars_follow_full_updates_across_lane_retirement(tmp_path):
+    def cycle(step, full, kl):
+        return dict(transitions=step, full_rollout=full, scalars={
+            'train/approx_kl': kl, 'train/explained_variance': -.4,
+            'train/value_loss': 2., 'train/clip_fraction': 0.})
+    report = dict(schema='bo3_cards_ppo_v1', status='TRAINING', training_games=[],
+                  student_games_target=100, lanes=[], cycles=[cycle(1024, True, .001)])
+    write(tmp_path/'report.json', report)
+    first = dict(step=1024, approx_kl=.001, explained_variance=-.4,
+                 value_loss=2., clip_fraction=0.)
+    assert dashboard.snapshot(tmp_path, None)['scalars'] == [first]
+    # Retirement's partial buffer carries stale logger metrics but no PPO update.
+    report['cycles'] += [cycle(1100, False, .001), cycle(1868, True, .002)]
+    write(tmp_path/'report.json', report)
+    # Force a distinct timestamp on filesystems with coarse timestamp resolution.
+    stamp = (tmp_path/'report.json').stat().st_mtime + 2
+    os.utime(tmp_path/'report.json', (stamp, stamp))
+    assert dashboard.snapshot(tmp_path, None)['scalars'] == [
+        first, dict(first, step=1868, approx_kl=.002)]
+
+
+def test_bo3_cycle_scalars_missing_and_nonfinite_are_not_fabricated(tmp_path):
+    write(tmp_path/'report.json', dict(schema='bo3_cards_ppo_v1', cycles=[
+        dict(transitions=1, full_rollout=True),
+        dict(transitions=2, full_rollout=True, scalars={}),
+        dict(transitions=3, full_rollout=True, scalars={
+            'train/approx_kl': float('nan'), 'train/value_loss': float('inf'),
+            'train/explained_variance': None, 'train/clip_fraction': 0.}),
+        dict(transitions=True, full_rollout=True, scalars={'train/approx_kl': .1}),
+    ]))
+    assert dashboard.scalars(tmp_path) == [dict(step=3, clip_fraction=0.)]
+
+
 def test_bo3_card_curves_preserve_missing_zero_role_and_kinds(tmp_path):
     kinds = dict(system=0, skill=2, battle_spell=0)
     rows = [dict(game(), role='MarisaGod', teacher_card_uses=2,
