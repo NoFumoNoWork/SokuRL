@@ -147,7 +147,7 @@ def run(args):
     from soku_rl.rl.bo3_training_env import native_batch, BO3World, BO3Vec, LANES, retire_lanes
     from soku_rl.rl.cross_teaching import OriginalGodPolicy
     from soku_rl.rl.passive_opponents import PassiveOpponent
-    from soku_rl.rl.factual65_policy import CardFactualPPO, Action65View
+    from soku_rl.rl.factual65_policy import CardFactualPPO, CardFactualPolicy, Action65View
     from soku_rl.rl.factual_history_ppo import FactualHistoryView
     from soku_rl.rl.card_checkpoint import initialize_card_ppo, initialize_card_from_ppo
     from soku_rl.rl.card_use_accounting import CardUseAccounting
@@ -269,7 +269,7 @@ def run(args):
         data = timestep.diagnostics
         card_books[slot].observe(int(native.frameId), data['shared_native_context'][0].players,
             events=data.get('native_combat_events'), complete='native_combat_events' in data)
-        if world is not None:
+        if step.terminated:
             world.card_counts[slot] = card_books[slot].summary()
 
     def make_phase():
@@ -332,7 +332,7 @@ def run(args):
         atomic_json(out/'initialization.json', receipt)
         pins = pin_sources(out)
         model.set_logger(configure(str(out/'scalars'), ['csv']))
-        history = ActualRecurrentHistory()
+        history = ActualRecurrentHistory(replay_episode_state=CardFactualPolicy.replay_episode_state)
 
         class Audit(BaseCallback):
             def _on_step(self):
@@ -341,8 +341,8 @@ def run(args):
                 for action, info in zip(self.locals['actions'], self.locals['infos']):
                     if int(action) != info['decision_action'] or info['actor_source'] != 'student':
                         raise RuntimeError('On-policy action provenance mismatch')
-                sync()
                 if any('episode' in i for i in self.locals['infos']):
+                    sync()
                     atomic_json(out/'report.json', report)
                 return not raw.retire and not (out/'STOP').exists()
 
@@ -366,6 +366,7 @@ def run(args):
                 scalars = {k:float(v) for k,v in model.logger.name_to_value.items()
                            if k.startswith('train/') and isinstance(v,(float,int,np.number))}
                 lfo_metrics = None
+                history_seconds = 0.0
                 if full:
                     if model._n_updates <= updates or parameter_hash(model.policy) == before:
                         raise RuntimeError('Full rollout did not update PPO')
@@ -380,7 +381,9 @@ def run(args):
                         report['lfo']['updates'] += 1
                         report['lfo']['cumulative_updates'] = initial_lfo_updates + report['lfo']['updates']
                         model.bo3_lfo_state['updates'] = report['lfo']['cumulative_updates']
+                    history_start = time.perf_counter()
                     history.refresh(model)
+                    history_seconds = time.perf_counter() - history_start
                     report['engineering_gate']['full_updates'] += 1
                     report['phases'][phase_index]['full_updates'] += 1
                 else:
@@ -398,7 +401,7 @@ def run(args):
                     rollout_shape=[model.n_steps,view.num_envs], native_pids=pids,
                     seconds=time.perf_counter()-start, cpu_seconds=time.process_time()-cpu,
                     update_seconds=timing['seconds'], update_cpu_seconds=timing['cpu_seconds'],
-                    scalars=scalars, lfo=lfo_metrics))
+                    history_refresh_seconds=history_seconds, scalars=scalars, lfo=lfo_metrics))
                 report['fast_runtime'] = fast_counts
                 for relative, digest in pins.items():
                     if (cycle == 0 or report['cumulative_completed']-saved_count >= 4) and sha(ROOT/relative) != digest:

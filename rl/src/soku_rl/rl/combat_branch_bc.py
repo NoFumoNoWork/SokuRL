@@ -90,8 +90,10 @@ class BranchBC:
 
 class ActualRecurrentHistory(BaseCallback):
     """Rebuild live LSTM states after PPO/BC updates from actual past inputs."""
-    def __init__(self):
-        super().__init__();self.histories=None
+    def __init__(self, *, replay_episode_state=None):
+        super().__init__()
+        self.histories = None
+        self.replay_episode_state = replay_episode_state
 
     def _on_step(self):
         obs=self.locals['obs_tensor'].detach().cpu().numpy()
@@ -111,9 +113,13 @@ class ActualRecurrentHistory(BaseCallback):
             for lane,history in enumerate(self.histories):
                 if not history:continue
                 x=torch.as_tensor(np.stack(history),device=model.device)
-                starts=torch.zeros(len(x),device=model.device);starts[0]=1
                 zero=tuple(torch.zeros(1,1,256,device=model.device) for _ in range(2))
-                _,_,state=policy._latents(x,RNNStates(zero,tuple(z.clone() for z in zero)),starts)
+                initial = RNNStates(zero, tuple(z.clone() for z in zero))
+                if self.replay_episode_state is None:
+                    starts=torch.zeros(len(x),device=model.device);starts[0]=1
+                    _,_,state=policy._latents(x,initial,starts)
+                else:
+                    state = self.replay_episode_state(policy, x, initial)
                 for target,value in zip(pi,state.pi):target[:,lane:lane+1]=value
                 for target,value in zip(vf,state.vf):target[:,lane:lane+1]=value
         model._last_lstm_states=RNNStates(pi,vf)

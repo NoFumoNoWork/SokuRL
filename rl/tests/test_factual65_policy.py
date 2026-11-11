@@ -29,6 +29,31 @@ def recurrent_state(lanes=1):
     return RNNStates(z(),z())
 
 
+def test_episode_state_replay_matches_rollout_after_update_and_lane_reset():
+    from types import SimpleNamespace
+    from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
+
+    actor_critic = policy()
+    rows = observations(12)
+    model = SimpleNamespace(policy=actor_critic, device=torch.device('cpu'))
+    legacy = ActualRecurrentHistory()
+    replay = ActualRecurrentHistory(replay_episode_state=CardFactualPolicy.replay_episode_state)
+    replay.histories = legacy.histories = [list(rows[:7]), [], list(rows[8:])]
+
+    with torch.no_grad():
+        actor_critic.lstm_actor.weight_ih_l0.add_(0.01)
+        actor_critic.lstm_critic.weight_ih_l0.sub_(0.01)
+        rng = torch.get_rng_state().clone()
+        legacy.refresh(model)
+        expected = model._last_lstm_states
+        replay.refresh(model)
+        for expected_pair, actual_pair in zip(expected, model._last_lstm_states):
+            for expected_tensor, actual_tensor in zip(expected_pair, actual_pair):
+                torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
+                assert actual_tensor[:, 1].count_nonzero() == 0
+        assert torch.equal(rng, torch.get_rng_state())
+
+
 def test_all_original63_programs_exact_and_two_card_key_pulses():
     from sokurl_platform.command_input import CommandPlayer
     source=compiler();old=action63.Action63Compiler(source);new=action65.Action65Compiler(source)

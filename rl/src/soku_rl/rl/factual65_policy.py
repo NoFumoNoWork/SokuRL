@@ -13,6 +13,7 @@ from torch import nn
 from gymnasium import spaces
 from sb3_contrib import RecurrentPPO
 from sb3_contrib.common.recurrent.policies import RecurrentActorCriticPolicy
+from sb3_contrib.common.recurrent.type_aliases import RNNStates
 
 from soku_rl.policy import action65
 from soku_rl.env.v3c import CommandExecution
@@ -172,6 +173,13 @@ class CardFactualPolicy(RecurrentActorCriticPolicy):
     def _latents(self,obs,states,starts):
         pi,vf,next_states = RecurrentAction63Policy._latents(self,obs,states,starts)
         return pi+self.history_encoder(obs[:,1481:]),vf,next_states
+
+    def replay_episode_state(self, observations, initial):
+        """Replay one uninterrupted lane from its already zeroed initial state."""
+        features = self.extract_features(observations).unsqueeze(1)
+        _, actor = self.lstm_actor(features, initial.pi)
+        _, critic = self.lstm_critic(features, initial.vf)
+        return RNNStates(actor, critic)
 
     def get_distribution(self,obs,states,starts):
         features = self.extract_features(obs)
