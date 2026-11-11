@@ -20,6 +20,8 @@ SETTINGS = dict(learning_rate=3e-5, n_steps=256, batch_size=256, n_epochs=4,
                gamma=1., gae_lambda=.99, ent_coef=.01, clip_range=.2)
 LFO_LEARNING_RATE = 1e-3
 SCHEMA = 'bo3_cards_ppo_v1'
+MIN_AVAILABLE_BYTES = 2 * 2**30
+LEGACY_LOW_MEMORY_ERROR = 'RuntimeError: Native runtime memory reserve fell below2GiB'
 
 
 def sha(path):
@@ -67,44 +69,52 @@ def phase_plan(target, *, serial, pilot=False):
     return result
 
 
-def stopped_trial_prefix(args, plan):
-    path = getattr(args, 'resume_stopped_trial', None)
+def resume_prefix(args, plans):
+    path = getattr(args, 'resume_report', None)
     if path is None:
         return None
-    if (args.mode != 'train' or args.max_round != 100 or not args.serial_tasks
-            or args.source_kind != 'card65'):
-        raise ValueError('Stopped-trial resume requires a serial 100-match card65 trial')
-    import json
+    if args.mode != 'train' or not args.serial_tasks or args.source_kind != 'card65':
+        raise ValueError('Report resume requires serial card65 training')
     previous = json.loads(path.read_text(encoding='utf-8'))
-    if (previous.get('schema') != SCHEMA or previous.get('status') != 'STOPPED'
-            or previous.get('phase_index') != 0 or previous.get('seed') != args.seed
-            or previous.get('max_round') != 100 or previous.get('native_closed') is not True
+    stopped = previous.get('status') == 'STOPPED'
+    memory_failure = (previous.get('status') == 'FAILED'
+                      and previous.get('error', '').rstrip().endswith(LEGACY_LOW_MEMORY_ERROR))
+    if (previous.get('schema') != SCHEMA or not (stopped or memory_failure)
+            or previous.get('seed') != args.seed or not previous.get('serial_tasks')
+            or previous.get('max_round') != args.max_round or previous.get('native_closed') is not True
             or previous.get('dll_restored') is not True):
-        raise ValueError('Expected a cleanly stopped phase-zero trial at the same seed')
+        raise ValueError('Expected a verified stopped or low-memory run with the same seed and schedule')
     receipt = previous['checkpoints'][-1]
-    games, counts = previous['training_games'], previous['lane_completed']
-    if (receipt['boundary'] != 'final_fresh_match_resume_only' or
-            Path(receipt['path']).resolve() != args.checkpoint.resolve() or
+    if (Path(receipt['path']).resolve() != args.checkpoint.resolve() or
             receipt['sha256'] != args.checkpoint_sha or
-            receipt['completed_games'] != len(games) or sum(counts) != len(games) or
-            not 0 < len(games) < plan['target'] or
-            any(not 0 <= count < quota for count, quota in zip(counts, plan['quotas'], strict=True))):
-        raise ValueError('Final checkpoint or first-phase completed budget mismatch')
-    for slot, count in enumerate(counts):
-        rows = [row for row in games if row['lane_id'] == slot]
-        role, seat = plan['lanes'][slot]
-        if len(rows) != count or any(
-                (row['phase'], row['role'], row['learner_seat'], row['context']['match_ordinal'])
-                != (0, role, seat, ordinal) for ordinal, row in enumerate(rows)):
-            raise ValueError('Stopped-trial seat, role or seed ordinals differ from the phase plan')
-    if [row['index'] for row in games] != list(range(1, len(games)+1)):
-        raise ValueError('Stopped-trial match ledger has nonconsecutive indices')
+            (stopped and receipt['boundary'] != 'final_fresh_match_resume_only')):
+        raise ValueError('Resume source must be the last published checkpoint')
     ledger, rng = Path(receipt['ledger']), Path(receipt['rng'])
     check(ledger, receipt['ledger_sha256'])
     check(rng, receipt['rng_sha256'])
-    if json.loads(ledger.read_text(encoding='utf-8')) != games:
-        raise ValueError('Saved checkpoint ledger differs from the stopped-trial report')
-    return dict(report=str(path.resolve()), games=games, counts=counts, receipt=receipt,
+    games = json.loads(ledger.read_text(encoding='utf-8'))
+    reported = previous['training_games']
+    if (len(games) != receipt['completed_games'] or len(games) >= args.max_round
+            or games != reported[:len(games)] or (stopped and len(games) != len(reported))):
+        raise ValueError('Saved ledger and reported match prefix differ')
+    phase_index = 0
+    counts_by_phase = [[0]*4 for _ in plans]
+    for index, row in enumerate(games, 1):
+        plan = plans[phase_index]
+        counts = counts_by_phase[phase_index]
+        slot = row['lane_id']
+        if slot not in range(4) or counts[slot] >= plan['quotas'][slot]:
+            raise ValueError('Saved match exceeds its lane quota')
+        role, seat = plan['lanes'][slot]
+        if (row['index'], row['phase'], row['role'], row['learner_seat'],
+                row['context']['match_ordinal']) != (index, phase_index, role, seat, counts[slot]):
+            raise ValueError('Saved match order, role, seat or seed ordinal differs from the schedule')
+        counts[slot] += 1
+        if counts == plan['quotas']:
+            phase_index += 1
+    return dict(report=str(path.resolve()), games=games, counts_by_phase=counts_by_phase,
+                phase_index=phase_index, receipt=receipt, reported_completed=len(reported),
+                reported_updates=previous['updates'],
                 parent_games=previous['parent_games'])
 
 
@@ -166,8 +176,8 @@ def run(args):
     target, limit = budget(args)
     serial = getattr(args, 'serial_tasks', False)
     plans = phase_plan(target, serial=serial, pilot=args.mode == 'pilot')
-    prefix = stopped_trial_prefix(args, plans[0])
-    phase_index = 0
+    prefix = resume_prefix(args, plans)
+    phase_index = prefix['phase_index'] if prefix else 0
     lfo_manifest = getattr(args, 'lfo_manifest', None)
     lfo_sha = getattr(args, 'lfo_sha', None)
     if bool(lfo_manifest) != bool(lfo_sha) or (lfo_manifest and args.ppo_only_control):
@@ -210,8 +220,9 @@ def run(args):
     check(args.bridge, args.bridge_sha)
     if any((p.info['name'] or '').lower() == 'th123.exe' for p in psutil.process_iter(['name'])):
         raise RuntimeError('Coordinate existing native owners before four-lane launch')
-    if psutil.virtual_memory().available < 4*2**30:
-        raise RuntimeError('Four-lane admission requires4GiB:2GiB estimate plus2GiB reserve')
+    starting_memory = psutil.virtual_memory().available
+    if starting_memory < 2 * MIN_AVAILABLE_BYTES:
+        raise RuntimeError(f'Four-lane admission requires 4 GiB available, found {starting_memory / 2**30:.2f} GiB')
     out.mkdir(parents=True)
     report = dict(schema=SCHEMA, status='PREPARING', mode=args.mode, pid=os.getpid(),
         experiment=('observation_card_lfo' if lfo_batch else
@@ -229,11 +240,14 @@ def run(args):
         cycles=[], checkpoints=[], discarded_rollouts=[], resets=[], lanes=[],
         dll_restored=None, engineering_gate=dict(full_updates=0, same_pid_resets=0))
     report.update(serial_tasks=serial, max_round=target, phases=[dict(p, status='PENDING',
-        completed=0, full_updates=0) for p in plans], phase_index=0, optimizer_transitions=[])
+        completed=0, full_updates=0) for p in plans], phase_index=phase_index, optimizer_transitions=[],
+        memory=dict(starting_available_bytes=starting_memory, reserve_bytes=MIN_AVAILABLE_BYTES))
     if prefix:
         report['parent_games'] = prefix['parent_games']
         report['resume'] = dict(source_report=prefix['report'], completed=len(prefix['games']),
-                                lane_counts=prefix['counts'], fresh_matches=True)
+                                reported_completed=prefix['reported_completed'],
+                                reported_updates=prefix['reported_updates'],
+                                lane_counts=prefix['counts_by_phase'][phase_index], fresh_matches=True)
     if lfo_batch:
         report['lfo'] = dict(status='active', updates=0, manifest=str(lfo_manifest.resolve()),
                              manifest_sha256=lfo_sha, calibration=lfo_evidence,
@@ -260,6 +274,11 @@ def run(args):
     saved_count = -1
     completed_games, previous_resets, previous_forfeits = [], [], []
     completed_counts = [0]*4
+    if prefix:
+        completed_games = [row for row in prefix['games'] if row['phase'] < phase_index]
+        for i, counts in enumerate(prefix['counts_by_phase'][:phase_index]):
+            report['phases'][i].update(status='COMPLETE', completed=sum(counts))
+            completed_counts = [a+b for a,b in zip(completed_counts, counts)]
 
     def env(key, value):
         old_env.setdefault(key, os.environ.get(key))
@@ -285,6 +304,20 @@ def run(args):
             report['effective_settings'] = effective_settings(model)
             report['updates'] = model._n_updates
             report['transitions'] = model.num_timesteps
+
+    def memory_pressure(stage):
+        if report.get('stop_reason') == 'memory_pressure':
+            return True
+        available = psutil.virtual_memory().available
+        if available >= MIN_AVAILABLE_BYTES:
+            return False
+        report['memory'].update(available_at_stop_bytes=available, stage=stage)
+        report['stop_reason'] = 'memory_pressure'
+        return True
+
+    def record_unfinished_matches():
+        report['unfinished_matches'] = [dict(slot=s, frame=world.episodes[s].frame,
+            context=world.context.get(s)) for s in batch.processes if not world.episodes[s].ended]
 
     def publish(boundary):
         nonlocal saved_count
@@ -330,10 +363,11 @@ def run(args):
             MarisaGod=OriginalGodPolicy(scripts,'01_marisa_main.ai'),
             MarisaPassive=PassiveOpponent('evasive_keepaway')), args.seed, plan['quotas'],
             lanes=plan['lanes'], phase=phase_index, game_offset=len(completed_games))
-        if prefix and phase_index == 0:
-            world.games.extend(prefix['games'])
-            world.counts[:] = prefix['counts']
-        raw = BO3Vec(world)
+        if prefix and phase_index == prefix['phase_index']:
+            world.games.extend(row for row in prefix['games'] if row['phase'] == phase_index)
+            world.counts[:] = prefix['counts_by_phase'][phase_index]
+        raw = BO3Vec(world, slots=[slot for slot, count in enumerate(world.counts)
+                                  if count < world.quotas[slot]])
         base = Action65View(raw, interface, scripts)
         view = FactualHistoryView(base)
         card_books.clear()
@@ -371,7 +405,7 @@ def run(args):
             if prefix:
                 source = prefix['receipt']
                 if (model._n_updates, model.num_timesteps) != (source['updates'], source['transitions']):
-                    raise ValueError('Stopped-trial optimizer counters differ from receipt')
+                    raise ValueError('Resume optimizer counters differ from receipt')
                 restore_rng(torch.load(source['rng'], map_location='cpu', weights_only=False))
         else:
             initialize = initialize_card_from_ppo if args.source_kind == 'ppo1600' else initialize_card_ppo
@@ -401,6 +435,8 @@ def run(args):
                 if any('episode' in i for i in self.locals['infos']):
                     sync()
                     atomic_json(out/'report.json', report)
+                if self.n_calls % 32 == 0 and memory_pressure('rollout'):
+                    return False
                 return not raw.retire and not (out/'STOP').exists()
 
         audit = Audit()
@@ -411,6 +447,8 @@ def run(args):
             for cycle in range(args.max_cycles):
                 check(args.bridge, args.bridge_sha)
                 if (out/'STOP').exists():
+                    report['status'] = 'STOPPED'; break
+                if memory_pressure('before_rollout'):
                     report['status'] = 'STOPPED'; break
                 before = parameter_hash(model.policy)
                 updates = model._n_updates
@@ -438,19 +476,18 @@ def run(args):
                         report['lfo']['updates'] += 1
                         report['lfo']['cumulative_updates'] = initial_lfo_updates + report['lfo']['updates']
                         model.bo3_lfo_state['updates'] = report['lfo']['cumulative_updates']
-                    history_start = time.perf_counter()
-                    history.refresh(model)
-                    history_seconds = time.perf_counter() - history_start
+                    if not memory_pressure('after_update'):
+                        history_start = time.perf_counter()
+                        history.refresh(model)
+                        history_seconds = time.perf_counter() - history_start
                     report['engineering_gate']['full_updates'] += 1
                     report['phases'][phase_index]['full_updates'] += 1
                 else:
                     report['discarded_rollouts'].append(dict(cycle=cycle,
                         stored_decisions=int(model.rollout_buffer.pos), lanes=view.num_envs,
-                        reason='quota or STOP; all completed matches charged'))
+                        reason=report.get('stop_reason', 'quota or STOP')))
                     if model._n_updates != updates:raise RuntimeError('Partial rollout updated PPO')
                 pids = [p.pid for p in batch.processes.values()]
-                if psutil.virtual_memory().available < 2*2**30:
-                    raise RuntimeError('Native runtime memory reserve fell below2GiB')
                 if len(set(pids)) != view.num_envs:
                     raise RuntimeError('Native process count differs from actual rollout lanes')
                 report['cycles'].append(dict(cycle=cycle, games=report['cumulative_completed'], phase=phase_index,
@@ -463,6 +500,15 @@ def run(args):
                 for relative, digest in pins.items():
                     if (cycle == 0 or report['cumulative_completed']-saved_count >= 4) and sha(ROOT/relative) != digest:
                         raise RuntimeError('Pinned source changed: '+relative)
+                if memory_pressure('rollout_boundary'):
+                    phase_done = world.counts == world.quotas
+                    if phase_done:
+                        report['phases'][phase_index]['status'] = 'COMPLETE'
+                    if phase_done and phase_index == len(plans)-1:
+                        report['status'] = 'PASS_PILOT' if args.mode == 'pilot' else 'PASS_TRAINING'
+                    else:
+                        report['status'] = 'STOPPED'
+                    break
                 if raw.retire:
                     phase_done = world.counts == world.quotas
                     if phase_done:
@@ -509,6 +555,9 @@ def run(args):
                 raise RuntimeError('LfO update count does not match complete PPO rollouts')
             if args.mode == 'pilot' and report['engineering_gate']['same_pid_resets'] < 4:
                 raise RuntimeError('Pilot did not prove a subsequent same-PID match in every lane')
+        if report.get('stop_reason') == 'memory_pressure':
+            record_unfinished_matches()
+            batch.close()
         publish('final_fresh_match_resume_only')
     except BaseException:
         report['status'] = 'FAILED'
@@ -516,9 +565,8 @@ def run(args):
         raise
     finally:
         sync()
-        if world:
-            report['unfinished_matches'] = [dict(slot=s, frame=world.episodes[s].frame,
-                context=world.context.get(s)) for s in batch.processes if not world.episodes[s].ended]
+        if world and 'unfinished_matches' not in report:
+            record_unfinished_matches()
         try:
             if batch:batch.close()
             report['native_closed'] = not batch or not batch.processes
@@ -546,8 +594,8 @@ def parser():
     p.add_argument('--bridge-sha', required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--prepared-game', type=Path)
-    p.add_argument('--resume-stopped-trial', type=Path,
-                   help='Verified STOPPED phase-zero trial report; completed matches count toward 100.')
+    p.add_argument('--resume-report', '--resume-stopped-trial', type=Path,
+                   help='Verified stopped or low-memory report; checkpointed matches count toward the existing budget.')
     p.add_argument('--compact-observations', action='store_true',
                    help='Use the verified cards-enabled compact Bridge on Clear Marisa mirrors.')
     p.add_argument('--config', type=Path, default=DEFAULT_ENV)

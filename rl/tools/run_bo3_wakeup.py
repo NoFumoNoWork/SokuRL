@@ -14,6 +14,9 @@ from uuid import UUID
 ROOT = Path(__file__).resolve().parents[2]
 TRIAL_DONE = ('100轮试跑已结束，检查更新效果，如果合适则启动800轮运行，更新效果包含是否权重变化数量级是否正常，'
               '状态读写是否正常等关键信息，并写入每200轮唤醒一次，如果报错退出也要唤醒')
+RECOVER = ('保留报告和 stderr，查明并修复可恢复故障。核验最近有效 checkpoint 的模型、优化器、随机状态和场次账本后，'
+           '自动续跑原计划的剩余场次，并核实进程和训练更新。资源暂不足时等待恢复再续跑。'
+           '只有确实无法安全恢复时才报告阻塞。')
 
 
 def read_report(output):
@@ -44,9 +47,11 @@ def exit_event(report, target, returncode):
             and report.get('finished') and checkpoint_at(report, target)):
         return 'complete', TRIAL_DONE if target == 100 else f'{target}轮 BO3 运行已结束，请检查最终更新效果和 checkpoint。'
     if returncode == 0 and status == 'STOPPED':
+        if report.get('stop_reason') == 'memory_pressure':
+            return 'memory-pressure', f'BO3 训练因可用内存不足暂停，完成 {count}/{target} 场。{RECOVER}'
         return 'stopped', f'BO3 训练已停止，完成 {count}/{target} 场。请核对停止原因和最后可恢复节点。'
     return 'failed', (f'BO3 训练异常退出或结束校验未通过，状态 {status}，退出码 {returncode}，完成 {count}/{target} 场。'
-                      '请检查报告和 stderr，保留故障证据并核对最后有效 checkpoint。')
+                      f'{RECOVER}')
 
 
 def main():
@@ -99,7 +104,7 @@ def main():
         try:
             process = subprocess.Popen(cmd, cwd=ROOT, stdout=stdout, stderr=stderr)
         except OSError as error:
-            wake('failed', f'BO3 训练未能启动。请检查启动器记录 {side}。错误类型 {type(error).__name__}。')
+            wake('failed', f'BO3 训练未能启动。请检查启动器记录 {side}。错误类型 {type(error).__name__}。{RECOVER}')
             raise
         print(f'Learner PID {process.pid}; report {output / "report.json"}', flush=True)
         milestones = list(range(200, args.max_round, 200))
@@ -113,6 +118,8 @@ def main():
                          f'请检查 PPO/LfO 更新、状态读写和各小局统计。报告 {output / "report.json"}。')
             time.sleep(2)
         event, message = exit_event(read_report(output), args.max_round, process.returncode)
+        if event in ('failed', 'memory-pressure'):
+            message += f' 报告 {output / "report.json"}。'
         wake(event, message)
         return process.returncode or (1 if event == 'failed' else 0)
 
