@@ -39,13 +39,20 @@ def checkpoint_at(report, count):
     return None
 
 
+def ready_milestones(report, target, notified):
+    resumed_at = report.get('resume', {}).get('completed', 0)
+    completed = report.get('cumulative_completed', 0)
+    return [count for count in range(200, target, 200)
+            if resumed_at < count <= completed and count not in notified and checkpoint_at(report, count)]
+
+
 def exit_event(report, target, returncode):
     count = report.get('cumulative_completed', 0)
     status = report.get('status', 'NO_REPORT')
     if (returncode == 0 and status == 'PASS_TRAINING' and count == target
             and report.get('native_closed') is True and report.get('dll_restored') is True
             and report.get('finished') and checkpoint_at(report, target)):
-        return 'complete', TRIAL_DONE if target == 100 else f'{target}轮 BO3 运行已结束，请检查最终更新效果和 checkpoint。'
+        return 'complete', TRIAL_DONE if target == 100 else f'BO3 已完成 {target}/{target} 场，请检查最终更新效果和 checkpoint。'
     if returncode == 0 and status == 'STOPPED':
         if report.get('stop_reason') == 'memory_pressure':
             return 'memory-pressure', f'BO3 训练因可用内存不足暂停，完成 {count}/{target} 场。{RECOVER}'
@@ -107,18 +114,22 @@ def main():
             wake('failed', f'BO3 训练未能启动。请检查启动器记录 {side}。错误类型 {type(error).__name__}。{RECOVER}')
             raise
         print(f'Learner PID {process.pid}; report {output / "report.json"}', flush=True)
-        milestones = list(range(200, args.max_round, 200))
+        notified = set()
+
+        def wake_milestones(report):
+            for count in ready_milestones(report, args.max_round, notified):
+                wake(f'match-{count}', f'BO3 训练已到 {count}/{args.max_round} 场，阶段 checkpoint 已保存。'
+                     '请检查 PPO/LfO 权重变化、Critic、状态读写、符卡命中与削血，以及超时对局。'
+                     f'报告 {output / "report.json"}。')
+                notified.add(count)
+
         while process.poll() is None:
-            report = read_report(output)
-            if milestones and report.get('cumulative_completed', 0) >= milestones[0]:
-                count = milestones[0]
-                if checkpoint_at(report, count):
-                    milestones.pop(0)
-                    wake(f'match-{count}', f'BO3 训练已到 {count}/{args.max_round} 场，阶段 checkpoint 已保存。'
-                         f'请检查 PPO/LfO 更新、状态读写和各小局统计。报告 {output / "report.json"}。')
+            wake_milestones(read_report(output))
             time.sleep(2)
-        event, message = exit_event(read_report(output), args.max_round, process.returncode)
-        if event in ('failed', 'memory-pressure'):
+        final_report = read_report(output)
+        wake_milestones(final_report)
+        event, message = exit_event(final_report, args.max_round, process.returncode)
+        if event in ('failed', 'memory-pressure') or (event == 'complete' and args.max_round != 100):
             message += f' 报告 {output / "report.json"}。'
         wake(event, message)
         return process.returncode or (1 if event == 'failed' else 0)

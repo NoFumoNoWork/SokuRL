@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from run_bo3_wakeup import TRIAL_DONE, checkpoint_at, exit_event
+from run_bo3_wakeup import TRIAL_DONE, checkpoint_at, exit_event, ready_milestones
 from train_bo3_cards import LEGACY_LOW_MEMORY_ERROR, SCHEMA, phase_plan, resume_prefix
 
 
@@ -35,6 +35,28 @@ def test_memory_pause_wakes_for_recovery():
     event, text = exit_event(report, 100, 0)
     assert event == 'memory-pressure'
     assert '17/100' in text and '自动续跑' in text
+
+
+def test_milestones_use_checkpointed_progress_after_resume_and_at_exit(tmp_path):
+    receipts = []
+    for count in (200, 400, 600, 800):
+        model = tmp_path/f'{count}.zip'
+        payload = str(count).encode()
+        model.write_bytes(payload)
+        receipts.append(dict(path=str(model), sha256=hashlib.sha256(payload).hexdigest(),
+                             completed_games=count))
+    report = dict(cumulative_completed=399, checkpoints=receipts[:1])
+    assert ready_milestones(report, 800, set()) == [200]
+    assert ready_milestones(report, 800, {200}) == []
+    report.update(resume=dict(completed=250), cumulative_completed=600, checkpoints=receipts[1:3])
+    assert ready_milestones(report, 800, set()) == [400, 600]
+    (tmp_path/'400.zip').write_bytes(b'corrupt')
+    assert ready_milestones(report, 800, set()) == [600]
+    report.update(status='PASS_TRAINING', cumulative_completed=800, finished=123,
+                  native_closed=True, dll_restored=True, checkpoints=receipts)
+    assert ready_milestones(report, 800, {600}) == []
+    event, text = exit_event(report, 800, 0)
+    assert event == 'complete' and '800/800' in text
 
 
 @pytest.mark.parametrize('count,phase,counts', [(16, 0, [4, 4, 4, 4]), (25, 1, [0, 0, 0, 0])])
