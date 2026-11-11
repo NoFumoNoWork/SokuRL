@@ -24,6 +24,7 @@ enum class CommandType : std::uint32_t {
     ResetEpisode = 11, SetFixedWeather = 12, ConfigureTrace = 13,
     FastReset = 14,
     SaveBranchCheckpoint = 15,
+    ForfeitRound = 16, // Opt-in BO3 only; argument is the losing seat.
 };
 
 enum class ResultCode : std::uint32_t {

@@ -93,6 +93,8 @@ bool g_reconstructing = false;
 bool g_battleActive = false;
 // Opt-in local human-play session. Default training/ABI12 behavior is unchanged.
 bool g_humanMatch = false;
+// Opt-in automated full-match lifecycle; leaves human menus and training defaults unchanged.
+bool g_trainingMatch = false;
 bool g_humanFinished = false;
 std::uint32_t g_humanAiSeat = 0;
 std::uint32_t g_humanSelectPulse = 0;
@@ -252,7 +254,7 @@ void store32(volatile std::uint32_t *target, std::uint32_t value)
 
 bool createHumanMapping()
 {
-    if (!g_humanMatch) return true;
+    if (!g_humanMatch && !g_trainingMatch) return true;
     wchar_t name[96]{};
     swprintf_s(name, L"Local\\SokuRLHumanMatch_%lu", GetCurrentProcessId());
     g_humanMappingHandle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
@@ -1113,6 +1115,35 @@ void consumeCommand(bool gameplay)
         g_stepsRemaining = 1;
         store32(&g_control->inputFramesRemaining, 1);
         publishResult(SokuRLBridge::ResultCode::Accepted);
+    } else if (type == SokuRLBridge::CommandType::ForfeitRound && g_trainingMatch &&
+        g_paused && !g_stepsRemaining && argument < 2 && !g_humanFinished) {
+        auto &manager = SokuLib::getBattleMgr();
+        auto &loser = argument == 0 ? manager.leftCharacterManager : manager.rightCharacterManager;
+        // TH123 1.10a: original lethal path 47B133/47B141 calls this slot
+        // with the losing character. SokuLib's no-argument +2C declaration
+        // is not its real ABI: 481AA0 takes one argument and returns with ret4.
+        using MarkDefeated = void (__thiscall *)(SokuLib::BattleManager *, SokuLib::CharacterManager *);
+        const auto helper = (*reinterpret_cast<void ***>(&manager))[0x2C / sizeof(void *)];
+        if (helper != reinterpret_cast<void *>(0x481AA0) ||
+            manager.leftCharacterManager.objectBase.hp <= 0 ||
+            manager.rightCharacterManager.objectBase.hp <= 0 ||
+            manager.leftCharacterManager.score >= 2 || manager.rightCharacterManager.score >= 2) {
+            publishResult(SokuRLBridge::ResultCode::InvalidCommand);
+        } else {
+            loser.objectBase.hp = 0;
+            reinterpret_cast<MarkDefeated>(helper)(&manager, &loser);
+            // The original 97->99->199 defeat animation marks round readiness.
+            // Marking defeat alone scores the round but leaves an idle loser
+            // unable to finish it. Use the original setter, not raw action/score writes.
+            using SetAction = void (__thiscall *)(SokuLib::CharacterManager *, unsigned short);
+            const auto setAction = (*reinterpret_cast<void ***>(&loser))[0x08 / sizeof(void *)];
+            reinterpret_cast<SetAction>(setAction)(&loser, SokuLib::ACTION_KNOCKED_DOWN);
+            clearControlledInput(SokuRLBridge::ResultCode::Released, false);
+            const auto patched = captureState(&manager, g_currentFrame);
+            publishLatest(patched);
+            pushRing(patched);
+            publishResult(SokuRLBridge::ResultCode::Complete);
+        }
     } else if (type == SokuRLBridge::CommandType::ApplySimpleState && g_paused &&
         !g_stepsRemaining && isValidSimplePlayerState(g_control->commandPatch.p1) &&
         isValidSimplePlayerState(g_control->commandPatch.p2)) {
@@ -1437,7 +1468,7 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
         g_paused && !g_stepsRemaining && !g_captureImages)
         captureBranchCheckpoint(false);
     consumeCommand(gameplay);
-    if (g_humanMatch && g_humanFinished) {
+    if ((g_humanMatch || g_trainingMatch) && g_humanFinished) {
         publishHumanState(3, manager);
         if (g_paused) {
             store32(&g_control->runState, static_cast<std::uint32_t>(SokuRLBridge::RunState::Paused));
@@ -1454,6 +1485,10 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
         return (manager->*g_originalBattleManagerProcess)();
     }
     if (!g_battleActive) {
+        if (g_trainingMatch) {
+            ++g_segmentId;
+            g_humanFinished = false;
+        }
         if (g_humanMatch) {
             ++g_segmentId;
             g_humanFinished = false;
@@ -1549,7 +1584,7 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
         if (result > 0 && result < 4)
             break;
     }
-    if (g_humanMatch) {
+    if (g_humanMatch || g_trainingMatch) {
         // Use the original engine's round score, never HP==0 as match completion.
         const bool decided = static_cast<unsigned char>(manager->leftCharacterManager.score) >= 2 ||
             static_cast<unsigned char>(manager->rightCharacterManager.score) >= 2;
@@ -1668,7 +1703,7 @@ int __fastcall titleOnProcess(SokuLib::Title *title)
 int __fastcall battleOnProcess(SokuLib::Battle *battle)
 {
     const auto result = (battle->*g_originalBattleProcess)();
-    if (g_humanMatch && g_humanFinished && g_paused) {
+    if ((g_humanMatch || g_trainingMatch) && g_humanFinished && g_paused) {
         if (g_captureStateOnly) SokuRLBridge::captureImage(g_currentFrame);
         return SokuLib::SCENE_BATTLE; // Retain the final capture until the host releases it.
     }
@@ -1731,7 +1766,7 @@ int __fastcall battleOnProcess(SokuLib::Battle *battle)
 int __fastcall battleOnRender(SokuLib::Battle *battle)
 {
     const auto result = (battle->*g_originalBattleRender)();
-    if (g_battleActive && g_control && isSupportedGameplay() && !(g_humanMatch && g_humanFinished)) {
+    if (g_battleActive && g_control && isSupportedGameplay() && !((g_humanMatch || g_trainingMatch) && g_humanFinished)) {
         SokuRLBridge::captureImage(g_currentFrame);
         g_renderPending = false;
     }
@@ -1893,6 +1928,8 @@ extern "C" __declspec(dllexport) bool Initialize(HMODULE, HMODULE)
         return false;
     g_compactFast = compactCapacity && environmentValue(L"SOKURL_COMPACT_FAST", 0) == 1;
     g_humanMatch = environmentValue(L"SOKURL_HUMAN_MATCH", 0) == 1;
+    g_trainingMatch = environmentValue(L"SOKURL_TRAINING_BO3", 0) == 1;
+    if (g_humanMatch && g_trainingMatch) return false;
     g_humanAiSeat = environmentValue(L"SOKURL_HUMAN_AI_SEAT", 0);
     if (g_humanMatch && g_humanAiSeat > 1) return false;
     if (!createMapping())

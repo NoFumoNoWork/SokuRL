@@ -1,0 +1,117 @@
+"""Synthetic facts only: no engine, IPC, games or training."""
+from copy import deepcopy
+
+import pytest
+from sokurl_platform.match_state import MatchState
+from soku_rl.rl.bo3_contract import BO3Accounting, BO3Config, ContinuityError, passive_opponent_contract
+
+
+def fact(frame=0, round=0, scores=(0,0), hp=(10000,10000), phase='battle', match=1):
+    return MatchState(match,round,frame,scores,hp,phase)
+
+
+@pytest.mark.parametrize('seat', [0,1])
+@pytest.mark.parametrize('hp', [(10000,1),(1,10000),(5000,5000)])
+def test_timeout_always_forfeits_student_and_never_fabricates_score(seat,hp):
+    book = BO3Accounting(seat); book.observe(fact())
+    step = book.observe(fact(7200,hp=hp))
+    assert step.request_forfeit and step.reason == 'timeout'
+    assert step.scores == (0,0) and step.round_winner is None and not step.terminated
+    assert not book.observe(fact(7200,hp=hp)).request_forfeit
+    forced = list(hp); forced[seat]=0
+    step = book.observe(fact(7201,hp=tuple(forced)),synthetic_hp_zero=True)
+    assert step.damage_dealt == step.damage_taken == 0
+    scores = [0,0]; scores[1-seat]=1
+    step = book.observe(fact(7202,scores=tuple(scores),hp=tuple(forced)),synthetic_hp_zero=True)
+    assert step.round_winner == 1-seat and not step.terminated
+    assert len(book.rounds)==1 and book.rounds[0]['reason']=='timeout'
+
+
+@pytest.mark.parametrize('when', [7199,7200])
+def test_student_ko_at_or_before_deadline_precedes_forfeit(when):
+    book=BO3Accounting(0);book.observe(fact())
+    step=book.observe(fact(when,hp=(10000,0)))
+    assert not step.request_forfeit and step.reason=='ko' and step.damage_dealt==10000
+    # Native score can arrive after the deadline; the KO was already observed.
+    step=book.observe(fact(7250,scores=(1,0),hp=(10000,0)))
+    assert step.round_winner==0 and not step.terminated
+
+
+def test_two_timeouts_finish_match_only_on_native_second_score():
+    book=BO3Accounting(0);book.observe(fact())
+    assert book.observe(fact(7200)).request_forfeit
+    book.observe(fact(7201,scores=(0,1),hp=(0,10000)),synthetic_hp_zero=True)
+    step=book.observe(fact(7400,round=1,scores=(0,1)))
+    assert step.events==('round_started',) and step.damage_taken==0
+    assert not book.observe(fact(14599,round=1,scores=(0,1))).request_forfeit
+    assert book.observe(fact(14600,round=1,scores=(0,1))).request_forfeit
+    step=book.observe(fact(14601,round=1,scores=(0,2),hp=(0,10000)),synthetic_hp_zero=True)
+    assert step.terminated and not step.truncated and step.match_winner==1
+    assert step.damage_dealt==step.damage_taken==0 and len(book.rounds)==2
+    duplicate=book.observe(fact(14601,round=1,scores=(0,2),hp=(0,10000)))
+    assert duplicate.terminated and not duplicate.events and len(book.rounds)==2
+
+
+def test_three_round_match_uses_native_continuity_and_refill_not_damage():
+    book=BO3Accounting(1);book.observe(fact())
+    book.observe(fact(100,hp=(0,7000)))
+    step=book.observe(fact(150,round=1,scores=(0,1)))
+    assert step.events==('round_finished','round_started') and step.damage_dealt==step.damage_taken==0
+    book.observe(fact(200,round=1,scores=(0,1),hp=(3000,0)))
+    book.observe(fact(250,round=2,scores=(1,1)))
+    book.observe(fact(300,round=2,scores=(1,1),hp=(0,6000)))
+    step=book.observe(fact(301,round=2,scores=(1,2),hp=(0,6000)))
+    assert step.match_winner==1 and step.terminated and len(book.rounds)==3
+
+
+@pytest.mark.parametrize('bad', [fact(1,match=2),fact(1,round=2),fact(1,scores=(1,1)),
+                                 fact(1,scores=(1,0)),fact(7201,hp=(10000,0))])
+def test_unproven_transition_or_late_ko_is_fault_without_mutation(bad):
+    book=BO3Accounting(0);book.observe(fact());before=deepcopy(book.__dict__)
+    with pytest.raises(ContinuityError):book.observe(bad)
+    assert book.__dict__==before
+
+
+def test_wrong_timeout_winner_does_not_commit_score():
+    book=BO3Accounting(0);book.observe(fact());book.observe(fact(7200))
+    with pytest.raises(ContinuityError,match='contradicts'):
+        book.observe(fact(7201,scores=(1,0),hp=(0,10000)),synthetic_hp_zero=True)
+    assert book.scores==(0,0) and not book.rounds
+
+
+def test_ipc_fault_is_truncation_not_loss_or_forfeit():
+    book=BO3Accounting(0);book.observe(fact());book.observe(fact(7000))
+    step=book.interrupt('IPC timeout, no native result available')
+    assert step.truncated and not step.terminated and not step.request_forfeit
+    assert step.match_winner is None and step.scores==(0,0) and not book.rounds
+    with pytest.raises(ContinuityError):book.observe(fact(7001))
+
+
+def test_leaving_battle_without_native_result_is_not_loss():
+    book=BO3Accounting(0);book.observe(fact())
+    step=book.observe(fact(20,phase='disconnected'))
+    assert step.truncated and step.scores==(0,0) and step.match_winner is None
+
+
+def test_double_ko_waits_for_native_single_winner_without_inventing_result():
+    book=BO3Accounting(0);book.observe(fact())
+    step=book.observe(fact(7200,hp=(0,0)))
+    assert step.reason=='double_ko' and not step.request_forfeit and not book.rounds
+    step=book.observe(fact(7201,scores=(0,1),hp=(0,0)))
+    assert step.round_winner==1 and not step.terminated
+
+
+def test_synthetic_zero_without_timeout_is_rejected():
+    book=BO3Accounting(0);book.observe(fact())
+    with pytest.raises(ContinuityError):book.observe(fact(5,hp=(0,10000)),synthetic_hp_zero=True)
+    assert book.scores==(0,0)
+
+
+def test_fresh_match_config_and_passive_contract():
+    assert BO3Config().round_limit_frames==7200
+    with pytest.raises(ValueError):BO3Config(wins_required=3)
+    with pytest.raises(ValueError):BO3Config(round_limit_frames=True)
+    with pytest.raises(ContinuityError):BO3Accounting(0).observe(fact(100))
+    contract=passive_opponent_contract()
+    assert contract['profile']=='evasive_keepaway' and not contract['attack_keys']
+    assert contract['student_seats']==[0,1] and contract['round_limit_frames']==7200

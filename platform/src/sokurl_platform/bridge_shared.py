@@ -71,6 +71,7 @@ COMMAND_SET_FIXED_WEATHER = 12
 COMMAND_CONFIGURE_TRACE = 13
 COMMAND_FAST_RESET = 14
 COMMAND_SAVE_BRANCH_CHECKPOINT = 15
+COMMAND_FORFEIT_ROUND = 16
 
 TRACE_EVENT_FUNCTION_CALL = 1
 TRACE_EVENT_FIELD_WRITE = 2
@@ -640,6 +641,16 @@ class BridgeClient:
         sequence = (block.commandSeq + 1) & 0xFFFFFFFF or 1
         block.commandSeq = sequence
         return sequence
+
+    def forfeit_round(self, seat):
+        """Request native round loss; requires the opt-in BO3 Bridge, paused.
+
+        Caller records this HP intervention separately from combat damage and
+        waits for the original engine's score confirmation. No reset is done.
+        """
+        if type(seat) is not int or seat not in (0, 1):
+            raise ValueError('Explicit losing seat 0 or 1 required')
+        return self._send(COMMAND_FORFEIT_ROUND, argument=seat)
 
     def reset_episode(self, seed):
         if type(seed) is not int or not 0 <= seed < 0xFFFFFFFF:

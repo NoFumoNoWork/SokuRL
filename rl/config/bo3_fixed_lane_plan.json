@@ -1,0 +1,19 @@
+{
+  "schema": "bo3_fixed_lane_plan_v1",
+  "initialization": null,
+  "max_native": 4,
+  "rules": {
+    "wins_required": 2,
+    "round_limit_frames": 7200,
+    "timeout": "student_round_forfeit",
+    "hp_lead_timeout_win": false,
+    "score_confirmation": "native_engine_only",
+    "budget_unit": "completed_bo3_matches"
+  },
+  "lanes": [
+    {"lane_id": "MarisaGod-P1", "opponent": "MarisaGod", "student_seat": 0, "matches": null},
+    {"lane_id": "MarisaGod-P2", "opponent": "MarisaGod", "student_seat": 1, "matches": null},
+    {"lane_id": "MarisaPassive-P1", "opponent": "MarisaPassive", "student_seat": 0, "matches": null},
+    {"lane_id": "MarisaPassive-P2", "opponent": "MarisaPassive", "student_seat": 1, "matches": null}
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "schema": "lfo_observation_candidate_v1",
+  "status": "offline preparation only; native adapters and long training not enabled",
+  "initialization": {
+    "selected": null,
+    "candidates": ["BC4200", "PPO1600"],
+    "selection_gate": "Matched frozen combat/passive, both seats, BO3 timeout-forfeit evidence; no convenience selection"
+  },
+  "dataset": {
+    "teacher_schema": "lfo_observations1541_v1",
+    "allowed_fields": ["schema", "observations", "frames", "episode_starts"],
+    "raw_observation_width": 1547,
+    "packed_observation_width": 1541,
+    "excluded_raw_slices": [[299, 303], [327, 329]],
+    "teacher_keys_intents_logits_true_commands": false,
+    "native_action_ids_and_factual_history": "retained observations; never mapped directly to command labels",
+    "truth_audit": "Separate store and post-hoc audit API only; never available to fit/inference/student APIs",
+    "self_labels": "Own executed command at t for transition t->t+1; explicitly invalid or absent commands excluded",
+    "split": "Whole episodes grouped by source/seed; disjoint self fit, self calibration, teacher imitation and frozen evaluation",
+    "max_rows_per_prototype_batch": 4096
+  },
+  "inverse": {
+    "actions": 63,
+    "past_decisions": 2,
+    "future_decisions": 3,
+    "actual_native_frame_offsets": true,
+    "hidden_width": 64,
+    "maximum_optimizer_steps": 200,
+    "self_supervised_cross_entropy": true,
+    "candidate_min_confidence": 0.8,
+    "candidate_min_margin": 0.2,
+    "threshold_status": "Uncalibrated candidates; calibrate on held-out self episodes, report coverage and per-command errors",
+    "ambiguous_rejected_incomplete_label": -1,
+    "fallback": null,
+    "limitations": "Self-to-teacher shift, delayed effects and observationally equivalent commands can defeat inverse inference"
+  },
+  "student": {
+    "causal_prefix_only": true,
+    "future_observations_as_policy_inputs": false,
+    "loss": "Cross entropy on accepted offline pseudo-labels only",
+    "l2_coefficient": 0.0,
+    "weight_decay": 0.0,
+    "old_grounding_enabled": false,
+    "native_adapter": "Not implemented: packed prefix must not silently replace existing pretrained1547 policy inputs"
+  },
+  "candidate_experiment": {
+    "training_enabled": false,
+    "native_games_authorized_by_this_config": 0,
+    "roles": ["MarisaGod", "YoumuGod", "CirnoGod", "MarisaPassive"],
+    "held_out_role": "ReimuGod",
+    "seats": [0, 1],
+    "match_format": "best_of_three",
+    "timeout": "student_round_forfeit",
+    "timeout_settlement": "Request native round loss regardless of HP lead; wait for native score confirmation; match ends only at two round wins",
+    "hp_lead_timeout_win": false,
+    "cards": "Separate approved card adapter required; this config does not add commands or native fields",
+    "controls": ["matched PPO without LfO", "LfO with accepted inverse labels; identical start/mix/budget"],
+    "acceptance": "Synthetic fit proves API/optimization plumbing only; require disjoint inverse calibration, coverage, passive retention and matched native evaluation before long training"
+  }
+}
