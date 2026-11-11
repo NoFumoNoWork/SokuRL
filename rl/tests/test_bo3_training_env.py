@@ -78,7 +78,7 @@ def test_retirement_preserves_unfinished_world_and_history():
 
 def test_pilot_budget_is_explicit_and_settings_unchanged():
     assert budget(SimpleNamespace(mode='pilot'))==(8,320)
-    with pytest.raises(ValueError, match='LfO is not wired'):
+    with pytest.raises(ValueError, match='calibrated LfO manifest'):
         budget(SimpleNamespace(mode='train'))
     assert budget(SimpleNamespace(mode='train', ppo_only_control=True))==(100,7200)
     assert SETTINGS['n_steps']==SETTINGS['batch_size']==256

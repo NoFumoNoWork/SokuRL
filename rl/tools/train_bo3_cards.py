@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ENV = Path('P:/SokuRL/runs/curriculum3100-3500-20261109/cirno100-second/environment.yaml')
 SETTINGS = dict(learning_rate=3e-5, n_steps=256, batch_size=256, n_epochs=4,
                gamma=1., gae_lambda=.99, ent_coef=.01, clip_range=.2)
+LFO_LEARNING_RATE = 1e-3
 SCHEMA = 'bo3_cards_ppo_v1'
 
 
@@ -34,8 +35,8 @@ def budget(args):
     if args.mode == 'pilot':
         return 8, 320
     if args.mode == 'train':
-        if not getattr(args, 'ppo_only_control', False):
-            raise ValueError('LfO is not wired into this runner. --mode train requires --ppo-only-control.')
+        if not (getattr(args, 'ppo_only_control', False) or getattr(args, 'lfo_manifest', None)):
+            raise ValueError('Specify a calibrated LfO manifest or explicitly select --ppo-only-control.')
         return 100, 7200
     raise ValueError('Explicit pilot/train mode required')
 
@@ -53,6 +54,15 @@ def effective_settings(model):
 
 def run(args):
     target, limit = budget(args)
+    lfo_manifest = getattr(args, 'lfo_manifest', None)
+    lfo_sha = getattr(args, 'lfo_sha', None)
+    if bool(lfo_manifest) != bool(lfo_sha) or (lfo_manifest and args.ppo_only_control):
+        raise ValueError('LfO manifest and SHA must be paired and cannot be used for a PPO-only control')
+    lfo_batch = None
+    if lfo_manifest:
+        from soku_rl.rl.bo3_lfo_dataset import load_lfo_dataset
+        from soku_rl.rl.bo3_lfo_update import update_card_actor
+        lfo_batch, lfo_evidence = load_lfo_dataset(lfo_manifest, lfo_sha, formal=args.mode == 'train')
     import torch
     import psutil
     from omegaconf import OmegaConf
@@ -89,7 +99,8 @@ def run(args):
         raise RuntimeError('Four-lane admission requires4GiB:2GiB estimate plus2GiB reserve')
     out.mkdir(parents=True)
     report = dict(schema=SCHEMA, status='PREPARING', mode=args.mode, pid=os.getpid(),
-        experiment='ppo_only_control' if args.mode == 'train' else 'ppo_engineering_pilot',
+        experiment=('observation_card_lfo' if lfo_batch else
+                    'ppo_only_control' if args.mode == 'train' else 'ppo_engineering_pilot'),
         process_created=psutil.Process().create_time(), started=time.time(), seed=args.seed,
         source_kind=args.source_kind, source_checkpoint=str(args.checkpoint.resolve()),
         source_sha256=args.checkpoint_sha, bridge=str(args.bridge.resolve()), bridge_sha256=args.bridge_sha,
@@ -101,6 +112,10 @@ def run(args):
         lfo=dict(status='disabled_pending_inverse_calibration', updates=0), bc_updates=0,
         cycles=[], checkpoints=[], discarded_rollouts=[], resets=[], lanes=[],
         dll_restored=None, engineering_gate=dict(full_updates=0, same_pid_resets=0))
+    if lfo_batch:
+        report['lfo'] = dict(status='active', updates=0, manifest=str(lfo_manifest.resolve()),
+                             manifest_sha256=lfo_sha, calibration=lfo_evidence,
+                             learning_rate=LFO_LEARNING_RATE, optimizer='stateless_card_head_sgd')
     atomic_json(out/'report.json', report)
     cfg = OmegaConf.to_container(OmegaConf.load(args.config), resolve=True)
     episode = EpisodeConfig.from_dict(cfg['episode'])
@@ -223,6 +238,8 @@ def run(args):
             if callable(actual):actual = actual(1.)
             if actual != value:raise ValueError('Unexpected PPO setting: '+key)
         report['initialization'] = receipt
+        if lfo_batch:
+            model.bo3_lfo_state = dict(manifest_sha256=lfo_sha, updates=0)
         report['initial_updates'] = model._n_updates
         report['initial_transitions'] = model.num_timesteps
         atomic_json(out/'initialization.json', receipt)
@@ -261,6 +278,7 @@ def run(args):
                 sync()
                 scalars = {k:float(v) for k,v in model.logger.name_to_value.items()
                            if k.startswith('train/') and isinstance(v,(float,int,np.number))}
+                lfo_metrics = None
                 if full:
                     if model._n_updates <= updates or parameter_hash(model.policy) == before:
                         raise RuntimeError('Full rollout did not update PPO')
@@ -268,6 +286,12 @@ def run(args):
                         raise RuntimeError('Nonfinite PPO metric')
                     if not all(torch.isfinite(p).all() for p in model.policy.parameters()):
                         raise RuntimeError('Nonfinite model parameter')
+                    if lfo_batch:
+                        lfo_metrics = update_card_actor(model.policy, lfo_batch, learning_rate=LFO_LEARNING_RATE)
+                        if lfo_metrics['after_nll'] >= lfo_metrics['before_nll']:
+                            raise RuntimeError('LfO did not improve its accepted card target NLL')
+                        report['lfo']['updates'] += 1
+                        model.bo3_lfo_state['updates'] = report['lfo']['updates']
                     history.refresh(model)
                     report['engineering_gate']['full_updates'] += 1
                 else:
@@ -284,7 +308,8 @@ def run(args):
                     transitions=model.num_timesteps, updates=model._n_updates, full_rollout=full,
                     rollout_shape=[model.n_steps,view.num_envs], native_pids=pids,
                     seconds=time.perf_counter()-start, cpu_seconds=time.process_time()-cpu,
-                    update_seconds=timing['seconds'], update_cpu_seconds=timing['cpu_seconds'], scalars=scalars))
+                    update_seconds=timing['seconds'], update_cpu_seconds=timing['cpu_seconds'],
+                    scalars=scalars, lfo=lfo_metrics))
                 report['fast_runtime'] = fast_counts
                 for relative, digest in pins.items():
                     if (cycle == 0 or len(world.games)-saved_count >= 4) and sha(ROOT/relative) != digest:
@@ -309,6 +334,8 @@ def run(args):
         if report['status'].startswith('PASS'):
             if world.counts != [target//4]*4 or not report['engineering_gate']['full_updates']:
                 raise RuntimeError('Exact BO3 budgets/full update gate failed')
+            if lfo_batch and report['lfo']['updates'] != report['engineering_gate']['full_updates']:
+                raise RuntimeError('LfO update count does not match complete PPO rollouts')
             if args.mode == 'pilot' and report['engineering_gate']['same_pid_resets'] < 4:
                 raise RuntimeError('Pilot did not prove a subsequent same-PID match in every lane')
         publish('final_fresh_match_resume_only')
@@ -352,6 +379,8 @@ def parser():
     p.add_argument('--mode', choices=('pilot','train'), default='pilot')
     p.add_argument('--ppo-only-control', action='store_true',
                    help='Explicitly select the no-LfO control for --mode train.')
+    p.add_argument('--lfo-manifest', type=Path, help='Reviewed observation-only LfO calibration manifest.')
+    p.add_argument('--lfo-sha', help='SHA256 of the LfO manifest.')
     p.add_argument('--seed', type=int, default=20261112)
     p.add_argument('--max-cycles', type=int, default=10000)
     return p
