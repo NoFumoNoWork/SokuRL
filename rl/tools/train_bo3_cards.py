@@ -33,6 +33,33 @@ def check(path, expected):
         raise ValueError('SHA256 mismatch: '+str(path))
 
 
+def memory_footprint(psutil, lane_processes, *, background=False):
+    def process_bytes(pid):
+        try:
+            info = psutil.Process(pid).memory_info()
+        except psutil.Error:
+            return dict(pid=pid, rss_bytes=None, private_bytes=None)
+        return dict(pid=pid, rss_bytes=info.rss, private_bytes=getattr(info, 'private', None))
+
+    learner = os.getpid()
+    snapshot = dict(learner=process_bytes(learner), games=[dict(slot=slot, **process_bytes(process.pid))
+                    for slot, process in sorted(lane_processes.items())])
+    if background:
+        owned = {learner, *(p.pid for p in lane_processes.values())}
+        groups = {}
+        for process in psutil.process_iter(['pid', 'name', 'memory_info']):
+            pid, name, info = (process.info[key] for key in ('pid', 'name', 'memory_info'))
+            if pid in owned or name is None or info is None:
+                continue
+            row = groups.setdefault(name, dict(name=name, processes=0, rss_bytes=0, private_bytes=0))
+            row['processes'] += 1
+            row['rss_bytes'] += info.rss
+            row['private_bytes'] += getattr(info, 'private', 0)
+        snapshot['largest_other_executables_by_rss'] = sorted(groups.values(),
+            key=lambda row: row['rss_bytes'], reverse=True)[:8]
+    return snapshot
+
+
 def budget(args):
     if args.mode == 'pilot':
         return (16 if getattr(args, 'serial_tasks', False) else 8), 320
@@ -305,15 +332,37 @@ def run(args):
             report['updates'] = model._n_updates
             report['transitions'] = model.num_timesteps
 
+    last_memory_sample = None
+
+    def record_memory(stage, available, *, pressure=False, force=False):
+        nonlocal last_memory_sample
+        now = time.monotonic()
+        if last_memory_sample is not None and not (pressure or force) and now-last_memory_sample < 60:
+            return
+        first_sample = last_memory_sample is None
+        last_memory_sample = now
+        sample = dict(time=time.time(), stage=stage, available_bytes=available,
+                      completed_games=report['cumulative_completed'])
+        sample.update(memory_footprint(psutil, batch.processes if batch else {},
+                                       background=first_sample or pressure))
+        if pressure:
+            report['memory']['stop_sample'] = sample
+        try:
+            with (out/'memory.jsonl').open('a', encoding='utf-8') as file:
+                file.write(json.dumps(sample) + '\n')
+        except OSError as error:
+            report['memory']['telemetry_write_error'] = str(error)
+
     def memory_pressure(stage):
         if report.get('stop_reason') == 'memory_pressure':
             return True
         available = psutil.virtual_memory().available
-        if available >= MIN_AVAILABLE_BYTES:
-            return False
-        report['memory'].update(available_at_stop_bytes=available, stage=stage)
-        report['stop_reason'] = 'memory_pressure'
-        return True
+        pressure = available < MIN_AVAILABLE_BYTES
+        if pressure:
+            report['memory'].update(available_at_stop_bytes=available, stage=stage)
+            report['stop_reason'] = 'memory_pressure'
+        record_memory(stage, available, pressure=pressure)
+        return pressure
 
     def record_unfinished_matches():
         report['unfinished_matches'] = [dict(slot=s, frame=world.episodes[s].frame,
@@ -376,6 +425,7 @@ def run(args):
 
     try:
         torch.set_num_threads(1)
+        record_memory('before_native_start', psutil.virtual_memory().available)
         for key in ('TEMP', 'TMP', 'TORCH_HOME', 'CUDA_CACHE_PATH', 'MPLCONFIGDIR'):
             folder = out/key; folder.mkdir(); env(key, folder)
         for key, value in dict(SOKURL_GAME_DIR=game, SOKURL_TRAINING_BO3='1', SOKURL_FRESH_RESET='1',
@@ -442,6 +492,7 @@ def run(args):
         audit = Audit()
         callbacks = CallbackList([history, NativeDurationCallback(), audit])
         publish('initialized_offline')
+        record_memory('before_first_rollout', psutil.virtual_memory().available, force=True)
         with fast_runtime() as fast_counts:
             report['status'] = 'TRAINING'
             for cycle in range(args.max_cycles):
