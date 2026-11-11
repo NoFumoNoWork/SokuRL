@@ -310,14 +310,14 @@ function roundPlot(games, key, n) {
     complete: means.filter(g => finite(g.value)).length};
 }
 
-function roundChart(games, key, n, title, {footer = ''} = {}) {
+function roundChart(games, key, n, title, {max, footer = ''} = {}) {
   const plot = roundPlot(games, key, n);
   if (!plot.hasValues) return null;
   const note = language === 'en'
     ? `Complete round measurements: ${plot.complete}/${games.length} matches. Each match has equal weight; missing rounds break the mean. ${footer}`
     : `完整回合记录 ${plot.complete}/${games.length} 场；每场等权，缺回合数据时均线断开。${footer}`;
   return chart(title, '已完成对局', plot.lines, '暂无数据',
-    {min: 0, roundGroups: plot.groups, footer: note});
+    {min: 0, max, roundGroups: plot.groups, footer: note});
 }
 
 function render() {
@@ -469,7 +469,7 @@ function render() {
   const recentWinLabel = language === "en"
     ? `Last ${winWindow} games · Win rate ${rate} (${sample}${partial ? `; ${knownResults.length} results available` : ""})`
     : `近${winWindow}场胜率 ${rate}（${sample}${partial ? `；现有${knownResults.length}场有效结果` : ""}）`;
-  if (!isBO3 || !roundChart(games, 'damage_dealt', n, language === 'en' ? 'Damage dealt per native round' : '每回合造成伤害', {footer: recentWinLabel})) {
+  if (!isBO3 || !roundChart(games, 'damage_dealt', n, language === 'en' ? 'Damage dealt per native round' : '每回合造成伤害', {max: 10000, footer: recentWinLabel})) {
     chart(isBO3 ? (language === 'en' ? 'Old BO3 data · full-match damage' : '旧 BO3 数据 · 整场累计伤害') : "实战造成伤害", "已完成对局", gameLines("dealt"), "暂无数据",
       {min: 0, max: isBO3 ? undefined : 10000, markerKind: "win", markerGames: new Map(games.filter(row => row.win === 1).map(row => [row.game, row.opponent])),
         footer: recentWinLabel + (isBO3 ? (language === 'en' ? ' · Round damage unavailable; no reconstruction.' : ' · 回合伤害未记录，不反推。') : '')});
@@ -484,7 +484,7 @@ function render() {
   if (isBO3) recentTimeoutLabel = language === 'en'
     ? `Matches with any timeout round: ${timeoutRate} (${timeoutCount}/${knownTimeouts.length}); native transitions included in duration`
     : `含超时回合的比赛：${timeoutRate}（${timeoutCount}/${knownTimeouts.length}）；时长包含原生回合过渡`;
-  if (!isBO3 || !roundChart(games, 'duration_frames', n, language === 'en' ? 'Native round duration (frames)' : '每回合时长（原生帧 F）')) {
+  if (!isBO3 || !roundChart(games, 'duration_frames', n, language === 'en' ? 'Native round duration (frames)' : '每回合时长（原生帧 F）', {max: 7200})) {
     chart(isBO3 ? (language === 'en' ? 'Old BO3 data · full-match duration' : '旧 BO3 数据 · 整场时长（原生帧 F）') : "每局持续时间（游戏帧 F）", "已完成对局", gameLines("frames"), "暂无数据",
       {min: 0, max: isBO3 ? undefined : 7200, markerKind: isBO3 ? "round_timeout" : "timeout", timeoutMargins: isBO3 ? new Map() : new Map(games.filter(row => row.timeout).map(row => [row.game, row.timeout_margin])), markerGames: new Map(games.filter(row => row.timeout).map(row => [row.game, row.opponent])),
         footer: recentTimeoutLabel + (isBO3 ? (language === 'en' ? ' · Round duration unavailable; no frame subtraction.' : ' · 回合时长未记录，不按结算帧相减。') : ''), footerClass: "timeout-rate"});
