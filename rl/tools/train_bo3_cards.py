@@ -33,12 +33,81 @@ def check(path, expected):
 
 def budget(args):
     if args.mode == 'pilot':
-        return 8, 320
+        return (16 if getattr(args, 'serial_tasks', False) else 8), 320
     if args.mode == 'train':
         if not (getattr(args, 'ppo_only_control', False) or getattr(args, 'lfo_manifest', None)):
             raise ValueError('Specify a calibrated LfO manifest or explicitly select --ppo-only-control.')
-        return 100, 7200
+        target = getattr(args, 'max_round', 100)
+        if target not in (100, 800):
+            raise ValueError('max-round must be100 or800 complete BO3 matches')
+        return target, 7200
     raise ValueError('Explicit pilot/train mode required')
+
+
+def phase_plan(target, *, serial, pilot=False):
+    """Exact completed-match quotas. Extras balance both role/seats and slots."""
+    from soku_rl.rl.bo3_training_env import LANES
+    if not serial:
+        return [dict(index=0, role='mixed', lanes=LANES, quotas=[target//4]*4, target=target)]
+    size = 8 if pilot else min(target//4, 400)
+    if size < 4:
+        raise ValueError('A serial phase must start four nonempty lanes')
+    result, remaining, extra_cursor = [], target, 0
+    extra_order = (0, 2, 1, 3)
+    while remaining:
+        count = min(size, remaining)
+        quotas = [count//4]*4
+        for _ in range(count % 4):
+            quotas[extra_order[extra_cursor % 4]] += 1
+            extra_cursor += 1
+        role = ('MarisaGod', 'MarisaPassive')[len(result) % 2]
+        result.append(dict(index=len(result), role=role, target=count, quotas=quotas,
+                           lanes=tuple((role, seat) for seat in (0,1,0,1))))
+        remaining -= count
+    return result
+
+
+def rebind_rollout(model, view, history, *, retained=None):
+    """Change only live sampling state; retain the very same policy and Adam."""
+    import torch
+    from sb3_contrib.common.recurrent.type_aliases import RNNStates
+    from audit_bo3_lfo_update import state_sha
+    before = dict(policy=state_sha(model.policy.state_dict()),
+                  adam=state_sha(model.policy.optimizer.state_dict()),
+                  transitions=model.num_timesteps, updates=model._n_updates)
+    policy, optimizer = model.policy, model.policy.optimizer
+    model.n_envs = view.num_envs
+    model.set_env(view, force_reset=True)
+    model.rollout_buffer = type(model.rollout_buffer)(model.n_steps, model.observation_space,
+        model.action_space, (model.n_steps,1,view.num_envs,256), model.device,
+        gamma=model.gamma, gae_lambda=model.gae_lambda, n_envs=view.num_envs)
+    zero = tuple(torch.zeros(1,view.num_envs,256,device=model.device) for _ in range(2))
+    model._last_lstm_states = RNNStates(zero, tuple(x.clone() for x in zero))
+    if retained is None:
+        model._last_obs = None
+        model._last_episode_starts = np.ones(view.num_envs, bool)
+        history.histories = [[] for _ in range(view.num_envs)]
+    else:
+        model._last_obs, model._last_episode_starts = retained
+        history.refresh(model)
+    after = dict(policy=state_sha(model.policy.state_dict()),
+                 adam=state_sha(model.policy.optimizer.state_dict()),
+                 transitions=model.num_timesteps, updates=model._n_updates)
+    if before != after or model.policy is not policy or model.policy.optimizer is not optimizer:
+        raise RuntimeError('Environment transition changed policy/Adam/counters')
+    return dict(**after, same_policy_object=True, same_optimizer_object=True,
+                state_exact=True, lanes=view.num_envs, fresh_matches=retained is None)
+
+
+def initialize_lfo_state(model, manifest_sha):
+    old = getattr(model, 'bo3_lfo_state', None)
+    if old and old.get('manifest_sha256') != manifest_sha:
+        raise ValueError('Continuation LfO manifest identity differs from checkpoint')
+    initial = old.get('updates', 0) if old else 0
+    if type(initial) is not int or initial < 0:
+        raise ValueError('Invalid saved LfO update counter')
+    model.bo3_lfo_state = dict(old or {}, manifest_sha256=manifest_sha, updates=initial)
+    return initial
 
 
 def effective_settings(model):
@@ -54,6 +123,9 @@ def effective_settings(model):
 
 def run(args):
     target, limit = budget(args)
+    serial = getattr(args, 'serial_tasks', False)
+    plans = phase_plan(target, serial=serial, pilot=args.mode == 'pilot')
+    phase_index = 0
     lfo_manifest = getattr(args, 'lfo_manifest', None)
     lfo_sha = getattr(args, 'lfo_sha', None)
     if bool(lfo_manifest) != bool(lfo_sha) or (lfo_manifest and args.ppo_only_control):
@@ -86,6 +158,7 @@ def run(args):
     from soku_rl.rl.ppo import parameter_hash
     from train_grounded_ppo import save_verified, measure_update, rng_state, preserve_rng
     from train_factual_history_bc import pin_sources
+    from audit_bo3_lfo_update import state_sha  # Pin the exact transition verifier before learning.
 
     out = args.output.resolve()
     game = args.prepared_game.resolve() if args.prepared_game else out/'game'
@@ -112,6 +185,8 @@ def run(args):
         lfo=dict(status='disabled_pending_inverse_calibration', updates=0), bc_updates=0,
         cycles=[], checkpoints=[], discarded_rollouts=[], resets=[], lanes=[],
         dll_restored=None, engineering_gate=dict(full_updates=0, same_pid_resets=0))
+    report.update(serial_tasks=serial, max_round=target, phases=[dict(p, status='PENDING',
+        completed=0, full_updates=0) for p in plans], phase_index=0, optimizer_transitions=[])
     if lfo_batch:
         report['lfo'] = dict(status='active', updates=0, manifest=str(lfo_manifest.resolve()),
                              manifest_sha256=lfo_sha, calibration=lfo_evidence,
@@ -136,6 +211,8 @@ def run(args):
     pins = {}
     card_books = {}
     saved_count = -1
+    completed_games, previous_resets, previous_forfeits = [], [], []
+    completed_counts = [0]*4
 
     def env(key, value):
         old_env.setdefault(key, os.environ.get(key))
@@ -146,14 +223,16 @@ def run(args):
 
     def sync():
         if world is not None:
-            report['training_games'] = world.games
-            report['cumulative_completed'] = len(world.games)
-            report['lane_completed'] = list(world.counts)
-            report['resets'] = world.resets
-            report['forfeits'] = batch.forfeits
-            report['engineering_gate']['same_pid_resets'] = sum(r['same_pid'] is True for r in world.resets)
-            report['lanes'] = [dict(slot=s, role=LANES[s][0], learner_seat=LANES[s][1],
-                current=1, character=1, profile=LANES[s][0], completed=world.counts[s],
+            report['training_games'] = completed_games + world.games
+            report['cumulative_completed'] = len(report['training_games'])
+            report['lane_completed'] = [a+b for a,b in zip(completed_counts,world.counts)]
+            report['resets'] = previous_resets + world.resets
+            report['forfeits'] = previous_forfeits + [dict(x, phase=phase_index) for x in batch.forfeits]
+            report['phases'][phase_index]['completed'] = len(world.games)
+            report['engineering_gate']['same_pid_resets'] = sum(r['same_pid'] is True for r in report['resets'])
+            report['lanes'] = [dict(slot=s, role=world.lanes[s][0], learner_seat=world.lanes[s][1],
+                current=1, character=1, profile=world.lanes[s][0], completed=world.counts[s],
+                quota=world.quotas[s], phase=phase_index,
                 pid=batch.processes[s].pid if s in batch.processes else None) for s in range(4)]
         if model is not None:
             report['effective_settings'] = effective_settings(model)
@@ -180,18 +259,35 @@ def run(args):
             native_resume='fresh matches only; live states and partial buffer not checkpointed')
         atomic_json(folder/'receipt.json', receipt)
         report['checkpoints'].append(receipt)
-        saved_count = len(world.games)
+        saved_count = len(report['training_games'])
         atomic_json(out/'report.json', report)
         return final
 
     def frame_hook(slot, native, timestep, step):
         if int(native.frameId) == 0:
-            card_books[slot] = CardUseAccounting(LANES[slot][1], int(native.segmentId))
+            card_books[slot] = CardUseAccounting(world.lanes[slot][1], int(native.segmentId))
         data = timestep.diagnostics
         card_books[slot].observe(int(native.frameId), data['shared_native_context'][0].players,
             events=data.get('native_combat_events'), complete='native_combat_events' in data)
         if world is not None:
             world.card_counts[slot] = card_books[slot].summary()
+
+    def make_phase():
+        nonlocal batch, world, raw, base, view
+        plan = plans[phase_index]
+        batch = native_batch(limit, frame_hook=frame_hook, lanes=plan['lanes'])
+        batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, 'clear'
+        batch.configure_observation(episode.backend_observation())
+        world = BO3World(batch, episode, interface, dict(
+            MarisaGod=OriginalGodPolicy(scripts,'01_marisa_main.ai'),
+            MarisaPassive=PassiveOpponent('evasive_keepaway')), args.seed, plan['quotas'],
+            lanes=plan['lanes'], phase=phase_index, game_offset=len(completed_games))
+        raw = BO3Vec(world)
+        base = Action65View(raw, interface, scripts)
+        view = FactualHistoryView(base)
+        card_books.clear()
+        report['phase_index'] = phase_index
+        report['phases'][phase_index]['status'] = 'ACTIVE'
 
     try:
         torch.set_num_threads(1)
@@ -215,17 +311,7 @@ def run(args):
         else:
             private_game(ROOT/'rl/runs/post-reboot-startup-20261101/game', game, bridge=args.bridge)
         configure_game(str(game))
-        batch = native_batch(limit, frame_hook=frame_hook)
-        batch.fresh_reset = True  # Both-seat cards-enabled BO3 reset accepted by main.
-        batch.cards_disabled = False
-        batch.fixed_weather = 'clear'
-        batch.configure_observation(episode.backend_observation())
-        world = BO3World(batch, episode, interface, dict(
-            MarisaGod=OriginalGodPolicy(scripts,'01_marisa_main.ai'),
-            MarisaPassive=PassiveOpponent('evasive_keepaway')), args.seed, target//4)
-        raw = BO3Vec(world)
-        base = Action65View(raw, interface, scripts)
-        view = FactualHistoryView(base)
+        make_phase()
         if args.source_kind == 'card65':
             model = CardFactualPPO.load(args.checkpoint, env=view, device='cpu')
             receipt = dict(source=str(args.checkpoint), source_sha256=args.checkpoint_sha,
@@ -239,7 +325,8 @@ def run(args):
             if actual != value:raise ValueError('Unexpected PPO setting: '+key)
         report['initialization'] = receipt
         if lfo_batch:
-            model.bo3_lfo_state = dict(manifest_sha256=lfo_sha, updates=0)
+            initial_lfo_updates = initialize_lfo_state(model, lfo_sha)
+            report['lfo'].update(initial_updates=initial_lfo_updates, cumulative_updates=initial_lfo_updates)
         report['initial_updates'] = model._n_updates
         report['initial_transitions'] = model.num_timesteps
         atomic_json(out/'initialization.json', receipt)
@@ -291,9 +378,11 @@ def run(args):
                         if lfo_metrics['after_nll'] >= lfo_metrics['before_nll']:
                             raise RuntimeError('LfO did not improve its accepted card target NLL')
                         report['lfo']['updates'] += 1
-                        model.bo3_lfo_state['updates'] = report['lfo']['updates']
+                        report['lfo']['cumulative_updates'] = initial_lfo_updates + report['lfo']['updates']
+                        model.bo3_lfo_state['updates'] = report['lfo']['cumulative_updates']
                     history.refresh(model)
                     report['engineering_gate']['full_updates'] += 1
+                    report['phases'][phase_index]['full_updates'] += 1
                 else:
                     report['discarded_rollouts'].append(dict(cycle=cycle,
                         stored_decisions=int(model.rollout_buffer.pos), lanes=view.num_envs,
@@ -304,7 +393,7 @@ def run(args):
                     raise RuntimeError('Native runtime memory reserve fell below2GiB')
                 if len(set(pids)) != view.num_envs:
                     raise RuntimeError('Native process count differs from actual rollout lanes')
-                report['cycles'].append(dict(cycle=cycle, games=len(world.games),
+                report['cycles'].append(dict(cycle=cycle, games=report['cumulative_completed'], phase=phase_index,
                     transitions=model.num_timesteps, updates=model._n_updates, full_rollout=full,
                     rollout_shape=[model.n_steps,view.num_envs], native_pids=pids,
                     seconds=time.perf_counter()-start, cpu_seconds=time.process_time()-cpu,
@@ -312,28 +401,50 @@ def run(args):
                     scalars=scalars, lfo=lfo_metrics))
                 report['fast_runtime'] = fast_counts
                 for relative, digest in pins.items():
-                    if (cycle == 0 or len(world.games)-saved_count >= 4) and sha(ROOT/relative) != digest:
+                    if (cycle == 0 or report['cumulative_completed']-saved_count >= 4) and sha(ROOT/relative) != digest:
                         raise RuntimeError('Pinned source changed: '+relative)
                 if raw.retire:
-                    checkpoint = publish('quota_boundary_partial_buffer_discarded')
+                    phase_done = world.counts == world.quotas
+                    if phase_done:
+                        report['phases'][phase_index]['status'] = 'COMPLETE'
+                    checkpoint = publish('phase_boundary' if phase_done and serial else
+                                         'quota_boundary_partial_buffer_discarded')
                     retained = retire_lanes(view, history, model, audit.last_obs, audit.last_dones)
                     if retained is None:
-                        report['status'] = 'PASS_PILOT' if args.mode == 'pilot' else 'PASS_TRAINING'
-                        break
-                    with preserve_rng():
-                        model = CardFactualPPO.load(checkpoint, env=view, device='cpu')
-                    model._last_obs, model._last_episode_starts = retained
-                    model.set_logger(configure(str(out/f'scalars-{view.num_envs}'), ['csv']))
-                    history.refresh(model)
-                elif full and (len(world.games)-saved_count >= 4 or report['engineering_gate']['full_updates'] <= 2):
+                        if not phase_done:
+                            raise RuntimeError('All lanes retired before exact phase quota')
+                        if phase_index == len(plans)-1:
+                            report['status'] = 'PASS_PILOT' if args.mode == 'pilot' else 'PASS_TRAINING'
+                            break
+                        batch.close()
+                        completed_games.extend(world.games)
+                        previous_resets.extend(world.resets)
+                        previous_forfeits.extend(dict(x, phase=phase_index) for x in batch.forfeits)
+                        completed_counts = [a+b for a,b in zip(completed_counts,world.counts)]
+                        phase_index += 1
+                        make_phase()
+                        change = rebind_rollout(model, view, history)
+                    else:
+                        change = rebind_rollout(model, view, history, retained=retained)
+                    report['optimizer_transitions'].append(dict(change, phase=phase_index, cycle=cycle))
+                    model.set_logger(configure(str(out/f'scalars-phase{phase_index}-{view.num_envs}'), ['csv']))
+                    sync()
+                elif full and (report['cumulative_completed']-saved_count >= 4 or report['engineering_gate']['full_updates'] <= 2):
                     publish('full_update')
                 model.logger.dump(model.num_timesteps)
                 atomic_json(out/'report.json', report)
             else:
                 raise RuntimeError('Bounded rollout safety cap exhausted')
         if report['status'].startswith('PASS'):
-            if world.counts != [target//4]*4 or not report['engineering_gate']['full_updates']:
+            sync()
+            if (report['cumulative_completed'] != target or report['lane_completed'] != [target//4]*4
+                    or not report['engineering_gate']['full_updates']):
                 raise RuntimeError('Exact BO3 budgets/full update gate failed')
+            if serial and any(p['completed'] != p['target'] or p['status'] != 'COMPLETE'
+                              for p in report['phases']):
+                raise RuntimeError('Serial phase accounting differs from planned complete matches')
+            if serial and args.mode == 'pilot' and any(not p['full_updates'] for p in report['phases']):
+                raise RuntimeError('Serial pilot requires a full PPO rollout in every phase')
             if lfo_batch and report['lfo']['updates'] != report['engineering_gate']['full_updates']:
                 raise RuntimeError('LfO update count does not match complete PPO rollouts')
             if args.mode == 'pilot' and report['engineering_gate']['same_pid_resets'] < 4:
@@ -377,6 +488,10 @@ def parser():
     p.add_argument('--prepared-game', type=Path)
     p.add_argument('--config', type=Path, default=DEFAULT_ENV)
     p.add_argument('--mode', choices=('pilot','train'), default='pilot')
+    p.add_argument('--max-round', type=int, choices=(100,800), default=100,
+                   help='Additional COMPLETE BO3 matches in train mode (not small rounds).')
+    p.add_argument('--serial-tasks', action='store_true',
+                   help='Four homogeneous lanes; God/Passive phases. Pilot16/320F, two phases.')
     p.add_argument('--ppo-only-control', action='store_true',
                    help='Explicitly select the no-LfO control for --mode train.')
     p.add_argument('--lfo-manifest', type=Path, help='Reviewed observation-only LfO calibration manifest.')

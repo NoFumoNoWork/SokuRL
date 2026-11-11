@@ -88,7 +88,7 @@ const opponentStyles = new Map([
 ]);
 const unknownOpponent = ["未知对手", "Unknown opponent", "#aab6c8"];
 
-function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false, markerGames = new Map(), markerKind, timeoutMargins = new Map(), pointLabels = new Map(), footer, footerClass = ""} = {}) {
+function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false, markerGames = new Map(), markerKind, timeoutMargins = new Map(), pointLabels = new Map(), footer, footerClass = "", roundGroups = []} = {}) {
   const panel = document.createElement("article");
   panel.className = "chart-panel";
   const header = document.createElement("h2");
@@ -172,7 +172,7 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
   legend.className = "legend";
   panel.append(legend);
   const legendLabels = new Set();
-  lines.forEach(({label, legendLabel, points, dim = false, color: lineColor, raw = false}, index) => {
+  lines.forEach(({label, legendLabel, points, dim = false, color: lineColor, raw = false, range = false, noDots = false}, index) => {
     const color = lineColor ?? palette[index % palette.length];
     let path = "", move = true;
     for (const [x, y] of points) {
@@ -181,9 +181,9 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
       move = false;
     }
     if (!path) return;
-    mark("path", {d: path, fill: "none", stroke: color, "stroke-width": dim ? 1 : 2.5, opacity: dim ? .4 : 1});
+    if (!range) mark("path", {d: path, fill: "none", stroke: color, "stroke-width": dim ? 1 : 2.5, opacity: dim ? .4 : 1});
     for (const [x, y] of points) {
-      if (!finite(y)) continue;
+      if (!finite(y) || range || noDots) continue;
       const marker = raw && markerGames.has(x)
         ? opponentStyles.get(markerGames.get(x)) ?? unknownOpponent : null;
       let dot;
@@ -223,6 +223,45 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
       legendLabels.add(legendText);
     }
   });
+  for (const group of roundGroups) {
+    const valid = group.rounds.filter(r => finite(r.value));
+    if (!valid.length) continue;
+    const color = (opponentStyles.get(group.opponent) ?? unknownOpponent)[2];
+    const cx = xAt(group.game), ys = valid.map(r => yAt(r.value));
+    mark('line', {x1: cx, x2: cx, y1: Math.min(...ys), y2: Math.max(...ys),
+      stroke: color, 'stroke-width': 1, opacity: .65, 'data-round-range': group.game});
+    valid.forEach(r => {
+      const tied = valid.filter(other => other.value === r.value);
+      const x = cx + (tied.indexOf(r)-(tied.length-1)/2)*5, y = yAt(r.value), size = 4;
+      const kind = r.reason === 'timeout' ? r.timeout_marker ?? 'unknown' : r.won ? 'win' : 'loss';
+      let node;
+      const attrs = {stroke: color, 'stroke-width': 1.5, 'data-round-mark': r.round,
+        'data-match': group.game, 'data-round-kind': kind};
+      if (kind === 'win') node = mark('circle', {...attrs, cx: x, cy: y, r: 3.5, fill: color});
+      else if (kind === 'loss') node = mark('line', {...attrs, x1: x-3, x2: x+3, y1: y, y2: y});
+      else {
+        let shape;
+        if (kind === 'opponent_one_hp') shape = `M${x-size},${y-size}L${x+size},${y+size}M${x-size},${y+size}L${x+size},${y-size}`;
+        else if (kind === 'lead') shape = `M${x},${y-size}L${x+size},${y+size}L${x-size},${y+size}Z`;
+        else if (kind === 'deficit') shape = `M${x-size},${y-size}L${x+size},${y-size}L${x},${y+size}Z`;
+        else shape = `M${x},${y-size}L${x+size},${y}L${x},${y+size}L${x-size},${y}Z`;
+        node = mark('path', {...attrs, d: shape, fill: ['unknown','opponent_one_hp'].includes(kind) ? 'none' : color});
+      }
+      const tip = document.createElementNS(svg.namespaceURI, 'title');
+      const result = r.won ? (language === 'en' ? 'win' : '胜') : (language === 'en' ? 'loss' : '负');
+      tip.textContent = language === 'en'
+        ? `Match ${group.game} · round ${r.round} · ${result} · ${r.reason} · ${format(r.value, 6)} · score ${r.scores.join(':')} · settlement HP student/opponent ${format(r.student_hp)}/${format(r.opponent_hp)}`
+        : `第${group.game}场 · 第${r.round}回合 · ${result} · ${r.reason} · ${format(r.value, 6)} · 比分 ${r.scores.join(':')} · 结算前 HP 学生/对手 ${format(r.student_hp)}/${format(r.opponent_hp)}`;
+      node.append(tip);
+    });
+  }
+  if (roundGroups.length) {
+    const meaning = document.createElement('span');
+    meaning.textContent = language === 'en'
+      ? '│ Round range · ● Win · − Loss · ▲ HP lead timeout · ▼ Deficit · ◆ Tie · ◇ HP missing · × Opponent at1HP, student ahead on timeout'
+      : '│ 回合范围 · ● 胜 · − 负 · ▲ 优势超时 · ▼ 劣势超时 · ◆ 平血 · ◇ HP缺失 · × 对手剩1HP且优势超时';
+    legend.append(meaning);
+  }
   if (markerKind) {
     if (markerKind === "timeout") {
       const meaning = document.createElement("span");
@@ -252,9 +291,43 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
   return panel;
 }
 
+function roundPlot(games, key, n) {
+  const groups = games.map(g => ({game: g.game, opponent: g.opponent,
+    rounds: (g.bo3?.rounds ?? []).map(r => ({...r, value: r[key]}))}));
+  const means = groups.map(g => ({game: g.game, opponent: g.opponent,
+    value: g.rounds.length >= 2 && g.rounds.every(r => finite(r.value))
+      ? g.rounds.reduce((sum, r) => sum+r.value, 0)/g.rounds.length : null}));
+  const rawLabel = language === 'en' ? 'Native round values' : '原生回合值';
+  const meanLabel = language === 'en' ? `${n}-match mean of round means` : `${n}场回合均值的滑动平均`;
+  const lines = [...new Set(games.map(g => g.opponent))].flatMap(opponent => {
+    const color = (opponentStyles.get(opponent) ?? unknownOpponent)[2];
+    return [{label: rawLabel, legendLabel: rawLabel, raw: true, range: true, color,
+      points: groups.filter(g => g.opponent === opponent).flatMap(g => g.rounds.map(r => [g.game,r.value]))},
+      {...series(means.filter(g => g.opponent === opponent), 'game', 'value', meanLabel, n),
+        legendLabel: meanLabel, noDots: true, color}];
+  });
+  return {groups, means, lines, hasValues: groups.some(g => g.rounds.some(r => finite(r.value))),
+    complete: means.filter(g => finite(g.value)).length};
+}
+
+function roundChart(games, key, n, title, {zeroLine = false, footer = ''} = {}) {
+  const plot = roundPlot(games, key, n);
+  if (!plot.hasValues) return null;
+  const note = language === 'en'
+    ? `Complete round measurements: ${plot.complete}/${games.length} matches. Each match has equal weight; missing rounds break the mean. ${footer}`
+    : `完整回合记录 ${plot.complete}/${games.length} 场；每场等权，缺回合数据时均线断开。${footer}`;
+  return chart(title, '已完成对局', plot.lines, '暂无数据',
+    {min: zeroLine ? undefined : 0, zeroLine, roundGroups: plot.groups, footer: note});
+}
+
 function render() {
   if (!data) return;
   const n = Number(byId("window").value), games = data.games;
+  const isBO3 = data.match_format === 'bo3';
+  byId('explanation').textContent = isBO3 ? (language === 'en'
+    ? 'BO3: each match groups its native rounds. Thin vertical lines show min/max; marks show each round. Thick lines average per-match round means against the same opponent. Missing old round fields are never reconstructed.'
+    : 'BO3：同场回合分组，细竖线表示最小/最大值，标记表示各回合；粗线按同一对手的每场回合均值滑动平均。旧数据缺回合字段时不反推。')
+    : (language === 'en' ? 'Each opponent has its own color. Thin lines show raw values; thick lines show the last N games against that opponent. The x-axis keeps cumulative game numbers.' : '按对手分别绘线，同色细线为逐局值，粗线为该对手最近 N 局平均；跳过其他对手，横轴保留累计局号。');
   byId("run").textContent = data.name;
   const age = Math.max(0, Math.round(Date.now() / 1000 - data.report_mtime));
   byId("status").textContent = language === "en" ? `Log status ${t(data.status)} · PID ${data.pid ?? "—"} · Last write ${age}s ago · ${games.length} games plotted · Summarized every ${data.summary_games ?? 1} games` : `日志状态 ${data.status} · PID ${data.pid ?? "—"} · 上次写入 ${age} 秒前 · 图表统计至第${games.at(-1)?.game ?? "—"}局 · 每${data.summary_games ?? 1}局汇总`;
@@ -272,6 +345,7 @@ function render() {
     item.textContent = language === "en"
       ? `Instance ${lane.slot + 1}: ${current} (${previous})`
       : `实例${lane.slot + 1}：${current}（${previous}）`;
+    if (lane.student_seat) item.textContent += language === 'en' ? ` · student P${lane.student_seat}` : ` · 学生P${lane.student_seat}`;
     lanes.append(item);
   }
   const roleLegend = byId("opponent-legend");
@@ -327,11 +401,14 @@ function render() {
       {...series(rows, "game", key, `${name} · ${meanLabel}`, n), color: style[2], legendLabel: meanLabel}
     ];
   });
-  chart("每局累计奖励（Prize）", "已完成对局", gameLines("reward"), "暂无数据", {zeroLine: true});
+  if (!isBO3 || !roundChart(games, 'reward', n, language === 'en' ? 'Round return (Prize) · student' : '每回合奖励（Prize）· 学生视角', {zeroLine: true})) {
+    chart(isBO3 ? (language === 'en' ? 'Full-match return (Prize)' : '整场累计奖励（Prize）') : "每局累计奖励（Prize）", "已完成对局", gameLines("reward"), "暂无数据",
+      {zeroLine: true, footer: isBO3 ? (language === 'en' ? 'Round rewards were not recorded; no split inferred.' : '未记录实际回合奖励，保留整场奖励，不拆分推算。') : undefined});
+  }
   const cardLabel = language === "en" ? "Confirmed card activations per match" : "每场已确认卡牌激活次数";
   const cardNote = language === "en"
-    ? "Observed lower bounds, not F attempts or cards spent as cost. Gaps mean missing data. Passive counts are opponent activity, not teacher demonstrations. Skill/system/spell are separate; native spell-demo validation pending."
-    : "已确认激活下界，不是 F 尝试或支付张数；缺失处断线。Passive 计对手活动，不计教师示范均值。技能／系统／战斗符卡分开；战斗符卡尚待原生演示验证。";
+    ? "Counts confirmed activations. Gaps indicate missing data. Passive opponents do not supply teacher demonstrations."
+    : "统计已确认的激活次数。缺失数据处断线；消极对手不提供教师示范。";
   const cardLines = kind => ['teacher', 'student'].map((actor, i) => ({
     label: language === 'en' ? (i ? 'Student' : 'Teacher / opponent') : (i ? '学生' : '教师／对手'),
     color: i ? '#ffae70' : '#68d8ff',
@@ -368,9 +445,11 @@ function render() {
   const recentWinLabel = language === "en"
     ? `Last ${winWindow} games · Win rate ${rate} (${sample}${partial ? `; ${knownResults.length} results available` : ""})`
     : `近${winWindow}场胜率 ${rate}（${sample}${partial ? `；现有${knownResults.length}场有效结果` : ""}）`;
-  const isBO3 = data.match_format === 'bo3';
-  chart(isBO3 ? (language === 'en' ? 'Total damage across the BO3 match' : '整场 BO3 累计伤害') : "实战造成伤害", "已完成对局", gameLines("dealt"), "暂无数据",
-    {min: 0, max: data.match_format === 'bo3' ? undefined : 10000, markerKind: "win", markerGames: new Map(games.filter(row => row.win === 1).map(row => [row.game, row.opponent])), footer: recentWinLabel});
+  if (!isBO3 || !roundChart(games, 'damage_dealt', n, language === 'en' ? 'Damage dealt per native round' : '每回合造成伤害', {footer: recentWinLabel})) {
+    chart(isBO3 ? (language === 'en' ? 'Old BO3 data · full-match damage' : '旧 BO3 数据 · 整场累计伤害') : "实战造成伤害", "已完成对局", gameLines("dealt"), "暂无数据",
+      {min: 0, max: isBO3 ? undefined : 10000, markerKind: "win", markerGames: new Map(games.filter(row => row.win === 1).map(row => [row.game, row.opponent])),
+        footer: recentWinLabel + (isBO3 ? (language === 'en' ? ' · Round damage unavailable; no reconstruction.' : ' · 回合伤害未记录，不反推。') : '')});
+  }
   const knownTimeouts = recentGames.filter(row => typeof row.timeout === "boolean");
   const timeoutCount = knownTimeouts.filter(row => row.timeout).length;
   const timeoutRate = knownTimeouts.length ? `${format(100 * timeoutCount / knownTimeouts.length)}%` : "—";
@@ -381,8 +460,11 @@ function render() {
   if (isBO3) recentTimeoutLabel = language === 'en'
     ? `Matches with any timeout round: ${timeoutRate} (${timeoutCount}/${knownTimeouts.length}); native transitions included in duration`
     : `含超时回合的比赛：${timeoutRate}（${timeoutCount}/${knownTimeouts.length}）；时长包含原生回合过渡`;
-  chart(isBO3 ? (language === 'en' ? 'Full BO3 duration (native frames)' : '整场 BO3 时长（原生帧 F）') : "每局持续时间（游戏帧 F）", "已完成对局", gameLines("frames"), "暂无数据",
-    {min: 0, max: isBO3 ? undefined : 7200, markerKind: isBO3 ? "round_timeout" : "timeout", timeoutMargins: isBO3 ? new Map() : new Map(games.filter(row => row.timeout).map(row => [row.game, row.timeout_margin])), markerGames: new Map(games.filter(row => row.timeout).map(row => [row.game, row.opponent])), footer: recentTimeoutLabel, footerClass: "timeout-rate"});
+  if (!isBO3 || !roundChart(games, 'duration_frames', n, language === 'en' ? 'Native round duration (frames)' : '每回合时长（原生帧 F）')) {
+    chart(isBO3 ? (language === 'en' ? 'Old BO3 data · full-match duration' : '旧 BO3 数据 · 整场时长（原生帧 F）') : "每局持续时间（游戏帧 F）", "已完成对局", gameLines("frames"), "暂无数据",
+      {min: 0, max: isBO3 ? undefined : 7200, markerKind: isBO3 ? "round_timeout" : "timeout", timeoutMargins: isBO3 ? new Map() : new Map(games.filter(row => row.timeout).map(row => [row.game, row.timeout_margin])), markerGames: new Map(games.filter(row => row.timeout).map(row => [row.game, row.opponent])),
+        footer: recentTimeoutLabel + (isBO3 ? (language === 'en' ? ' · Round duration unavailable; no frame subtraction.' : ' · 回合时长未记录，不按结算帧相减。') : ''), footerClass: "timeout-rate"});
+  }
   chart("实战命中次数", "已完成对局", gameLines("hits"));
   chart("PPO 策略变化 · Approx KL", "环境步", [series(data.scalars, "step", "approx_kl", "Approx KL")]);
   if (data.scalars.some(p => Number.isFinite(p.grounding_loss))) {

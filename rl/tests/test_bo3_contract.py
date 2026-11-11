@@ -79,6 +79,21 @@ def test_wrong_timeout_winner_does_not_commit_score():
     assert book.scores==(0,0) and not book.rounds
 
 
+def test_round_telemetry_uses_pre_forfeit_hp_and_excludes_native_refill():
+    book = BO3Accounting(0, BO3Config(round_limit_frames=10))
+    book.observe(fact())
+    assert book.observe(fact(10, hp=(6500, 1))).request_forfeit
+    book.observe(fact(10, hp=(0, 1)), synthetic_hp_zero=True)
+    book.observe(fact(11, round=1, scores=(0, 1), hp=(0, 1)))
+    book.observe(fact(20, round=1, scores=(0, 1)))
+    book.observe(fact(24, round=1, scores=(0, 1), hp=(8000, 0)))
+    book.observe(fact(25, round=2, scores=(1, 1), hp=(8000, 0)))
+    first, second = book.rounds
+    assert first['hp_at_settlement'] == (6500, 1) and first['winner'] == 1
+    assert (first['duration_frames'], first['damage_dealt'], first['damage_taken']) == (10, 9999, 3500)
+    assert (second['start_frame'], second['duration_frames'], second['damage_dealt'], second['damage_taken']) == (20, 4, 10000, 2000)
+
+
 def test_ipc_fault_is_truncation_not_loss_or_forfeit():
     book=BO3Accounting(0);book.observe(fact());book.observe(fact(7000))
     step=book.interrupt('IPC timeout, no native result available')

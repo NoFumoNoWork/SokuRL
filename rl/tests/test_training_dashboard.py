@@ -144,3 +144,152 @@ def test_bo3_snapshot_score_and_round_rules_do_not_change_legacy(tmp_path):
         result = dashboard.snapshot(run, None)['games'][0]
         assert result['win'] == expected_win and result['timeout'] is False
         assert result['dealt'] == 27000 and result['frames'] == 23000
+
+
+def round_match(seat=0, role='MarisaPassive', winners=(0, 1, 0)):
+    scores = [0, 0]; rounds = []
+    for i, winner in enumerate(winners):
+        scores[winner] += 1
+        rounds.append(dict(winner=winner, reason='ko', frame=(i+1)*8000,
+            scores=scores.copy(), duration_frames=1000*(i+1),
+            hp_at_settlement=[10000, 0], damage_dealt=1000*(i+1),
+            damage_taken=800, reward=float(i)-1))
+    return dict(game(), role=role, learner_seat=seat, scores=scores,
+                rounds=rounds, frame=25000, hp=[10000,0], signed_net_hp=1000)
+
+
+@pytest.mark.parametrize('seat', [0, 1])
+@pytest.mark.parametrize('role,hp,marker', [
+    ('MarisaPassive', [5000,1], 'opponent_one_hp'),
+    ('MarisaGod', [5000,1], 'opponent_one_hp'),
+    ('MarisaPassive', [5000,2], 'lead'),
+    ('MarisaPassive', [1,5000], 'deficit'),
+    ('MarisaPassive', [1,1], 'tie'),
+    ('MarisaPassive', None, 'unknown'),
+])
+def test_round_timeout_markers_use_preforfeit_hp_and_actual_student_seat(seat,role,hp,marker):
+    row = round_match(seat,role)
+    r = row['rounds'][0]; r['reason'] = 'timeout'
+    r['hp_at_settlement'] = hp if seat == 0 or hp is None else hp[::-1]
+    detail = dashboard.bo3_match_detail(row)
+    result = detail['rounds'][0]
+    assert result['timeout_marker'] == marker
+    assert result['duration_frames'] == 1000 and result['match_frame'] == 8000
+    assert result['reward'] == -1 and result['damage_dealt'] == 1000
+    assert result['student_hp'] == (hp[0] if hp else None)
+    assert result['opponent_hp'] == (hp[1] if hp else None)
+    assert detail['score'] == [row['scores'][seat],row['scores'][1-seat]]
+
+
+def test_old_bo3_fields_never_invent_round_duration_hp_damage_or_reward():
+    row = round_match()
+    for r in row['rounds']:
+        for key in ('duration_frames','hp_at_settlement','damage_dealt','damage_taken','reward'):
+            r.pop(key)
+        r['reason'] = 'timeout'
+    detail = dashboard.bo3_match_detail(row)
+    assert len(detail['rounds']) == 3
+    for r in detail['rounds']:
+        assert all(r[k] is None for k in ('duration_frames','hp_at_settlement',
+            'student_hp','opponent_hp','damage_dealt','damage_taken','reward','timeout_margin'))
+        assert r['timeout_marker'] == 'unknown'
+
+
+@pytest.mark.parametrize('field,value', [('duration_frames',True),('duration_frames',-1),
+    ('hp_at_settlement',[True,1]),('damage_dealt',-1),('damage_taken','10'),('reward',float('nan'))])
+def test_invalid_round_measurements_remain_missing(field,value):
+    row=round_match(); row['rounds'][0][field]=value
+    assert dashboard.bo3_match_detail(row)['rounds'][0][field] is None
+
+
+def test_round_score_chain_invalid_does_not_make_round_marks():
+    row=round_match();row['rounds'][1]['scores']=[2,0]
+    assert dashboard.bo3_match_detail(row)['rounds'] is None
+    row=round_match();row['rounds'][1]['frame']=row['rounds'][0]['frame']
+    assert dashboard.bo3_match_detail(row)['rounds'] is None
+
+
+def test_actual_frontend_grouped_rounds_means_markers_and_legacy(tmp_path):
+    import shutil
+    from copy import deepcopy
+    api = pytest.importorskip('playwright.sync_api')
+    executable = next((str(p) for p in [
+        Path('C:/Program Files/Google/Chrome/Application/chrome.exe'),
+        Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')]
+        if p.exists()), shutil.which('chromium') or shutil.which('google-chrome'))
+    if not executable:
+        pytest.skip('Installed Chromium browser required for frontend acceptance')
+    first = round_match()
+    first['rounds'][1].update(reason='timeout',hp_at_settlement=[9000,1])
+    second = round_match(winners=(1,1))
+    second['rounds'][0].update(reason='timeout',hp_at_settlement=[1,9000])
+    second['rounds'][1].update(reason='timeout',hp_at_settlement=None)
+    second['rounds'][0]['damage_dealt']=6000
+    second['rounds'][1]['damage_dealt']=8000
+    third=round_match(role='MarisaGod',winners=(1,0,0))
+    third['rounds'][1].update(reason='timeout',hp_at_settlement=[9000,2])
+    raw=dict(schema='bo3_cards_ppo_v1',status='TRAINING',training_games=[first,second,third],
+             cycles=[],student_games_target=100,lanes=[],round_limit_frames=7200)
+    write(tmp_path/'report.json',raw)
+    payload=dashboard.snapshot(tmp_path,None)
+    html=(Path(__file__).parents[1]/'tools/training_dashboard.html').read_text(encoding='utf-8')
+    with api.sync_playwright() as pw:
+        browser=pw.chromium.launch(executable_path=executable,headless=True)
+        try:
+            page=browser.new_page(viewport=dict(width=1440,height=1100))
+            errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
+            page.route('**/*',lambda route:route.fulfill(
+                content_type='application/json' if route.request.url.endswith('/api/metrics') else 'text/html',
+                body=json.dumps(payload) if route.request.url.endswith('/api/metrics') else html))
+            page.goto('http://dashboard.test/')
+            panel=page.locator('article').filter(has=page.get_by_role('heading',name='每回合造成伤害',exact=True))
+            panel.wait_for()
+            assert panel.locator('[data-round-range]').count()==3
+            assert panel.locator('[data-round-mark]').count()==8
+            assert panel.locator('circle[data-round-kind="win"]').count()==3
+            assert panel.locator('circle[data-round-kind="loss"]').count()==0
+            assert panel.locator('line[data-round-kind="loss"]').count()==1
+            assert panel.locator('[data-round-kind="opponent_one_hp"]').count()==1
+            assert panel.locator('[data-round-kind="lead"]').count()==1
+            assert panel.locator('[data-round-kind="deficit"]').count()==1
+            assert panel.locator('[data-round-kind="unknown"]').count()==1
+            # Different y values lie exactly on the same vertical match line.
+            match_x=float(panel.locator('[data-round-range="1"]').get_attribute('x1'))
+            for circle in panel.locator('circle[data-match="1"]').all():
+                assert float(circle.get_attribute('cx'))==match_x
+            # Equal y values alone receive symmetric offsets, 5px apart.
+            page.evaluate("data.games[0].bo3.rounds[2].damage_dealt=1000;render()")
+            tied=[float(c.get_attribute('cx')) for c in panel.locator('circle[data-match="1"]').all()]
+            assert sorted(tied)==[match_x-2.5,match_x+2.5]
+            page.evaluate("data.games[0].bo3.rounds[2].damage_dealt=3000;render()")
+            # Equal weighting: mean([mean(1000,2000,3000),mean(6000,8000)])=4500.
+            mean=page.evaluate("roundPlot(data.games,'damage_dealt',2).lines[1].points[1][1]")
+            assert mean==4500
+            page.screenshot(path=str(tmp_path/'bo3-rounds-reward.png'),full_page=True)
+            # Missing per-round reward must not be inferred from whole-match return.
+            changed=deepcopy(payload)
+            for g in changed['games']:
+                for r in g['bo3']['rounds']:r['reward']=None
+            page.evaluate('(value)=>{data=value;render()}',changed)
+            assert page.get_by_role('heading',name='整场累计奖励（Prize）',exact=True).count()==1
+            assert page.get_by_text('未记录实际回合奖励，保留整场奖励，不拆分推算。',exact=True).count()==1
+            # Keep card selector across render and a language change.
+            page.get_by_label('卡牌类型',exact=True).select_option('skill')
+            page.evaluate("language='en';applyLanguage()")
+            assert page.get_by_label('Card type',exact=True).input_value()=='skill'
+            assert page.get_by_role('heading',name='Native round duration (frames)',exact=True).count()==1
+            page.screenshot(path=str(tmp_path/'bo3-rounds.png'),full_page=True)
+            # Explicit missing fields fall back to clearly labelled full-match data.
+            for g in changed['games']:
+                for r in g['bo3']['rounds']:
+                    r['duration_frames']=None;r['damage_dealt']=None
+            page.evaluate('(value)=>{data=value;render()}',changed)
+            assert page.get_by_role('heading',name='Old BO3 data · full-match damage',exact=True).count()==1
+            assert page.locator('[data-round-range]').count()==0
+            changed['match_format']=None
+            page.evaluate('(value)=>{data=value;render()}',changed)
+            assert page.get_by_role('heading',name='Damage dealt',exact=True).count()==1
+            assert page.get_by_role('heading',name='Game duration (frames)',exact=True).count()==1
+            assert not errors,errors
+        finally:
+            browser.close()

@@ -89,12 +89,16 @@ def card_metrics(row):
     return result
 
 
+def _is_bo3_final(scores):
+    return (isinstance(scores, (list, tuple)) and len(scores) == 2
+            and all(type(n) is int for n in scores)
+            and tuple(scores) in ((2, 0), (2, 1), (0, 2), (1, 2)))
+
+
 def bo3_result_metrics(row):
     """Full-match outcomes come from native scores; timeout belongs to rounds."""
     scores, seat = row.get('scores'), row.get('learner_seat')
-    final = (isinstance(scores, (list, tuple)) and len(scores) == 2
-             and all(type(n) is int for n in scores)
-             and tuple(scores) in ((2, 0), (2, 1), (0, 2), (1, 2)))
+    final = _is_bo3_final(scores)
     win = int(scores[seat] == 2) if final and type(seat) is int and seat in (0, 1) else None
     rounds = row.get('rounds')
     timeout = None
@@ -106,6 +110,62 @@ def bo3_result_metrics(row):
             timeout = False
     # Final HP includes forced zero and is not an advantage/deficit at timeout.
     return dict(win=win, timeout=timeout, timeout_margin=None)
+
+
+def bo3_match_detail(row):
+    """Expose native settlements in student/opponent order for the BO3 panel."""
+    seat, scores = row.get('learner_seat'), row.get('scores')
+    detail = dict(student_seat=seat + 1 if type(seat) is int and seat in (0, 1) else None,
+                  score=None, rounds=None)
+    if detail['student_seat'] is None or not _is_bo3_final(scores):
+        return detail
+    detail['score'] = [scores[seat], scores[1-seat]]
+    rounds = row.get('rounds')
+    if not isinstance(rounds, list) or len(rounds) != sum(scores):
+        return detail
+
+    native_score = [0, 0]
+    settled = []
+    previous_frame = -1
+    for index, item in enumerate(rounds):
+        if not isinstance(item, dict):
+            return detail
+        winner, reason, frame = item.get('winner'), item.get('reason'), item.get('frame')
+        if (type(winner) is not int or winner not in (0, 1)
+                or reason not in ('ko', 'double_ko', 'timeout')
+                or type(frame) is not int or frame <= previous_frame or 2 in native_score):
+            return detail
+        native_score[winner] += 1
+        if item.get('scores') != native_score:
+            return detail
+        previous_frame = frame
+        # Older receipts lack these measurements. Never subtract match frames
+        # or use synthetic post-forfeit match HP to invent round telemetry.
+        duration = item.get('duration_frames')
+        duration = duration if type(duration) is int and duration > 0 else None
+        hp = item.get('hp_at_settlement')
+        hp = list(hp) if (isinstance(hp, (list, tuple)) and len(hp) == 2
+                         and all(type(v) is int and 0 <= v <= 10000 for v in hp)) else None
+        margin = hp[seat]-hp[1-seat] if hp is not None and reason == 'timeout' else None
+        marker = None
+        if reason == 'timeout':
+            marker = ('opponent_one_hp' if margin is not None and margin > 0 and hp[1-seat] == 1
+                      else 'unknown' if margin is None else 'lead' if margin > 0
+                      else 'deficit' if margin < 0 else 'tie')
+        measured = {}
+        for key in ('damage_dealt', 'damage_taken', 'reward'):
+            value = item.get(key)
+            value = scalar(value) if type(value) in (int, float) else None
+            measured[key] = value if value is not None and (key == 'reward' or value >= 0) else None
+        settled.append(dict(round=index+1, won=winner == seat, reason=reason, match_frame=frame,
+                            scores=[native_score[seat], native_score[1-seat]],
+                            duration_frames=duration, hp_at_settlement=hp,
+                            student_hp=hp[seat] if hp is not None else None,
+                            opponent_hp=hp[1-seat] if hp is not None else None,
+                            timeout_margin=margin, timeout_marker=marker, **measured))
+    if native_score == list(scores):
+        detail['rounds'] = settled
+    return detail
 
 
 def scalars(run):
@@ -234,7 +294,11 @@ def lane_matchups(run, phase):
             previous = row.get('previous')
             if isinstance(previous, dict):
                 previous = 'passive_marisa' if previous.get('profile') == 'evasive_keepaway' else previous.get('character')
-            lanes.append(dict(slot=row['slot'], current=current, previous=previous))
+            lane = dict(slot=row['slot'], current=current, previous=previous)
+            if report.get('schema') == 'bo3_cards_ppo_v1':
+                seat = row.get('learner_seat')
+                lane['student_seat'] = seat+1 if type(seat) is int and seat in (0, 1) else None
+            lanes.append(lane)
         return lanes, None
     import psutil
     from sokurl_platform.bridge_shared import BridgeClient, BridgeUnavailable
@@ -315,6 +379,8 @@ def snapshot(run, probe, *, current_stage_only=False, after_game=0):
                           role=row.get('role'), **card_metrics(row)))
         if bo3:
             games[-1].update(bo3_result_metrics(row))
+            games[-1]['bo3'] = bo3_match_detail(row)
+            games[-1]['net'] = scalar(row.get('signed_net_hp'))
     cycles = report["cycles"]
     pressure = []
     for row in cycles:
@@ -365,6 +431,7 @@ def snapshot(run, probe, *, current_stage_only=False, after_game=0):
                 status=current.get('status',report['status']),pid=report.get('pid'),
                 target=report.get('student_games_target',report.get('budget')),games=games,pressure=pressure,
                 match_format='bo3' if bo3 else None,
+                round_limit_frames=report.get('round_limit_frames') if bo3 else None,
                 completed=completed, lanes=lanes, draw_weights=weights,
                 resume_at=report.get('resume_at'),summary_games=report.get('summary_games',1),
                 scalars=[history_points[s] for s in sorted(history_points)],

@@ -50,6 +50,9 @@ class BO3FrameAccounting:
         self.net_hp = 0.
         self.total = 0.
         self.damage_dealt = self.damage_taken = 0
+        self.round_reward = 0.
+        self.round_net_hp = 0.
+        self.round_rewards = []
 
     def observe(self, status, raw, *, synthetic=False):
         book = self.adapter.accounting
@@ -69,10 +72,20 @@ class BO3FrameAccounting:
         self.total += reward
         self.damage_dealt += step.damage_dealt
         self.damage_taken += step.damage_taken
+        self.round_reward += reward
+        self.round_net_hp += net
+        if 'round_finished' in step.events:
+            settled = self.adapter.accounting.rounds[-1]
+            settled.update(reward=self.round_reward, signed_net_hp=self.round_net_hp,
+                           match_terminal_reward=result.match_terminal_hp/RESULT_REWARD.scale_hp)
+            self.round_rewards.append(self.round_reward)
+            self.round_reward = self.round_net_hp = 0.
+        if step.terminated and not np.isclose(sum(self.round_rewards), self.total, rtol=0, atol=1e-9):
+            raise RuntimeError('Settled round rewards do not sum to match reward')
         return step, reward, dict(signed_net_hp=net, **asdict(result))
 
 
-def native_batch(round_limit, *, timeout=45., frame_hook=None):
+def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -97,7 +110,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None):
             if status.cards_disabled:
                 raise RuntimeError('BO3 card training requires native cards enabled')
             if int(raw.frameId) == 0:
-                self.books[slot] = BO3FrameAccounting(LANES[slot][1], round_limit)
+                self.books[slot] = BO3FrameAccounting(lanes[slot][1], round_limit)
             book = self.books[slot]
             step, reward, parts = book.observe(status, raw)
             if step.truncated:
@@ -150,12 +163,17 @@ class BO3Episode(Episode):
 class BO3World:
     """Fixed slot identities and live games survive VecEnv lane retirement."""
     def __init__(self, batch, episode_config, interface, opponents, seed, quota,
-                 *, on_frame=None):
-        if type(quota) is not int or not 1 <= quota <= 25:
-            raise ValueError('Explicit per-lane quota1..25 required')
+                 *, on_frame=None, lanes=LANES, phase=0, game_offset=0):
+        quotas = [quota]*4 if type(quota) is int else list(quota)
+        if len(quotas) != 4 or any(type(q) is not int or not 1 <= q <= 400 for q in quotas):
+            raise ValueError('Four explicit per-lane quotas1..400 required')
+        if len(lanes) != 4 or any(role not in ('MarisaGod','MarisaPassive') or seat not in (0,1) for role,seat in lanes):
+            raise ValueError('Four known role/seat bindings required')
         if episode_config.combat_reward is not None or interface.config.health_potential_scale:
             raise ValueError('BO3 accounting owns HP/result reward; duplicate shaping forbidden')
         self.batch, self.interface, self.seed, self.quota = batch, interface, seed, quota
+        self.quotas, self.lanes = quotas, tuple(lanes)
+        self.phase, self.game_offset = phase, game_offset
         self.episodes = {slot: BO3Episode(episode_config) for slot in range(4)}
         self.transforms = {slot: LearningEpisode(interface) for slot in range(4)}
         self.opponents = opponents
@@ -170,14 +188,17 @@ class BO3World:
     def reset_slots(self, slots):
         seeds = {}
         for slot in slots:
-            if self.counts[slot] >= self.quota:
+            if self.counts[slot] >= self.quotas[slot]:
                 raise RuntimeError('Refusing reset beyond completed match quota')
-            world_seed, actor_seed = np.random.SeedSequence(
-                [self.seed, slot, self.counts[slot]]).generate_state(2)
+            entropy = [self.seed, slot, self.counts[slot]]
+            if self.phase:
+                entropy.append(self.phase)
+            world_seed, actor_seed = np.random.SeedSequence(entropy).generate_state(2)
             world_seed, actor_seed = int(world_seed % 0xFFFFFFFF), int(actor_seed % 0xFFFFFFFF)
-            role, seat = LANES[slot]
+            role, seat = self.lanes[slot]
             self.context[slot] = dict(lane_id=slot, role=role, player=seat,
                 match_ordinal=self.counts[slot], world_seed=world_seed, opponent_seed=actor_seed)
+            self.context[slot]['phase'] = self.phase
             self.actors[slot] = self.opponents[role].spawn(actor_seed)
             self.decisions[slot] = 0
             seeds[slot] = world_seed
@@ -202,7 +223,7 @@ class BO3World:
         commands = {}
         previous = {}
         for index, slot in enumerate(slots):
-            seat = LANES[slot][1]
+            seat = getattr(self, 'lanes', LANES)[slot][1]
             previous[slot] = self.observations[slot]
             student = self.interface.command(int(actions[index]))
             teacher = self.actors[slot].act(previous[slot][AGENTS[1-seat]]).command
@@ -232,12 +253,12 @@ class BO3Vec(VecEnv):
         super().__init__(len(slots), world.interface.observation_space, world.interface.action_space)
 
     def stack(self):
-        values = [self.world.observations[s][AGENTS[LANES[s][1]]] for s in self.slots]
+        values = [self.world.observations[s][AGENTS[self.world.lanes[s][1]]] for s in self.slots]
         from soku_rl.env.observation.shared_native import SharedFrame
         return values if isinstance(values[0], SharedFrame) else np.stack(values)
 
     def update_reset_infos(self):
-        self.reset_infos = [self.world.infos[s][AGENTS[LANES[s][1]]] for s in self.slots]
+        self.reset_infos = [self.world.infos[s][AGENTS[self.world.lanes[s][1]]] for s in self.slots]
 
     def reset(self):
         self.world.reset_slots(self.slots)
@@ -259,7 +280,7 @@ class BO3Vec(VecEnv):
         rewards, dones, infos, reset = [], [], [], []
         for slot in self.slots:
             obs, reward, term, trunc, details = rows[slot]
-            seat = LANES[slot][1]
+            seat = self.world.lanes[slot][1]
             info = dict(details[AGENTS[seat]], learner_seat=seat,
                         source_truncated=False, **{'TimeLimit.truncated': False})
             if trunc[AGENTS[seat]]:
@@ -270,8 +291,9 @@ class BO3Vec(VecEnv):
                 info['terminal_observation'] = obs[AGENTS[seat]].copy()
                 info['episode'] = dict(r=info['bo3_return'], l=info['frame'])
                 info['training_context'] = dict(self.world.context[slot])
-                record = dict(index=len(self.world.games)+1, lane_id=slot,
-                    learner_seat=seat, role=LANES[slot][0], context=info['training_context'],
+                record = dict(index=self.world.game_offset+len(self.world.games)+1, lane_id=slot,
+                    learner_seat=seat, role=self.world.lanes[slot][0], context=info['training_context'],
+                    phase=self.world.phase,
                     frame=info['frame'], hp=info['hp'], outcome=info['outcome'],
                     scores=info['bo3']['scores'], rounds=info['bo3_rounds'],
                     episode=info['episode'], signed_net_hp=info['signed_net_hp_total'],
@@ -284,7 +306,7 @@ class BO3Vec(VecEnv):
                     else 'incomplete_evidence')
                 self.world.games.append(record)
                 self.world.counts[slot] += 1
-                if self.world.counts[slot] == self.world.quota:
+                if self.world.counts[slot] == self.world.quotas[slot]:
                     self.retire.add(slot)
                 else:
                     reset.append(slot)

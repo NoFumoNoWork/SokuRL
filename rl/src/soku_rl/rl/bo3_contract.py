@@ -79,6 +79,8 @@ class BO3Accounting:
         self.pending = None
         self.round_confirmed = False
         self.rounds = []
+        self.round_damage_dealt = 0
+        self.round_damage_taken = 0
         self.match_winner = None
 
     def interrupt(self, reason):
@@ -144,14 +146,15 @@ class BO3Accounting:
                 if not synthetic:
                     dealt = max(0, old.hp[1-self.student_seat]-max(0,state.hp[1-self.student_seat]))
                     taken = max(0, old.hp[self.student_seat]-max(0,state.hp[self.student_seat]))
+                    self.round_damage_dealt += dealt
+                    self.round_damage_taken += taken
                 if min(state.hp) <= 0:
                     winner = None if max(state.hp) <= 0 else (0 if state.hp[0] > 0 else 1)
-                    self.pending = dict(winner=winner, reason='double_ko' if winner is None else 'ko',
-                                        frame=state.frame, round=old.round)
+                    self.pending = self._settlement(state, old.round, winner,
+                                                    'double_ko' if winner is None else 'ko')
                     events.append('awaiting_native_score')
                 elif elapsed == self.config.round_limit_frames:
-                    self.pending = dict(winner=1-self.student_seat, reason='timeout',
-                                        frame=state.frame, round=old.round)
+                    self.pending = self._settlement(state, old.round, 1-self.student_seat, 'timeout')
                     request = True
                     events.append('forfeit_requested')
         winner = None
@@ -180,6 +183,7 @@ class BO3Accounting:
                      and min(state.hp) > 0 and state.phase == 'battle' and not synthetic)
             if ready:
                 self.round_start = state.frame
+                self.round_damage_dealt = self.round_damage_taken = 0
                 self.round_confirmed, self.pending, self.phase = False, None, 'battle'
                 events.append('round_started')
             elif self.pending is not None:
@@ -190,3 +194,10 @@ class BO3Accounting:
         self.last = state
         return BO3Step(self.phase, self.scores, tuple(events), request, winner, self.match_winner,
             reason, dealt, taken, self.phase == 'finished', self.phase == 'interrupted')
+
+    def _settlement(self, state, round_index, winner, reason):
+        # Freeze the actual deadline/KO observation before any forced zero or refill.
+        return dict(winner=winner, reason=reason, frame=state.frame, round=round_index,
+                    start_frame=self.round_start, duration_frames=state.frame-self.round_start,
+                    hp_at_settlement=tuple(max(0, hp) for hp in state.hp),
+                    damage_dealt=self.round_damage_dealt, damage_taken=self.round_damage_taken)

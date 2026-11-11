@@ -85,6 +85,23 @@ def test_pilot_budget_is_explicit_and_settings_unchanged():
     assert SETTINGS['n_epochs']==4 and SETTINGS['gamma']==1
 
 
+def test_serial_plan_seals_exact_homogeneous_batches_and_balances_seats():
+    from train_bo3_cards import phase_plan
+
+    for total, size in ((100, 25), (800, 200)):
+        phases = phase_plan(total, serial=True)
+        assert [p['target'] for p in phases] == [size] * 4
+        assert [p['role'] for p in phases] == ['MarisaGod', 'MarisaPassive'] * 2
+        assert all(sum(p['quotas']) == size and {role for role, _ in p['lanes']} == {p['role']} for p in phases)
+        assert [sum(p['quotas'][slot] for p in phases) for slot in range(4)] == [total//4]*4
+        for role in ('MarisaGod', 'MarisaPassive'):
+            counts = [sum(n for p in phases if p['role'] == role
+                          for (_, seat), n in zip(p['lanes'], p['quotas']) if seat == player)
+                      for player in (0, 1)]
+            assert counts == [total//4]*2
+    assert [p['target'] for p in phase_plan(16, serial=True, pilot=True)] == [8, 8]
+
+
 def test_world_consumes_existing_control_queue_each_frame():
     from soku_rl.env.control import DelayedControls, ControlConfig
     from soku_rl.env.encoding import AGENTS, decode_action
