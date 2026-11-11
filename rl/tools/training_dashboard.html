@@ -223,6 +223,7 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
       legendLabels.add(legendText);
     }
   });
+  const roundOutlines = roundGroups.length ? mark('g', {'aria-hidden': 'true', 'pointer-events': 'none'}) : null;
   for (const group of roundGroups) {
     const valid = group.rounds.filter(r => finite(r.value));
     if (!valid.length) continue;
@@ -246,6 +247,19 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
         else if (kind === 'deficit') shape = `M${x-size},${y-size}L${x+size},${y-size}L${x},${y+size}Z`;
         else shape = `M${x},${y-size}L${x+size},${y}L${x},${y+size}L${x-size},${y}Z`;
         node = mark('path', {...attrs, d: shape, fill: ['unknown','opponent_one_hp'].includes(kind) ? 'none' : color});
+      }
+      if (r.round === 1) {
+        const outline = node.cloneNode();
+        outline.removeAttribute('data-round-mark');
+        outline.removeAttribute('data-round-kind');
+        outline.removeAttribute('data-match');
+        outline.setAttribute('stroke', '#ffffff');
+        outline.setAttribute('stroke-width', '8pt');
+        outline.setAttribute('stroke-linecap', 'round');
+        outline.setAttribute('stroke-linejoin', 'round');
+        outline.setAttribute('vector-effect', 'non-scaling-stroke');
+        outline.setAttribute('fill', 'none');
+        roundOutlines.append(outline);
       }
       const tip = document.createElementNS(svg.namespaceURI, 'title');
       const result = r.won ? (language === 'en' ? 'win' : '胜') : (language === 'en' ? 'loss' : '负');
