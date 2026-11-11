@@ -223,7 +223,6 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
       legendLabels.add(legendText);
     }
   });
-  const roundOutlines = roundGroups.length ? mark('g', {'aria-hidden': 'true', 'pointer-events': 'none'}) : null;
   for (const group of roundGroups) {
     const valid = group.rounds.filter(r => finite(r.value));
     if (!valid.length) continue;
@@ -253,13 +252,13 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
         outline.removeAttribute('data-round-mark');
         outline.removeAttribute('data-round-kind');
         outline.removeAttribute('data-match');
+        outline.setAttribute('aria-hidden', 'true');
+        outline.setAttribute('pointer-events', 'none');
         outline.setAttribute('stroke', '#ffffff');
-        outline.setAttribute('stroke-width', '8pt');
-        outline.setAttribute('stroke-linecap', 'round');
-        outline.setAttribute('stroke-linejoin', 'round');
-        outline.setAttribute('vector-effect', 'non-scaling-stroke');
         outline.setAttribute('fill', 'none');
-        roundOutlines.append(outline);
+        // Keep the original stroke footprint and reveal its edges inside the mark.
+        node.setAttribute('stroke-width', '0.7');
+        node.before(outline);
       }
       const tip = document.createElementNS(svg.namespaceURI, 'title');
       const result = r.won ? (language === 'en' ? 'win' : '胜') : (language === 'en' ? 'loss' : '负');
