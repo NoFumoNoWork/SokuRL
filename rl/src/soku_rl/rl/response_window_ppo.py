@@ -167,6 +167,11 @@ class ResponsePPO(Action63RecurrentPPO):
                 else:policy=values.sum()*0;ent=policy;fraction=policy.detach();kl=0.
                 prediction=values if clip_vf is None else data.old_values+torch.clamp(values-data.old_values,-clip_vf,clip_vf)
                 value=((data.returns-prediction)**2)[valid].mean();loss=policy+self.ent_coef*ent+self.vf_coef*value
+                # Default-off extension: real-observation PPO ratios and returns
+                # above are untouched. Auxiliary future targets are loss-only.
+                auxiliary = getattr(self, 'representation_loss', None)
+                if auxiliary is not None:
+                    loss = loss + auxiliary(data, actor_objective=policy+self.ent_coef*ent)
                 if churn is not None:
                     penalty = churn.loss(self.policy)
                     if penalty is not None:

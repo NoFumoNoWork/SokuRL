@@ -82,7 +82,8 @@ const opponentStyles = new Map([
   [1, ["魔理沙", "Marisa", "#ffd54f"]],
   [0, ["灵梦", "Reimu", "#ff5252"]],
   [16, ["琪露诺", "Cirno", "#5baaff"]],
-  [5, ["妖梦", "Youmu", "#45d987"]]
+  [5, ["妖梦", "Youmu", "#45d987"]],
+  ["passive_marisa", ["消极魔理沙", "Passive Marisa", "#dba8ed"]]
 ]);
 const unknownOpponent = ["未知对手", "Unknown opponent", "#aab6c8"];
 
@@ -342,6 +343,15 @@ function render() {
     {min: 0, max: 7200, markerKind: "timeout", timeoutMargins: new Map(games.filter(row => row.timeout).map(row => [row.game, row.timeout_margin])), markerGames: new Map(games.filter(row => row.timeout).map(row => [row.game, row.opponent])), footer: recentTimeoutLabel, footerClass: "timeout-rate"});
   chart("实战命中次数", "已完成对局", gameLines("hits"));
   chart("PPO 策略变化 · Approx KL", "环境步", [series(data.scalars, "step", "approx_kl", "Approx KL")]);
+  if (data.scalars.some(p => Number.isFinite(p.grounding_loss))) {
+    chart(language === "en" ? "Physical prediction losses (training only)" : "物理结果预测损失（仅训练辅助）", "环境步",
+      [series(data.scalars, "step", "grounding_geometry", "Geometry"),
+       series(data.scalars, "step", "grounding_hp", "Net HP"),
+       series(data.scalars, "step", "grounding_spirit", "Spirit"),
+       series(data.scalars, "step", "grounding_danger", "Projectile field")]);
+    chart(language === "en" ? "Auxiliary / PPO gradient alignment" : "辅助梯度与 PPO 梯度夹角余弦", "环境步",
+      [series(data.scalars, "step", "grounding_cosine", "Cosine")], "暂无数据", {min: -1, max: 1, zeroLine: true});
+  }
   chart("Critic 解释方差", "环境步",
     [series(data.scalars, "step", "explained_variance", "训练记录值；优化续训按10局汇总")],
     "暂无数据", {max: 1, zeroLine: true});

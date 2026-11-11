@@ -1,0 +1,76 @@
+{
+  "schema": "id_preserving_physical_prediction_experiment_v1",
+  "status": "experimental; engineering gates do not establish combat improvement",
+  "initialization": {
+    "checkpoint": "P:/SokuRL/models/PPO5000_261110/model.zip",
+    "sha256": "5b0448620180c808a4013a0c574148be9bc61d47cabdde1e87f90ceb780435a2",
+    "selection_goal": "Repair current cross-opponent retention while preserving acquired proactive engagement",
+    "not_a_claim": "This is not a comparison proving which initialization learns fastest in800 games",
+    "alternatives": {
+      "BC4200": "Useful pre-PPO reference, but relearning ordinary combat and Critic would confound the repair test; no evidence that repeating unchanged BC resolves weak spatial use",
+      "PPO1600": "Strong Marisa baseline, before the established Youmu/Cirno curriculum",
+      "PPO2900": "Strong Marisa/Youmu, before the later Cirno curriculum and proactive passive-opponent training",
+      "PPO3500": "Best retained three-God-opponent reference, but new paired passive10 all zero damage/full-HP timeouts; restarting here adds proactive-skill acquisition",
+      "freshBC": "Deferred: requires a concrete supervision/representation hypothesis and its own budget, not a default response to ID sensitivity"
+    },
+    "evidence": [
+      "P:/SokuRL/runs/ppo5000-frozen40-20261110-r2/analysis.json",
+      "P:/SokuRL/runs/pressure-next-stage-20261111/retention3500/analysis-complete.json",
+      "P:/SokuRL/runs/id-grounding-20261111/baseline3500-marisa/report.json",
+      "P:/SokuRL/runs/id-grounding-20261111/baseline3500-passive/report.json",
+      "P:/SokuRL/runs/danger-attention-20261111/report.md"
+    ]
+  },
+  "invariants": {
+    "observation_width": 1547,
+    "actions": 63,
+    "decision_frames": 4,
+    "lstm_width": 256,
+    "observed_action_ids": "all retained in current state and causal history; no random substitution or deletion",
+    "environment_reward": "Inherited native-weather netHP plus terminal; no new shaping/BC/churn",
+    "optimizer": "Exact inherited PPO Adam states/groups/counters; append training-only head group",
+    "runtime": "Natural weather, cards disabled, existing approved fresh reset and input executor",
+    "critic": "No auxiliary target replaces value targets; shared encoder receives bounded auxiliary gradients",
+    "weights": "No round/frame decay; fixed0.1 loss coefficient, measured actor-gradient budget"
+  },
+  "auxiliary": {
+    "head": "Actor recurrent+history128 and current-state hidden64; actual action-prefix embeddings3x16 plus durations3 and prefix validity3; MLP246-128-82",
+    "horizons_decisions": [1, 3],
+    "targets": ["four coordinate deltas and final relativeXY /1280", "two netHP deltas /10000", "two spirit deltas /1000", "future object-danger maps pooled into3x4x6 means"],
+    "loss": "Equal four-group mean Huber(beta1), coefficient0.1",
+    "gradient_budget": "Weighted auxiliary raw gradient norm <=0.25 times current PPO actor-plus-entropy gradient norm on Actor-associated parameters; excludes Critic objective and Critic-only parameters",
+    "optimizer_caveat": "Raw-gradient bound is not a bound on Adam-transformed policy changes or KL; log actual parameter changes and frozen behavior",
+    "causality": "Future states are targets only; actual future own commands condition auxiliary prediction only. All policy/value inference remains past-and-present only",
+    "boundaries": "No reset crossing or terminal auto-reset successor; incomplete horizon tails excluded only from auxiliary loss; PPO observations/GAE/masks untouched",
+    "semantics": "NetHP includes weather/healing; danger maps cover objects, not fighter melee. No labels inferred from action animations",
+    "known_limitations": "Predicting observed outcomes is not counterfactual action-value learning, causal discovery or proof the Actor uses the prediction"
+  },
+  "course": {
+    "additional_complete_games": 800,
+    "pilot_games_included": 4,
+    "normal_native_instances": 4,
+    "shared_policy_and_optimizer": true,
+    "roles": {"MarisaGod": 200, "YoumuGod": 200, "CirnoGod": 200, "MarisaPassive": 200},
+    "schedule": "25 complete games per role per100-game block, alternating learner seats; retire only small quota tails; preserve Adam and rebuild fresh-match LSTM at phase boundaries",
+    "storage": "P:/SokuRL/runs/id-grounding-20261111",
+    "checkpoint_publication": "Verified model+Adam, RNG, episode ledger and hash-bound receipt; never claim arbitrary mid-match restoration"
+  },
+  "evaluation": {
+    "milestones_additional_games": [200, 400, 600, 800],
+    "intermediate": "Four fixed paired games per trained opponent role; actual checkpoint count reported",
+    "final": "Ten paired games per four trained roles plus10 held-out Reimu games;98 new frozen games total",
+    "primary": ["paired net remainingHP", "wins/losses/advantage and disadvantage timeouts", "passive engagement retention", "Youmu/Cirno recovery"],
+    "secondary": ["damage dealt and taken", "native attacks/hits/blocks/chains where supported", "conditional choice drift", "held-out physical prediction versus zero/static baselines", "Critic EV", "actual parameter changes and auxiliary/PPO gradient alignment"],
+    "data_boundary": "No77 sealed REP or teacher library updates; fixed evaluation trajectories never enter PPO or auxiliary optimization",
+    "interpretation": "One exploratory800-game arm changes opponent mix and adds auxiliary learning. Improvement cannot be attributed uniquely to auxiliary learning without a matched pure-PPO control. No success claim from50 games, moving average or prediction loss alone"
+  },
+  "primary_sources": [
+    {"title": "Causal Confusion in Imitation Learning", "url": "https://arxiv.org/abs/1905.11979", "use": "Test causal hypotheses through actual interaction; a genuine action ID is not automatically a nuisance"},
+    {"title": "Observational Overfitting in Reinforcement Learning", "url": "https://arxiv.org/abs/1912.02975", "use": "Separate observation shortcuts from generalization; use real opponent variation rather than inconsistent ID swaps"},
+    {"title": "Privileged Information Dropout in Reinforcement Learning", "url": "https://arxiv.org/abs/2005.09220", "use": "PI-conditioned multiplicative noise is not justification for removing deployment-visible action IDs"},
+    {"title": "Learning to Predict Without Looking Ahead", "url": "https://arxiv.org/abs/1910.13038", "use": "Temporal observational dropout is distinct from this experiment; not enabled"},
+    {"title": "Building Minimal and Reusable Causal State Abstractions for Reinforcement Learning", "url": "https://arxiv.org/abs/2401.12497", "use": "Motivates relating representations to dynamics/rewards; this simpler predictor does not reproduce CBM or prove a causal abstraction"},
+    {"title": "Data-Efficient Reinforcement Learning with Self-Predictive Representations", "url": "https://arxiv.org/abs/2007.05929", "use": "Action-conditioned prediction can train shared representations; here audited physical targets replace latent EMA targets"},
+    {"title": "Automatic Data Augmentation for Generalization in Reinforcement Learning", "url": "https://proceedings.neurips.cc/paper/2021/file/2b38c2df6a49b97f706ec9148ce48d86-Paper.pdf", "use": "Keep PPO ratios on real observations; do not impose invariance between genuinely different actions/states"}
+  ]
+}

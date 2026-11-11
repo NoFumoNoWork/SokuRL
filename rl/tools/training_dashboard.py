@@ -99,7 +99,10 @@ def scalars(run):
                 if last_step is None:
                     continue
                 point = points.setdefault(last_step, {"step": last_step})
-                for key in ("approx_kl", "explained_variance", "value_loss", "clip_fraction"):
+                for key in ("approx_kl", "explained_variance", "value_loss", "clip_fraction",
+                            "grounding_loss", "grounding_geometry", "grounding_hp",
+                            "grounding_spirit", "grounding_danger", "grounding_scale",
+                            "grounding_cosine", "grounding_valid_fraction"):
                     value = scalar(row.get(f"train/{key}"))
                     if value is not None:
                         point[key] = value
@@ -167,6 +170,16 @@ def draw_weights(run, phase, openings, completed):
 
 def lane_matchups(run, phase):
     """Join the live Bridge snapshot to the worker's existing per-lane logs."""
+    report = read_report(run, current_stage_only=True)
+    if report.get('schema') == 'grounded_four_role_course_v1':
+        lanes = []
+        for row in report.get('lanes', []):
+            current = 'passive_marisa' if row.get('profile') == 'evasive_keepaway' else row.get('current')
+            previous = row.get('previous')
+            if isinstance(previous, dict):
+                previous = 'passive_marisa' if previous.get('profile') == 'evasive_keepaway' else previous.get('character')
+            lanes.append(dict(slot=row['slot'], current=current, previous=previous))
+        return lanes, None
     import psutil
     from sokurl_platform.bridge_shared import BridgeClient, BridgeUnavailable
 
@@ -230,6 +243,8 @@ def snapshot(run, probe, *, current_stage_only=False, after_game=0):
         win = int(outcome == f"p{seat + 1}_win") if outcome and seat in (0, 1) else None
         match = (row.get("context") or {}).get("match") or {}
         opponent = (match.get(f"player_{1 - seat}") or {}).get("character") if seat in (0, 1) else None
+        if str((row.get('context') or {}).get('opponent', '')).startswith('passive:'):
+            opponent = 'passive_marisa'
         games.append(dict(game=index, opponent=opponent, reward=scalar((row.get("episode") or {}).get("r")),
                           dealt=dealt, taken=taken,
                           net=dealt - taken if dealt is not None and taken is not None else None,
