@@ -25,6 +25,8 @@ parser.add_argument('--output',type=Path,required=True)
 parser.add_argument('--seed-start',type=int,default=0)
 parser.add_argument('--seed-count',type=int,default=10)
 parser.add_argument('--capture-context',action='store_true')
+parser.add_argument('--observation-intervention', choices=('none','danger_zero','enemy_id_history_zero'),
+                    default='none', help='Frozen diagnostic only; transform policy inputs, never native state or rewards')
 parser.add_argument('--completed-pressure-run',type=Path,
                     help='Evaluate its verified final.zip after a PASS pressure course; default is protected PPO5000')
 args=parser.parse_args()
@@ -61,7 +63,7 @@ bridge=Path('P:/SokuRL/runs/fresh-reset-new-roles-20261108/build/Release/SokuRLB
 check_file(bridge,bridge_sha)
 os.environ.update(SOKURL_GAME_DIR=str(out/'game'),SOKURL_ANIMATION_PLAYERS_ONLY='1',SOKURL_COMPACT_OBSERVATION='0',SOKURL_COMBAT_PROVENANCE_V10='1',SOKURL_WEATHER_HP_AUDIT='1',SOKURL_WEATHER_LOG_ROOT=str(out/'weather-records'))
 for k in ('SOKURL_FAST_RESET_PROVIDER','SOKURL_ISOLATED_GAME_ROOT'):os.environ.pop(k,None)
-report=dict(status='PREPARING',pid=os.getpid(),created=psutil.Process().create_time(),started=time.time(),checkpoint=str(checkpoint),checkpoint_sha256=expected,checkpoint_games=checkpoint_games,character=args.character,script=scripts_by_character[args.character],seeds=list(seeds),seats=[0,1],deterministic=True,training_updates=0,reward_binding=binding)
+report=dict(status='PREPARING',pid=os.getpid(),created=psutil.Process().create_time(),started=time.time(),checkpoint=str(checkpoint),checkpoint_sha256=expected,checkpoint_games=checkpoint_games,character=args.character,script=scripts_by_character[args.character],seeds=list(seeds),seats=[0,1],deterministic=True,training_updates=0,reward_binding=binding,observation_intervention=args.observation_intervention)
 atomic_json(out/'report.json',report)
 try:
  pins=identity();pins['files']['rl/tools/finetune_event_choice.py']=sha256(ROOT/'rl/tools/finetune_event_choice.py');pins['driver_sha256']=sha256(__file__)
@@ -80,7 +82,14 @@ try:
    base.audit_feedback=False
    for controller in base.controllers:controller.audit_feedback=False
    report.update(runtime_identity=backend.identity,status='EVALUATING');atomic_json(out/'report.json',report)
-   yield raw,FactualHistoryView(base),backend
+   view=FactualHistoryView(base)
+   if args.observation_intervention!='none':
+    from audit_danger_attention import intervene
+    append=view._append
+    def diagnostic_append(*a,**kw):
+     return intervene(append(*a,**kw),args.observation_intervention)
+    view._append=diagnostic_append
+   yield raw,view,backend
  evaluation.native_view=matchup
  with fast_runtime():
   rows=evaluation.evaluate(model,cfg,out,'evaluation',seeds,scripts,capture_context=args.capture_context)
