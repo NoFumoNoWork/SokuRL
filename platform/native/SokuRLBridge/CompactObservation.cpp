@@ -167,10 +167,15 @@ void fighter(std::uintptr_t address, unsigned character) {
     const auto maximum = value<std::uint32_t>(address + 0x5F0);
     const auto point = value<std::int32_t>(address + 0x5F4);
     const auto count = value<std::int32_t>(address + 0x5F8);
-    if (count < 0 || count > 5 || (count && (!table || !maximum || point < 0))) {
+    // The existing reader traverses display slots using the gauge-derived
+    // count. The actual hand count separately controls the selected-card read.
+    const auto visible = std::min(5, int(value<std::uint16_t>(address + 0x5E4) / 500)
+        + int(value<std::uint8_t>(address + 0x5E6)));
+    if (count < 0 || count > 5 || (count && !maximum)
+        || ((count || (maximum && visible)) && (!table || point < 0))) {
         valid = false; return;
     }
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; maximum && i < visible; ++i) {
         const auto slot = table + ((point + i) % maximum) * 4;
         region(slot, 4);
         const auto card = value<std::uint32_t>(slot);
