@@ -98,7 +98,8 @@ def self_choice(controller, native, decision):
     return INDEX[('5C', '6move', '5B', '4move', '2C', '5A')[decision % 6]]
 
 
-def run(args):
+def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_commands=None,
+        on_trial_complete=None):
     import psutil
     import torch
     from omegaconf import OmegaConf
@@ -125,8 +126,12 @@ def run(args):
         raise ValueError('Bounded4..12000F exact4F, one to four disjoint seeds required')
     if len(set(args.seeds)) != len(args.seeds):
         raise ValueError('Seeds must be disjoint')
-    if any((p.info['name'] or '').lower() == 'th123.exe' for p in psutil.process_iter(['name'])):
-        raise RuntimeError('Native resource must be released by other owners first')
+    for process in psutil.process_iter(['name', 'exe']):
+        if (process.info['name'] or '').lower() != 'th123.exe':
+            continue
+        executable = process.info['exe']
+        if owned_game_root is None or not executable or not Path(executable).resolve().is_relative_to(owned_game_root):
+            raise RuntimeError('Native resource must be released by other owners first')
     if psutil.virtual_memory().available < 3*2**30:
         raise RuntimeError('One native lane requires3GiB available including2GiB reserve')
     check(args.bridge, args.bridge_sha)
@@ -180,6 +185,8 @@ def run(args):
                      for p in players])
         observed_file.write(json.dumps(public)+'\n')
         current.update(frame=frame, segment=segment)
+        if on_native_frame is not None:
+            on_native_frame(output=out, row=public, events=data['native_combat_events'])
 
     def after_frame(slot, previous, following, commands, timestep):
         frame, segment = current['frame'], current['segment']
@@ -189,12 +196,19 @@ def run(args):
             prefix.observe(following[AGENTS[seat]], segment)
 
     class TeacherInterface:
-        def __init__(self, base, actor):
-            self.base, self.actor = base, actor
+        def __init__(self, base, actor, seat):
+            self.base, self.actor, self.seat = base, actor, seat
         def __getattr__(self, name):
             return getattr(self.base, name)
         def command(self, ignored):
-            return self.actor.act(world.observations[args.seat][AGENTS[args.seat]]).command
+            command = self.actor.act(world.observations[args.seat][AGENTS[self.seat]]).command
+            return command if modify_teacher_commands is None else modify_teacher_commands(self.seat, current['frame'], command)
+
+        def act(self, observation):
+            decision = self.actor.act(observation)
+            if modify_teacher_commands is None:
+                return decision
+            return replace(decision, command=modify_teacher_commands(self.seat, current['frame'], decision.command))
 
     try:
         torch.set_num_threads(1)
@@ -236,7 +250,9 @@ def run(args):
                 for seat, prefix in enumerate(prefixes):
                     prefix.observe(world.observations[args.seat][AGENTS[seat]], current['segment'])
                 if args.mode == 'teacher':
-                    world.interface = TeacherInterface(interface, god.spawn(seed ^ 0x724E))
+                    world.interface = TeacherInterface(interface, god.spawn(seed ^ 0x724E), args.seat)
+                    if modify_teacher_commands is not None:
+                        world.actors[args.seat] = TeacherInterface(interface, world.actors[args.seat], 1-args.seat)
                 trial.update(pid=batch.processes[args.seat].pid, context=world.context[args.seat],
                              reset=world.resets[0])
                 pins = pin_sources(out)
@@ -280,6 +296,8 @@ def run(args):
                     observation_files={f.name:sha(f) for f in folder.glob('*.npz')},
                     sidecar_files={f.name:sha(f) for f in folder.glob('*.jsonl')})
                 atomic_json(out/'report.json', report)
+                if on_trial_complete is not None:
+                    on_trial_complete(trial)
                 # Fresh process for next independent seed; no state/reset leak.
                 batch._close_slots((args.seat,))
             report['fast_runtime'] = fast
