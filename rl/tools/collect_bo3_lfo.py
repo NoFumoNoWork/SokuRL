@@ -5,6 +5,8 @@ Input truth is a separate audit sidecar. No nearest-frame pseudo-labels.
 """
 import argparse
 from dataclasses import replace
+import gzip
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,8 @@ import traceback
 import numpy as np
 
 from train_bo3_cards import DEFAULT_ENV, ROOT, check, sha
+
+BO3_SAFETY_FRAMES = 40000
 
 
 def teacher_row(row):
@@ -25,14 +29,18 @@ def teacher_row(row):
     return value
 
 
-def trajectory(rows, frames, *, teacher=True):
+def trajectory(rows, frames, *, teacher=True, full_match=False):
     from soku_rl.rl.lfo_observation import project_observations
     data = dict(schema='factual1547_v1', observations=np.stack(
         [teacher_row(x) if teacher else x for x in rows]),
         frames=np.asarray(frames, np.int64), episode_starts=np.arange(len(rows)) == 0)
     if data['frames'][0] != 0 or (np.diff(data['frames']) != 4).any():
         raise ValueError('Frame-zero causal prefix on exact4F grid required')
-    project_observations(data)  # Existing finite/schema/chronology validation.
+    if full_match:
+        if not teacher or data['frames'][-1] > BO3_SAFETY_FRAMES:
+            raise ValueError('Invalid full-match teacher trajectory')
+    else:
+        project_observations(data)  # Existing finite/schema/chronology validation.
     return data
 
 
@@ -50,6 +58,14 @@ def audit_transport(frame, commands, consumed, *, segment):
     return dict(segment=segment, frame=frame, consumed_frame=frame+1,
                 keys=keys, consumed=truth, card_transport_matches=matches,
                 source='audit_only_not_lfo')
+
+
+def record_unmodified_requests(audit, submitted, requests):
+    expected = {seat: (audit['frame'], command) for seat, command in enumerate(submitted)}
+    if requests != expected:
+        raise RuntimeError('Teacher requests were missing, out of order, or modified before submission')
+    audit['teacher_requested'] = audit['keys']
+    requests.clear()
 
 
 class TeacherPrefix:
@@ -73,11 +89,12 @@ class TeacherPrefix:
             self.rows.append(teacher_row(np.concatenate((current, self.ring.vector()))))
             self.frames.append(frame)
 
-    def save(self, path):
+    def save(self, path, *, full_match=False):
         from soku_rl.rl.lfo_observation import project_observations
-        data = trajectory(self.rows, self.frames)
+        data = trajectory(self.rows, self.frames, full_match=full_match)
         np.savez_compressed(path, **data)
-        np.savez_compressed(path.with_name(path.stem+'-1541.npz'), **project_observations(data))
+        if not full_match:
+            np.savez_compressed(path.with_name(path.stem+'-1541.npz'), **project_observations(data))
 
 
 def self_choice(controller, native, decision):
@@ -126,6 +143,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         raise ValueError('Bounded4..12000F exact4F, one to four disjoint seeds required')
     if len(set(args.seeds)) != len(args.seeds):
         raise ValueError('Seeds must be disjoint')
+    if args.raw_full_bo3 and (args.mode != 'teacher' or modify_teacher_commands is not None):
+        raise ValueError('Full raw BO3 requires two unmodified teacher controls')
     for process in psutil.process_iter(['name', 'exe']):
         if (process.info['name'] or '').lower() != 'th123.exe':
             continue
@@ -139,14 +158,18 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
     game = args.prepared_game.resolve() if args.prepared_game else out/'game'
     report = dict(schema='bo3_lfo_collection_v1', status='PREPARING', pid=os.getpid(),
         started=time.time(), mode=args.mode, seeds=args.seeds, seat=args.seat,
-        frames_per_trial=args.frames, ppo_updates=0, lfo_updates=0,
+        frames_per_trial=None if args.raw_full_bo3 else args.frames, ppo_updates=0, lfo_updates=0,
         bridge_sha256=args.bridge_sha, game=str(game), trials=[],
         teacher_inputs='audit sidecar only; never NPZ',
         observation_contract='factual1547_v1,4F,per-match/seat; executor299:303/327:329 zero',
         deck='existing configured Marisa deck; unmodified', weather='clear')
     atomic_json(out/'report.json', report)
     cfg = OmegaConf.to_container(OmegaConf.load(args.config), resolve=True)
-    episode = replace(EpisodeConfig.from_dict(cfg['episode']), max_frames=40000, combat_reward=None)
+    episode = replace(EpisodeConfig.from_dict(cfg['episode']), max_frames=BO3_SAFETY_FRAMES, combat_reward=None)
+    if args.raw_full_bo3:
+        report.update(termination='complete_bo3', round_forfeit_limit_frames=None,
+                      safety_horizon_frames=episode.max_frames,
+                      teacher_inputs='per-frame original requests, submissions and raw consumption for both seats')
     learning = replace(LearningConfig(**cfg['wrappers']), health_potential_scale=0.)
     interface = LearningInterface(episode, learning)
     scripts = package(args.config)
@@ -155,10 +178,11 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
     old_env = {}
     pins = {}
     current = {}
-    observed_file = audit_file = None
+    observed_file = audit_file = event_file = None
     prefixes = []
     raw_consumed = None
     book = None
+    requests = {}
 
     def env(key, value):
         old_env.setdefault(key, os.environ.get(key))
@@ -184,13 +208,19 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
             players=[{k:v for k,v in p.items() if k not in ('keys','deck')}
                      for p in players])
         observed_file.write(json.dumps(public)+'\n')
+        if event_file is not None:
+            event_file.write(json.dumps(dict(frame=frame, segment=segment, events=data['native_combat_events']),
+                                        separators=(',', ':'))+'\n')
         current.update(frame=frame, segment=segment)
         if on_native_frame is not None:
             on_native_frame(output=out, row=public, events=data['native_combat_events'])
 
     def after_frame(slot, previous, following, commands, timestep):
         frame, segment = current['frame'], current['segment']
-        row = audit_transport(frame-1, [commands[a] for a in AGENTS], raw_consumed, segment=segment)
+        submitted = [commands[a] for a in AGENTS]
+        row = audit_transport(frame-1, submitted, raw_consumed, segment=segment)
+        if args.raw_full_bo3:
+            record_unmodified_requests(row, submitted, requests)
         audit_file.write(json.dumps(row)+'\n')
         for seat, prefix in enumerate(prefixes):
             prefix.observe(following[AGENTS[seat]], segment)
@@ -200,15 +230,20 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
             self.base, self.actor, self.seat = base, actor, seat
         def __getattr__(self, name):
             return getattr(self.base, name)
+        def prepare_command(self, command):
+            frame = current['frame']
+            if args.raw_full_bo3:
+                if self.seat in requests:
+                    raise RuntimeError('Multiple teacher requests within one native input frame')
+                requests[self.seat] = frame, command
+            return command if modify_teacher_commands is None else modify_teacher_commands(self.seat, frame, command)
         def command(self, ignored):
             command = self.actor.act(world.observations[args.seat][AGENTS[self.seat]]).command
-            return command if modify_teacher_commands is None else modify_teacher_commands(self.seat, current['frame'], command)
+            return self.prepare_command(command)
 
         def act(self, observation):
             decision = self.actor.act(observation)
-            if modify_teacher_commands is None:
-                return decision
-            return replace(decision, command=modify_teacher_commands(self.seat, current['frame'], decision.command))
+            return replace(decision, command=self.prepare_command(decision.command))
 
     try:
         torch.set_num_threads(1)
@@ -228,7 +263,7 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         else:
             private_game(ROOT/'rl/runs/post-reboot-startup-20261101/game', game, bridge=args.bridge)
         configure_game(str(game))
-        batch = native_batch(7200, frame_hook=native_frame)
+        batch = native_batch(None if args.raw_full_bo3 else 7200, frame_hook=native_frame)
         batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, 'clear'
         batch.configure_observation(episode.backend_observation())
         with fast_runtime() as fast:
@@ -238,6 +273,9 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                 prefixes = [TeacherPrefix(), TeacherPrefix()]
                 observed_file = (folder/'observations.jsonl').open('w', encoding='utf8')
                 audit_file = (folder/'audit-inputs.jsonl').open('w', encoding='utf8')
+                event_path = folder/'native-events.jsonl.gz'
+                if args.raw_full_bo3:
+                    event_file = gzip.open(event_path, 'wt', encoding='utf8', compresslevel=1)
                 trial = dict(seed=seed, split=('teacher' if args.mode == 'teacher' else
                     ('fit' if index % 2 == 0 else 'calibration')), folder=str(folder), status='RUNNING')
                 report['trials'].append(trial)
@@ -251,7 +289,7 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                     prefix.observe(world.observations[args.seat][AGENTS[seat]], current['segment'])
                 if args.mode == 'teacher':
                     world.interface = TeacherInterface(interface, god.spawn(seed ^ 0x724E), args.seat)
-                    if modify_teacher_commands is not None:
+                    if modify_teacher_commands is not None or args.raw_full_bo3:
                         world.actors[args.seat] = TeacherInterface(interface, world.actors[args.seat], 1-args.seat)
                 trial.update(pid=batch.processes[args.seat].pid, context=world.context[args.seat],
                              reset=world.resets[0])
@@ -260,7 +298,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                 atomic_json(out/'report.json', report)
                 rows, frames, decisions = [obs[0].copy()], [0], []
                 start = time.perf_counter()
-                for decision in range(args.frames//4):
+                steps = count() if args.raw_full_bo3 else range(args.frames//4)
+                for decision in steps:
                     if (out/'STOP').exists():
                         break
                     native = decode_shared(base.current[0], schema=SCHEMA)
@@ -282,8 +321,18 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                         break
                 observed_file.close(); audit_file.close()
                 observed_file = audit_file = None
+                if event_file is not None:
+                    event_file.close()
+                    event_file = None
+                if args.raw_full_bo3 and len(world.games) != 1:
+                    trial.update(status='INCOMPLETE_MATCH', frames=current['frame'], partial_match=True)
+                    raise RuntimeError('Full BO3 ended without a native match terminal')
+                if args.raw_full_bo3:
+                    trial.update(status='EXPORTING', frames=current['frame'], matches=world.games,
+                                 round_forfeits=list(batch.forfeits))
+                    atomic_json(out/'report.json', report)
                 for seat, prefix in enumerate(prefixes):
-                    prefix.save(folder/f'teacher-seat{seat}.npz')
+                    prefix.save(folder/f'teacher-seat{seat}.npz', full_match=args.raw_full_bo3)
                 if args.mode == 'self':
                     data = trajectory(rows, frames, teacher=False)
                     np.savez_compressed(folder/'self.npz', **data)
@@ -295,6 +344,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                     partial_match=not bool(world.games),
                     observation_files={f.name:sha(f) for f in folder.glob('*.npz')},
                     sidecar_files={f.name:sha(f) for f in folder.glob('*.jsonl')})
+                if args.raw_full_bo3:
+                    trial['sidecar_files'][event_path.name] = sha(event_path)
                 atomic_json(out/'report.json', report)
                 if on_trial_complete is not None:
                     on_trial_complete(trial)
@@ -310,6 +361,7 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
     finally:
         if observed_file: observed_file.close()
         if audit_file: audit_file.close()
+        if event_file: event_file.close()
         if batch: batch.close()
         report['native_closed'] = batch is None or not batch.processes
         report['dll_restored'] = (game/'modules/SokuRLBridge/SokuRLBridge.dll').exists() and sha(
@@ -333,6 +385,8 @@ def parser():
     p.add_argument('--seeds', type=int, nargs='+', required=True)
     p.add_argument('--seat', type=int, choices=(0,1), default=0)
     p.add_argument('--frames', type=int, default=7200)
+    p.add_argument('--raw-full-bo3', action='store_true',
+                   help='Save both teachers unmodified on every frame through a complete BO3')
     return p
 
 

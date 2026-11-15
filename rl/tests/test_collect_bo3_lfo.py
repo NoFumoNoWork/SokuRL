@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from collect_bo3_lfo import teacher_row, trajectory, audit_transport, self_choice, parser
+from collect_bo3_lfo import teacher_row, trajectory, audit_transport, self_choice, parser, record_unmodified_requests
 from soku_rl.env.encoding import encode_action
 from soku_rl.policy.action65 import INDEX
 
@@ -27,6 +27,17 @@ def test_teacher_payload_exact_allowlist_and_full_prefix_grid():
             trajectory(rows, frames)
 
 
+def test_full_match_archive_preserves_4f_history_beyond_lfo_projection_limit():
+    rows = np.zeros((4500,1547), np.float32)
+    frames = np.arange(len(rows))*4
+    with pytest.raises(ValueError,match='4096'):
+        trajectory(rows,frames)
+    data = trajectory(rows,frames,full_match=True)
+    assert data['observations'].shape == (4500,1547)
+    assert data['frames'][-1] == 17996
+    assert data['episode_starts'].sum() == 1
+
+
 @pytest.mark.parametrize('column',[6,7])
 def test_actual_card_counter_transport_not_activation(column):
     keys = [0]*8; keys[column] = 1
@@ -39,6 +50,19 @@ def test_actual_card_counter_transport_not_activation(column):
     consumed[0][column] = 0
     with pytest.raises(RuntimeError,match='consumed'):
         audit_transport(16, commands, consumed, segment=2)
+
+
+def test_raw_teacher_audit_keeps_both_buttons_between_4f_decisions():
+    commands = [encode_action([0, 0, 1, 0, 0, 0, 1, 1]), encode_action([0]*8)]
+    consumed = [[0, 0, 2, 0, 0, 0, 1, 2], [0]*8]
+    row = audit_transport(17, commands, consumed, segment=2)
+    with pytest.raises(RuntimeError, match='modified'):
+        record_unmodified_requests(row, commands, {0: (16, commands[0]), 1: (17, commands[1])})
+    requests = {seat: (17, cmd) for seat, cmd in enumerate(commands)}
+    record_unmodified_requests(row, commands, requests)
+    assert row['teacher_requested'][0][6:] == [1, 1]
+    assert row['consumed'][0][6:] == [1, 2]
+    assert not requests
 
 
 def test_empty_hand_attempts_and_busy_executor_keep_real_semantics():

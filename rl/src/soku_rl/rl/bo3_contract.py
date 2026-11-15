@@ -21,12 +21,13 @@ class ContinuityError(ValueError):
 
 @dataclass(frozen=True)
 class BO3Config:
-    round_limit_frames: int = 7200
+    round_limit_frames: int | None = 7200
     wins_required: int = 2
 
     def __post_init__(self):
-        if type(self.round_limit_frames) is not int or self.round_limit_frames <= 0:
-            raise ValueError('Positive integer round frame limit required')
+        limit = self.round_limit_frames
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError('Round limit must be a positive integer or None')
         if type(self.wins_required) is not int or self.wins_required != 2:
             raise ValueError('This contract is exactly first-to-two rounds')
 
@@ -140,7 +141,8 @@ class BO3Accounting:
         if (not self.round_confirmed and self.pending is None
                 and (not new_round or min(state.hp) <= 0)):
             elapsed = state.frame-self.round_start
-            if elapsed > self.config.round_limit_frames:
+            limit = self.config.round_limit_frames
+            if limit is not None and elapsed > limit:
                 raise ContinuityError('Skipped deadline; unknown KO timing cannot be scored')
             if state.phase == 'battle':
                 if not synthetic:
@@ -153,7 +155,7 @@ class BO3Accounting:
                     self.pending = self._settlement(state, old.round, winner,
                                                     'double_ko' if winner is None else 'ko')
                     events.append('awaiting_native_score')
-                elif elapsed == self.config.round_limit_frames:
+                elif limit is not None and elapsed == limit:
                     self.pending = self._settlement(state, old.round, 1-self.student_seat, 'timeout')
                     request = True
                     events.append('forfeit_requested')

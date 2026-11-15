@@ -52,6 +52,14 @@ def test_two_timeouts_finish_match_only_on_native_second_score():
     assert duplicate.terminated and not duplicate.events and len(book.rounds)==2
 
 
+def test_natural_bo3_does_not_forfeit_at_the_training_round_limit():
+    book = BO3Accounting(0, BO3Config(round_limit_frames=None))
+    book.observe(fact())
+    assert not book.observe(fact(7200)).request_forfeit
+    assert book.observe(fact(8500,hp=(7000,0))).reason == 'ko'
+    assert book.observe(fact(8501,scores=(1,0),hp=(7000,0))).round_winner == 0
+
+
 def test_three_round_match_uses_native_continuity_and_refill_not_damage():
     book=BO3Accounting(1);book.observe(fact())
     book.observe(fact(100,hp=(0,7000)))
