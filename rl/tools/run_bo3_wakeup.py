@@ -85,6 +85,7 @@ def main():
     side.mkdir(parents=True)
 
     def wake(event, message):
+        message = '【自动唤醒】' + message
         path = side/f'{event}.json'
         payload = dict(event=event, timestamp=time.time(), message=message, output=str(output))
         with path.open('x', encoding='utf-8') as record:
