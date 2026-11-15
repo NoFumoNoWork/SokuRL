@@ -145,6 +145,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         raise ValueError('Seeds must be disjoint')
     if args.raw_full_bo3 and (args.mode != 'teacher' or modify_teacher_commands is not None):
         raise ValueError('Full raw BO3 requires two unmodified teacher controls')
+    if args.reuse_game and not args.raw_full_bo3:
+        raise ValueError('Process reuse is scoped to full raw teacher BO3')
     for process in psutil.process_iter(['name', 'exe']):
         if (process.info['name'] or '').lower() != 'th123.exe':
             continue
@@ -169,6 +171,7 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
     if args.raw_full_bo3:
         report.update(termination='complete_bo3', round_forfeit_limit_frames=None,
                       safety_horizon_frames=episode.max_frames,
+                      reuse_game=args.reuse_game,
                       teacher_inputs='per-frame original requests, submissions and raw consumption for both seats')
     learning = replace(LearningConfig(**cfg['wrappers']), health_potential_scale=0.)
     interface = LearningInterface(episode, learning)
@@ -183,6 +186,7 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
     raw_consumed = None
     book = None
     requests = {}
+    cold_inventory = {}
 
     def env(key, value):
         old_env.setdefault(key, os.environ.get(key))
@@ -281,6 +285,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                 report['trials'].append(trial)
                 world = BO3World(batch, episode, interface, dict(MarisaGod=god), seed, 1,
                                  on_frame=after_frame)
+                if args.reuse_game:
+                    world.cold_inventory = cold_inventory
                 raw = BO3Vec(world, slots=(args.seat,))
                 base = Action65View(raw, interface, scripts)
                 view = FactualHistoryView(base)
@@ -293,6 +299,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                         world.actors[args.seat] = TeacherInterface(interface, world.actors[args.seat], 1-args.seat)
                 trial.update(pid=batch.processes[args.seat].pid, context=world.context[args.seat],
                              reset=world.resets[0])
+                if args.reuse_game and index and trial['reset']['same_pid'] is not True:
+                    raise RuntimeError('Expected an in-process reset after the previous native BO3')
                 pins = pin_sources(out)
                 report['status'] = 'COLLECTING'
                 atomic_json(out/'report.json', report)
@@ -349,8 +357,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                 atomic_json(out/'report.json', report)
                 if on_trial_complete is not None:
                     on_trial_complete(trial)
-                # Fresh process for next independent seed; no state/reset leak.
-                batch._close_slots((args.seat,))
+                if not args.reuse_game:
+                    batch._close_slots((args.seat,))
             report['fast_runtime'] = fast
         for name, digest in pins.items():
             check(ROOT/name, digest)
@@ -387,6 +395,8 @@ def parser():
     p.add_argument('--frames', type=int, default=7200)
     p.add_argument('--raw-full-bo3', action='store_true',
                    help='Save both teachers unmodified on every frame through a complete BO3')
+    p.add_argument('--reuse-game', action='store_true',
+                   help='Reuse the private game process between complete raw teacher matches')
     return p
 
 
