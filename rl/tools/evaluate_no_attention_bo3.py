@@ -37,6 +37,34 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def evaluation_arms(args, original, migrated):
+    if args.training_report is None and args.reference is None:
+        return args.seed, {}, [('original', FactualHistoryPPO, original), ('pooled', NoAttentionPPO, migrated)]
+    if args.training_report is None or args.reference is None:
+        raise ValueError('Final checkpoint evaluation requires both training and reference receipts')
+    training = json.loads(args.training_report.read_bytes())
+    reference = json.loads(args.reference.read_bytes())
+    if (training['status'] != 'COMPLETE' or training['target'] not in (400, 800)
+            or len(training['games']) != training['target'] or training['bc_updates'] != 0
+            or not training['native_closed'] or not training['bridge_verified']):
+        raise ValueError('Final checkpoint evaluation requires a completed pure PPO stage')
+    if (training['inputs']['pair'] != sha(args.reference)
+            or training['inputs']['migration'] != sha(args.migration)
+            or training['inputs']['bridge'] != args.bridge_sha
+            or training['inputs']['env'] != sha(DEFAULT_ENV)
+            or reference['status'] != 'COMPLETE' or not reference['native_closed'] or not reference['bridge_verified']
+            or len(reference['arms']['original']['games']) != 8):
+        raise ValueError('Reference evaluation must match the original PPO stage inputs')
+    receipt = training['checkpoint']
+    if receipt['completed'] != training['target'] or sha(receipt['path']) != receipt['sha256']:
+        raise ValueError('Final checkpoint ledger changed')
+    checkpoint = json.loads(Path(receipt['path']).read_bytes())
+    path = Path(checkpoint['model'])
+    if checkpoint['games'] != training['games'] or sha(path) != checkpoint['model_sha256']:
+        raise ValueError('Final checkpoint model or match ledger changed')
+    return reference['seed'], {'original': reference['arms']['original']}, [('trained', NoAttentionPPO, path)]
+
+
 def run(args):
     if not args.output.resolve().is_relative_to(Path('P:/SokuRL/runs').resolve()):
         raise ValueError('Private native evaluation requires project P storage')
@@ -47,6 +75,7 @@ def run(args):
     if (migration['status'] != 'COMPLETE' or sha(original) != migration['source_sha256']
             or sha(migrated) != migration['checkpoint_sha256'] or sha(args.bridge) != args.bridge_sha):
         raise ValueError('Checkpoint or native bridge does not match its verified receipt')
+    seed, prior_arms, arms = evaluation_arms(args, original, migrated)
 
     out = args.output.resolve()
     out.mkdir()
@@ -62,7 +91,9 @@ def run(args):
                 'SOKURL_COMBAT_EVENTS', 'SOKURL_COMBAT_PROVENANCE_V10'):
         os.environ.pop(key, None)
     path = out/'report.json'
-    report = dict(status='PREPARING', seed=args.seed, arms={}, optimizer_steps=0, matches_per_lane=2)
+    report = dict(status='PREPARING', seed=seed, arms=prior_arms, optimizer_steps=0, matches_per_lane=2)
+    if args.reference:
+        report['original_reference'] = dict(path=str(args.reference), sha256=sha(args.reference))
     atomic_json(path, report)
     torch.set_num_threads(1)
     batch = None
@@ -71,25 +102,27 @@ def run(args):
         configure_game(str(game))
         report['status'] = 'RUNNING'
         with fast_runtime(), torch.inference_mode():
-            for name, cls, model_path in (('original', FactualHistoryPPO, original),
-                                          ('pooled', NoAttentionPPO, migrated)):
+            for name, cls, model_path in arms:
+                model_digest = sha(model_path)
                 model = cls.load(model_path, device='cpu')
                 policy = model.policy
                 policy.set_training_mode(False)
+                counters = model.num_timesteps, model._n_updates
                 batch = native_batch(None, lanes=LANES, allow_terminal_double_ko=True)
                 batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
                 batch.configure_observation(episode.backend_observation())
                 world = BO3World(batch, episode, interface, {'MarisaGod': OriginalGodPolicy(scripts, '01_marisa_main.ai')},
-                                 args.seed, 2, lanes=LANES)
+                                 seed, 2, lanes=LANES)
                 raw = BO3Vec(world)
                 view = FactualHistoryView(Action63View(raw, interface, scripts))
                 obs = view.reset()
                 starts = np.ones(4, dtype=bool)
                 states = {i: tuple(torch.zeros(policy.lstm_hidden_state_shape) for _ in range(2)) for i in range(4)}
-                rngs = {i: np.random.default_rng(np.random.SeedSequence([args.seed, i, 167])) for i in range(4)}
+                rngs = {i: np.random.default_rng(np.random.SeedSequence([seed, i, 167])) for i in range(4)}
                 history = type('RetirementHistory', (), {})()
                 history.histories = [None]*4
-                arm = dict(games=world.games, resets=world.resets, policy_seconds=0.)
+                arm = dict(games=world.games, resets=world.resets, policy_seconds=0.,
+                           checkpoint=str(model_path), checkpoint_sha256=model_digest)
                 report['arms'][name] = arm
                 atomic_json(path, report)
                 wall = time.perf_counter()
@@ -119,6 +152,8 @@ def run(args):
                 if len(world.games) != 8 or len(world.resets) != 8 or any(
                         not row['same_pid'] for row in world.resets if row['match_ordinal'] > 0):
                     raise RuntimeError('Did not verify two full BO3s per lane and same-process reset')
+                if counters != (model.num_timesteps, model._n_updates) or sha(model_path) != model_digest:
+                    raise RuntimeError('Frozen evaluation checkpoint or counters changed')
                 batch.close()
                 atomic_json(path, report)
         contexts = [sorted((g['lane_id'], g['context']['match_ordinal'], g['context']['world_seed'],
@@ -144,6 +179,8 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument('--bridge-sha', required=True)
     parser.add_argument('--seed', type=int, default=2026111717)
+    parser.add_argument('--training-report', type=Path)
+    parser.add_argument('--reference', type=Path)
     run(parser.parse_args())
 
 
