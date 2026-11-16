@@ -1,6 +1,7 @@
 """Action65 card decisions over an intact, frozen factual Action63 actor."""
 
 import math
+from copy import deepcopy
 
 import numpy as np
 import torch
@@ -58,7 +59,7 @@ class CardHandResidual(nn.Module):
         nn.init.zeros_(self.output[-1].weight)
         nn.init.constant_(self.output[-1].bias, math.log(.01 / .98))
 
-    def forward(self, observations, actor, used):
+    def hand_features(self, observations, used):
         if used.shape != (len(observations), HISTORY_WIDTH):
             raise ValueError('One confirmed-card history row per observation required')
         hand = observations[:, HAND_START:HAND_START + 2 * HAND_SLOTS]
@@ -67,12 +68,35 @@ class CardHandResidual(nn.Module):
         hand_count = (card_ids >= 0).sum(dim=1, keepdim=True)
         selected_cost = costs[:, :1]
         affordable = (selected_cost > 0) & (selected_cost <= hand_count) & (card_ids[:, :1] >= 0)
-        facts = torch.cat((self.card_embedding(card_ids + 1).flatten(1), costs / HAND_SLOTS,
-                           hand_count / HAND_SLOTS, affordable.to(actor.dtype),
-                           self.card_embedding(used[:, 0].long() + 1),
-                           used[:, 1:2].clamp_min(0).log1p() / 10,
-                           self.used_counts(used[:, 2:].log1p())), dim=1)
-        return self.output(torch.cat((actor, facts), dim=1))
+        return torch.cat((self.card_embedding(card_ids + 1).flatten(1), costs / HAND_SLOTS,
+                          hand_count / HAND_SLOTS, affordable.to(observations.dtype),
+                          self.card_embedding(used[:, 0].long() + 1),
+                          used[:, 1:2].clamp_min(0).log1p() / 10,
+                          self.used_counts(used[:, 2:].log1p())), dim=1)
+
+    def forward(self, observations, actor, used):
+        return self.output(torch.cat((actor, self.hand_features(observations, used)), dim=1))
+
+
+class RecurrentCardResidual(CardHandResidual):
+    """Independent spatial and recurrent actor for E/F; one causal seat at a time."""
+
+    def __init__(self, base):
+        super().__init__()
+        self.features = deepcopy(base.features_extractor)
+        self.lstm = deepcopy(base.lstm_actor)
+        self.actor = nn.Sequential(nn.Linear(self.lstm.hidden_size + self.lstm.input_size, 128),
+                                   nn.LayerNorm(128), nn.GELU())
+        self.hand_to_lstm = nn.Linear(self.output[0].in_features - 128, self.lstm.input_size, bias=False)
+        nn.init.zeros_(self.hand_to_lstm.weight)
+        self.requires_grad_(True)
+
+    def forward(self, observations, used, state=None):
+        facts = self.hand_features(observations, used)
+        features = self.features(observations) + self.hand_to_lstm(facts)
+        recurrent, state = self.lstm(features.unsqueeze(1), state)
+        actor = self.actor(torch.cat((recurrent.squeeze(1), features), dim=1))
+        return self.output(torch.cat((actor, facts), dim=1)), state
 
 
 class FrozenAction63WithCards:
@@ -86,7 +110,7 @@ class FrozenAction63WithCards:
         self.base.requires_grad_(False)
         self.residual = residual
 
-    def get_distribution(self, observations, state, starts, used):
+    def ordinary_distribution(self, observations, state, starts):
         # The Action65 executor normalizes active command codes by 65. During
         # E/F execution, Action63 has no equivalent active code. Supply idle to
         # the base and apply the existing forced continuation mask below.
@@ -100,6 +124,20 @@ class FrozenAction63WithCards:
             actor = self.base.mlp_extractor.forward_actor(latent) + self.base.history_encoder(base_obs[:, 1481:])
             ordinary = self.base._distribution(base_obs, actor).distribution.logits
             ordinary = ordinary.masked_fill(~mask[:, :63], -torch.inf).log_softmax(dim=1)
-        cards = self.residual(observations, actor, used).masked_fill(~mask[:, 63:], -torch.inf)
-        distribution = CategoricalDistribution(65).proba_distribution(torch.cat((ordinary, cards), dim=1))
-        return distribution, next_state
+        return base_obs, ordinary, actor, mask[:, 63:], next_state
+
+    def get_distribution(self, observations, state, starts, used):
+        _, ordinary, actor, mask, next_state = self.ordinary_distribution(observations, state, starts)
+        cards = self.residual(observations, actor, used).masked_fill(~mask, -torch.inf)
+        return CategoricalDistribution(65).proba_distribution(torch.cat((ordinary, cards), dim=1)), next_state
+
+
+class FrozenAction63WithRecurrentCards(FrozenAction63WithCards):
+    def get_distribution(self, observations, state, starts, used):
+        base_state, card_state = state
+        base_obs, ordinary, _, mask, next_base = self.ordinary_distribution(observations, base_state, starts)
+        if len(observations) != 1 or starts.numel() != 1:
+            raise ValueError('Use separate policy state for each live seat')
+        cards, next_card = self.residual(base_obs, used, None if starts.item() else card_state)
+        joint = torch.cat((ordinary, cards.masked_fill(~mask, -torch.inf)), dim=1)
+        return CategoricalDistribution(65).proba_distribution(joint), (next_base, next_card)
