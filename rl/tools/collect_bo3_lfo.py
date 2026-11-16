@@ -29,7 +29,7 @@ def teacher_row(row):
     return value
 
 
-def trajectory(rows, frames, *, teacher=True, full_match=False):
+def trajectory(rows, frames, *, teacher=True, full_match=False, safety_horizon=BO3_SAFETY_FRAMES):
     from soku_rl.rl.lfo_observation import project_observations
     data = dict(schema='factual1547_v1', observations=np.stack(
         [teacher_row(x) if teacher else x for x in rows]),
@@ -37,7 +37,7 @@ def trajectory(rows, frames, *, teacher=True, full_match=False):
     if data['frames'][0] != 0 or (np.diff(data['frames']) != 4).any():
         raise ValueError('Frame-zero causal prefix on exact4F grid required')
     if full_match:
-        if not teacher or data['frames'][-1] > BO3_SAFETY_FRAMES:
+        if not teacher or data['frames'][-1] > safety_horizon:
             raise ValueError('Invalid full-match teacher trajectory')
     else:
         project_observations(data)  # Existing finite/schema/chronology validation.
@@ -89,9 +89,9 @@ class TeacherPrefix:
             self.rows.append(teacher_row(np.concatenate((current, self.ring.vector()))))
             self.frames.append(frame)
 
-    def save(self, path, *, full_match=False):
+    def save(self, path, *, full_match=False, safety_horizon=BO3_SAFETY_FRAMES):
         from soku_rl.rl.lfo_observation import project_observations
-        data = trajectory(self.rows, self.frames, full_match=full_match)
+        data = trajectory(self.rows, self.frames, full_match=full_match, safety_horizon=safety_horizon)
         np.savez_compressed(path, **data)
         if not full_match:
             np.savez_compressed(path.with_name(path.stem+'-1541.npz'), **project_observations(data))
@@ -116,7 +116,8 @@ def self_choice(controller, native, decision):
 
 
 def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_commands=None,
-        on_trial_complete=None, next_seed=None, on_trial_error=None):
+        on_trial_complete=None, next_seed=None, on_trial_error=None,
+        safety_horizon=BO3_SAFETY_FRAMES):
     import psutil
     import torch
     from omegaconf import OmegaConf
@@ -149,6 +150,9 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         raise ValueError('Process reuse is scoped to full raw teacher BO3')
     if next_seed is not None and (not args.reuse_game or len(args.seeds) != 1):
         raise ValueError('Dynamic dispatch requires one initial seed and in-process reset')
+    if safety_horizon != BO3_SAFETY_FRAMES and (not args.raw_full_bo3 or len(args.seeds) != 1
+            or args.reuse_game or not BO3_SAFETY_FRAMES < safety_horizon <= 50000):
+        raise ValueError('Extended horizon requires one isolated raw BO3, at most 50000 frames')
     for process in psutil.process_iter(['name', 'exe']):
         if (process.info['name'] or '').lower() != 'th123.exe':
             continue
@@ -169,7 +173,7 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         deck='existing configured Marisa deck; unmodified', weather='clear')
     atomic_json(out/'report.json', report)
     cfg = OmegaConf.to_container(OmegaConf.load(args.config), resolve=True)
-    episode = replace(EpisodeConfig.from_dict(cfg['episode']), max_frames=BO3_SAFETY_FRAMES, combat_reward=None)
+    episode = replace(EpisodeConfig.from_dict(cfg['episode']), max_frames=safety_horizon, combat_reward=None)
     if args.raw_full_bo3:
         report.update(termination='complete_bo3', round_forfeit_limit_frames=None,
                       safety_horizon_frames=episode.max_frames,
@@ -344,7 +348,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
                                  round_forfeits=list(batch.forfeits))
                     atomic_json(out/'report.json', report)
                 for seat, prefix in enumerate(prefixes):
-                    prefix.save(folder/f'teacher-seat{seat}.npz', full_match=args.raw_full_bo3)
+                    prefix.save(folder/f'teacher-seat{seat}.npz', full_match=args.raw_full_bo3,
+                                safety_horizon=safety_horizon)
                 if args.mode == 'self':
                     data = trajectory(rows, frames, teacher=False)
                     np.savez_compressed(folder/'self.npz', **data)
