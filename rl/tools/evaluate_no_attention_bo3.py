@@ -65,6 +65,22 @@ def evaluation_arms(args, original, migrated):
     return reference['seed'], {'original': reference['arms']['original']}, [('trained', NoAttentionPPO, path)]
 
 
+def offline_comparison(export, migration, original, trained):
+    from calibrate_no_attention_ppo import compare
+
+    index = export/'report.json'
+    archive = json.loads(index.read_bytes())
+    seeds = set(migration['seeds']['validation'])
+    rows = [row for row in archive['sources'] if row['split'] == 'validation' and row['seed'] in seeds]
+    if archive['status'] != 'COMPLETE' or {row['seed'] for row in rows} != seeds or len(rows) != len(seeds):
+        raise ValueError('Require the original migration holdout seeds')
+    baseline = FactualHistoryPPO.load(original, device='cpu').policy
+    final = NoAttentionPPO.load(trained, device='cpu').policy
+    baseline.set_training_mode(False)
+    final.set_training_mode(False)
+    return dict(dataset_sha256=sha(index), seeds=sorted(seeds), **compare(baseline, final, rows, export))
+
+
 def run(args):
     if not args.output.resolve().is_relative_to(Path('P:/SokuRL/runs').resolve()):
         raise ValueError('Private native evaluation requires project P storage')
@@ -98,6 +114,9 @@ def run(args):
     torch.set_num_threads(1)
     batch = None
     try:
+        if args.holdout_export is not None:
+            report['offline'] = offline_comparison(args.holdout_export, migration, original, arms[-1][2])
+            atomic_json(path, report)
         private_game(ROOT/'rl/runs/post-reboot-startup-20261101/game', game, bridge=args.bridge)
         configure_game(str(game))
         report['status'] = 'RUNNING'
@@ -181,6 +200,7 @@ def main():
     parser.add_argument('--seed', type=int, default=2026111717)
     parser.add_argument('--training-report', type=Path)
     parser.add_argument('--reference', type=Path)
+    parser.add_argument('--holdout-export', type=Path, help='Also compare on the original migration holdout')
     run(parser.parse_args())
 
 
