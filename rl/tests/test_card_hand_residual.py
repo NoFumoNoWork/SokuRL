@@ -1,0 +1,47 @@
+import numpy as np
+import torch
+from gymnasium import spaces
+
+from soku_rl.rl.action_state_history_bc import OFFSETS
+from soku_rl.rl.card_hand_residual import (
+    CardHandResidual, FrozenAction63WithCards, confirmed_card_history,
+)
+from soku_rl.rl.danger_contract import ACTION63_CONTROL_INDEX
+from soku_rl.rl.factual_history_ppo import CurrentFeatures1547, FactualHistoryPolicy, policy_kwargs
+
+
+def test_history_counts_only_confirmed_self_cards_through_the_current_frame():
+    records = [dict(frame=3, seat=0, card_id=200), dict(frame=4, seat=1, card_id=202),
+               dict(frame=8, seat=0, card_id=200)]
+    history = confirmed_card_history(records, seat=0, frames=[0, 3, 4, 8, 9])
+    np.testing.assert_array_equal(history[:, :2], [[-1, -1], [200, 0], [200, 1], [200, 0], [200, 1]])
+    np.testing.assert_array_equal(history[:, 2 + 200], [0, 1, 1, 2, 2])
+    assert not history[:, 2 + 202].any()
+
+
+def test_card_head_update_cannot_change_ordinary_conditional_distribution():
+    torch.set_num_threads(1)
+    kwargs = dict(policy_kwargs(), features_extractor_class=CurrentFeatures1547)
+    source = FactualHistoryPolicy(spaces.Box(-np.inf, np.inf, (1547,), np.float32),
+                                  spaces.Discrete(63), lambda _: 0.001, **kwargs)
+    head = CardHandResidual()
+    policy = FrozenAction63WithCards(source, head)
+    opt = torch.optim.Adam(head.parameters(), lr=0.01)
+    observations = torch.zeros(3, 1547)
+    observations[:, -len(OFFSETS)] = 1
+    observations[:, ACTION63_CONTROL_INDEX] = torch.tensor([0, 1, 63]) / 65
+    original = observations.clone()
+    original[:, ACTION63_CONTROL_INDEX] = torch.tensor([0, 1, 63]) / 63
+    used = torch.from_numpy(confirmed_card_history([], seat=0, frames=[0, 4, 8]))
+    state = tuple(torch.zeros(source.lstm_hidden_state_shape) for _ in range(2))
+    starts = torch.tensor([1., 0., 0.])
+    prior, _ = source.get_distribution(original, state, starts)
+    before, _ = policy.get_distribution(observations, state, starts, used)
+    loss = -before.distribution.logits[0, 64]
+    loss.backward()
+    opt.step()
+    assert all(p.grad is None for p in source.parameters())
+    after, _ = policy.get_distribution(observations, state, starts, used)
+    assert after.distribution.probs[0, 64] > before.distribution.probs[0, 64]
+    ordinary = after.distribution.probs[:, :63]
+    torch.testing.assert_close(ordinary / ordinary.sum(1, keepdim=True), prior.distribution.probs)

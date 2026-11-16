@@ -1,4 +1,4 @@
-"""Two matched BO3 pairs, frozen PPO1600 migration versus one LfO update."""
+"""Compare two frozen policies on matched BO3 pairs."""
 
 import argparse
 import json
@@ -21,10 +21,12 @@ def run(args):
     from soku_rl.env.hisouten_env import EpisodeConfig
     from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
     from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, LANES, native_batch, retire_lanes
+    from soku_rl.rl.card_hand_residual import CardHandResidual, FrozenAction63WithCards, confirmed_card_history
     from soku_rl.rl.card_use_accounting import CardUseAccounting
     from soku_rl.rl.cross_teaching import OriginalGodPolicy
+    from soku_rl.rl.danger_contract import FIGHTER_WIDTH
     from soku_rl.rl.factual65_policy import Action65View, CardFactualPPO
-    from soku_rl.rl.factual_history_ppo import FactualHistoryView
+    from soku_rl.rl.factual_history_ppo import FactualHistoryPPO, FactualHistoryView
     from soku_rl.rl.fast_rollout import fast_runtime
     from soku_rl.rl.passive_opponents import PassiveOpponent
     from soku_rl.rl.source_stream import atomic_json
@@ -39,6 +41,10 @@ def run(args):
     check(game/'modules/SokuRLBridge/SokuRLBridge.dll', args.bridge_sha)
     checkpoints = {'baseline': args.baseline.resolve(), 'lfo': args.candidate.resolve()}
     source_hashes = {name: sha(path) for name, path in checkpoints.items()}
+    residual_path = args.candidate_hand_residual
+    if residual_path is not None:
+        residual_path = residual_path.resolve()
+        residual_sha = sha(residual_path)
     if len(set(source_hashes.values())) != 2:
         raise ValueError('Distinct baseline and candidate checkpoints required')
     torch.set_num_threads(1)
@@ -47,6 +53,8 @@ def run(args):
                   ppo_updates=0, lfo_updates=0, match_quota=4, rounds_limit=7200,
                   checkpoints={name: dict(path=str(path), sha256=source_hashes[name])
                                for name, path in checkpoints.items()}, arms={})
+    if residual_path is not None:
+        report['candidate_hand_residual'] = dict(path=str(residual_path), sha256=residual_sha)
     atomic_json(out/'report.json', report)
     config = OmegaConf.to_container(OmegaConf.load(args.config), resolve=True)
     episode = replace(EpisodeConfig.from_dict(config['episode']), max_frames=31600, combat_reward=None)
@@ -77,9 +85,11 @@ def run(args):
                                  details.get('native_combat_events'), complete='native_combat_events' in details)
         world.card_counts[slot] = card_books[slot].summary()
 
-    def select(policy, row, state, start, rng):
+    def select(policy, row, state, start, rng, used=None):
+        kwargs = {} if used is None else dict(used=torch.from_numpy(used))
         with torch.no_grad():
-            dist, state = policy.get_distribution(torch.as_tensor(row[None]), state, torch.tensor([float(start)]))
+            dist, state = policy.get_distribution(torch.as_tensor(row[None]), state, torch.tensor([float(start)]),
+                                                  **kwargs)
         probabilities = dist.distribution.probs[0].numpy().astype(np.float64)
         # A separate identical stream per paired lane. The uniform draw is not
         # affected by the relative completion time of the other match.
@@ -92,8 +102,15 @@ def run(args):
         pins = pin_sources(out)
         with fast_runtime():
             for name, checkpoint in checkpoints.items():
-                model = CardFactualPPO.load(checkpoint, device='cpu')
+                use_residual = name == 'lfo' and residual_path is not None
+                model_class = FactualHistoryPPO if use_residual else CardFactualPPO
+                model = model_class.load(checkpoint, device='cpu')
                 model.policy.eval()
+                policy = model.policy
+                if use_residual:
+                    residual = CardHandResidual()
+                    residual.load_state_dict(torch.load(residual_path, map_location='cpu', weights_only=True))
+                    policy = FrozenAction63WithCards(policy, residual.eval())
                 counters = (model.num_timesteps, model._n_updates)
                 batch = native_batch(7200, frame_hook=hook)
                 batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, 'clear'
@@ -116,7 +133,14 @@ def run(args):
                 for step in range(7901):
                     actions = []
                     for index, slot in enumerate(raw.slots):
-                        action, states[slot] = select(model.policy, obs[index], states[slot], starts[index], rngs[slot])
+                        used = None
+                        if use_residual:
+                            book = card_books[slot]
+                            frame = int(obs[index, 8 + 2 * FIGHTER_WIDTH])
+                            if book.frame != frame or not book.available[book.student_seat]:
+                                raise RuntimeError('Confirmed-card history is unavailable for this decision')
+                            used = confirmed_card_history(book.records, seat=book.student_seat, frames=[frame])
+                        action, states[slot] = select(policy, obs[index], states[slot], starts[index], rngs[slot], used)
                         actions.append(action)
                         if action in (63, 64):
                             attempts[slot][action-63] += 1
@@ -138,6 +162,8 @@ def run(args):
                 atomic_json(out/'report.json', report)
         for relative, digest in pins.items():
             check(Path(__file__).resolve().parents[2]/relative, digest)
+        if residual_path is not None:
+            check(residual_path, residual_sha)
         if report['arms']['baseline']['lanes'] != report['arms']['lfo']['lanes']:
             raise RuntimeError('Frozen pairing identities diverged')
         report['status'] = 'PASS'
@@ -166,6 +192,8 @@ def main():
     parser.add_argument('--bridge-sha', required=True)
     parser.add_argument('--config', type=Path, default=DEFAULT_ENV)
     parser.add_argument('--seed', type=int, default=2026111217)
+    parser.add_argument('--candidate-hand-residual', type=Path,
+                        help='Load a separate card head over a factual Action63 candidate')
     run(parser.parse_args())
 
 

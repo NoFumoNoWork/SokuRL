@@ -143,7 +143,8 @@ class CardFactualPolicy(RecurrentActorCriticPolicy):
             dict(params=branch,group_name='state_residual_no_enemy_id',eps=1e-8)],
             lr=lr_schedule(1),**self.optimizer_kwargs)
 
-    def action_masks(self,obs):
+    @staticmethod
+    def action_masks(obs):
         chars = obs[:,ACTION63_CHARACTER_INDEX]
         if not ((chars==chars.round()) & (chars>=0) & (chars<=1)).all():
             raise ValueError('Supported learner character required')
