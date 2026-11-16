@@ -4,6 +4,7 @@ from copy import deepcopy
 import pytest
 from sokurl_platform.match_state import MatchState
 from soku_rl.rl.bo3_contract import BO3Accounting, BO3Config, ContinuityError, passive_opponent_contract
+from soku_rl.rl.bo3_result_reward import BO3ResultReward, BO3ResultRewardConfig
 
 
 def fact(frame=0, round=0, scores=(0,0), hp=(10000,10000), phase='battle', match=1):
@@ -122,6 +123,37 @@ def test_double_ko_waits_for_native_single_winner_without_inventing_result():
     assert step.reason=='double_ko' and not step.request_forfeit and not book.rounds
     step=book.observe(fact(7201,scores=(0,1),hp=(0,0)))
     assert step.round_winner==1 and not step.terminated
+
+
+@pytest.mark.parametrize('allow_terminal_double_ko', [False, True])
+def test_atomic_terminal_double_ko_preserves_native_score_and_has_no_round_winner(allow_terminal_double_ko):
+    book = BO3Accounting(0, BO3Config(round_limit_frames=None,
+                                      allow_terminal_double_ko=allow_terminal_double_ko))
+    reward = BO3ResultReward(0, BO3ResultRewardConfig(-1000, 10000, -10000, 10000))
+    for state in (fact(), fact(10, hp=(0, 500)), fact(11, round=1, hp=(0, 500), scores=(0, 1)),
+                  fact(300, round=1, scores=(0, 1)), fact(20920, round=1, scores=(0, 1), hp=(357, 281))):
+        reward.step(book.observe(state))
+    final = fact(20921, round=2, scores=(1, 2), hp=(0, 0))
+    if not allow_terminal_double_ko:
+        with pytest.raises(ContinuityError, match='Non-single native score change'):
+            book.observe(final)
+        assert book.scores == (0, 1)
+        return
+
+    result = book.observe(final)
+    assert result.terminated and result.match_winner == 1 and result.round_winner is None
+    assert result.scores == (1, 2) and result.reason == 'double_ko'
+    assert (result.damage_dealt, result.damage_taken) == (281, 357)
+    assert book.rounds[-1]['winner'] is None and book.rounds[-1]['scores'] == (1, 2)
+    assert reward.step(result).reward == -1
+    assert reward.step(book.observe(final)).reward == 0
+
+
+def test_terminal_double_ko_opt_in_does_not_accept_a_nonterminal_dual_score():
+    book = BO3Accounting(0, BO3Config(round_limit_frames=None, allow_terminal_double_ko=True))
+    book.observe(fact())
+    with pytest.raises(ContinuityError, match='Non-single native score change'):
+        book.observe(fact(1, round=1, scores=(1, 1), hp=(0, 0)))
 
 
 def test_synthetic_zero_without_timeout_is_rejected():

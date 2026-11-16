@@ -23,6 +23,7 @@ class ContinuityError(ValueError):
 class BO3Config:
     round_limit_frames: int | None = 7200
     wins_required: int = 2
+    allow_terminal_double_ko: bool = False
 
     def __post_init__(self):
         limit = self.round_limit_frames
@@ -30,6 +31,8 @@ class BO3Config:
             raise ValueError('Round limit must be a positive integer or None')
         if type(self.wins_required) is not int or self.wins_required != 2:
             raise ValueError('This contract is exactly first-to-two rounds')
+        if type(self.allow_terminal_double_ko) is not bool:
+            raise ValueError('Terminal double KO requires explicit opt-in')
 
 
 @dataclass(frozen=True)
@@ -131,7 +134,13 @@ class BO3Accounting:
         if new_round and state.round != old.round+1:
             raise ContinuityError('Skipped native round transition')
         deltas = tuple(n-o for n,o in zip(state.scores, self.scores))
-        if deltas not in ((0,0), (1,0), (0,1)):
+        terminal_double_ko = (
+            self.config.allow_terminal_double_ko and not synthetic and self.phase == 'battle'
+            and self.pending is None and new_round and state.phase == 'battle'
+            and state.frame == old.frame + 1 and min(old.hp) > 0 and max(state.hp) <= 0
+            and deltas == (1, 1) and state.scores.count(self.config.wins_required) == 1
+        )
+        if deltas not in ((0,0), (1,0), (0,1)) and not terminal_double_ko:
             raise ContinuityError('Non-single native score change; no fabricated tie resolution')
         if synthetic and (self.pending is None or self.pending['reason'] != 'timeout'
                           or state.hp[self.student_seat] > 0):
@@ -162,7 +171,8 @@ class BO3Accounting:
         winner = None
         reason = self.pending['reason'] if self.pending else None
         if deltas != (0,0):
-            winner = 0 if deltas[0] else 1
+            if not terminal_double_ko:
+                winner = 0 if deltas[0] else 1
             if self.pending is None or self.round_confirmed:
                 raise ContinuityError('Native score changed without an observed round result')
             if self.pending['winner'] is not None and winner != self.pending['winner']:
@@ -171,8 +181,9 @@ class BO3Accounting:
             self.round_confirmed = True
             self.rounds.append(dict(self.pending, winner=winner, scores=self.scores))
             events.append('round_finished')
-            if self.scores[winner] == 2:
-                self.phase, self.match_winner = 'finished', winner
+            if self.config.wins_required in self.scores:
+                self.phase = 'finished'
+                self.match_winner = self.scores.index(self.config.wins_required)
                 events.append('match_finished')
         if self.phase != 'finished':
             if new_round:

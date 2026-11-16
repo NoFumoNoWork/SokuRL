@@ -43,9 +43,10 @@ def validate_new_match_inventory(players, cold):
 
 
 class BO3FrameAccounting:
-    def __init__(self, seat, round_limit=7200):
+    def __init__(self, seat, round_limit=7200, *, allow_terminal_double_ko=False):
         self.seat = seat
-        self.adapter = NativeBO3Adapter(seat, BO3Config(round_limit_frames=round_limit))
+        self.adapter = NativeBO3Adapter(seat, BO3Config(round_limit_frames=round_limit,
+                                                        allow_terminal_double_ko=allow_terminal_double_ko))
         self.results = BO3ResultReward(seat, RESULT_REWARD)
         self.net_hp = 0.
         self.total = 0.
@@ -85,7 +86,8 @@ class BO3FrameAccounting:
         return step, reward, dict(signed_net_hp=net, **asdict(result))
 
 
-def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, compact_observations=False):
+def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, compact_observations=False,
+                 allow_terminal_double_ko=False):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -111,7 +113,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
             if status.cards_disabled:
                 raise RuntimeError('BO3 card training requires native cards enabled')
             if int(raw.frameId) == 0:
-                self.books[slot] = BO3FrameAccounting(lanes[slot][1], round_limit)
+                self.books[slot] = BO3FrameAccounting(lanes[slot][1], round_limit,
+                                                       allow_terminal_double_ko=allow_terminal_double_ko)
             book = self.books[slot]
             step, reward, parts = book.observe(status, raw)
             if step.truncated:

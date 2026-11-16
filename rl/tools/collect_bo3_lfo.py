@@ -267,7 +267,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         else:
             private_game(ROOT/'rl/runs/post-reboot-startup-20261101/game', game, bridge=args.bridge)
         configure_game(str(game))
-        batch = native_batch(None if args.raw_full_bo3 else 7200, frame_hook=native_frame)
+        batch = native_batch(None if args.raw_full_bo3 else 7200, frame_hook=native_frame,
+                             allow_terminal_double_ko=args.raw_full_bo3)
         batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, 'clear'
         batch.configure_observation(episode.backend_observation())
         with fast_runtime() as fast:

@@ -72,8 +72,11 @@ class BO3ResultReward:
         scores = step.scores
         if (type(scores) is not tuple or len(scores) != 2
                 or any(type(x) is not int or not 0 <= x <= 2 for x in scores)
-                or type(step.round_winner) is not int or step.round_winner not in (0, 1)
                 or step.reason not in ('ko', 'double_ko', 'timeout')):
+            raise ValueError('Validated native score, round winner and reason required')
+        terminal_double_ko = (step.round_winner is None and step.reason == 'double_ko'
+                              and match_end and scores.count(2) == 1)
+        if not terminal_double_ko and (type(step.round_winner) is not int or step.round_winner not in (0, 1)):
             raise ValueError('Validated native score, round winner and reason required')
         signature = (step.round_winner, step.reason, match_end, step.match_winner,
                      step.terminated, step.truncated)
@@ -82,12 +85,13 @@ class BO3ResultReward:
                 raise ValueError('Out-of-order or conflicting repeated result')
             return zero
         delta = tuple(n-o for n, o in zip(scores, self.scores))
-        expected = (1, 0) if step.round_winner == 0 else (0, 1)
+        expected = (1, 1) if terminal_double_ko else tuple(int(seat == step.round_winner) for seat in (0, 1))
         if max(self.scores) == 2 or delta != expected:
             raise ValueError('Exactly one chronological native score increment required')
-        final = scores[step.round_winner] == 2
+        winner = scores.index(2) if terminal_double_ko else step.round_winner
+        final = scores[winner] == 2
         if (match_end != final or step.terminated != final
-                or (final and (step.truncated or step.match_winner != step.round_winner))
+                or (final and (step.truncated or step.match_winner != winner))
                 or (not final and step.match_winner is not None)):
             raise ValueError('Match terminal requires native first-to-two result')
         if step.reason == 'timeout' and step.round_winner == self.student_seat:
