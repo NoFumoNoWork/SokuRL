@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 import torch
+from sb3_contrib.common.recurrent.type_aliases import RNNStates
 from torch import nn
 
 from .factual_history_ppo import CurrentFeatures1547, FactualHistoryPolicy, FactualHistoryPPO
@@ -33,6 +34,13 @@ class NoAttentionFeatures(CurrentFeatures1547):
 
 class NoAttentionPolicy(FactualHistoryPolicy):
     features_type = NoAttentionFeatures
+
+    def replay_episode_state(self, observations, initial):
+        """Replay a single uninterrupted BO3 history from its reset state."""
+        features = self.extract_features(observations).unsqueeze(1)
+        _, actor = self.lstm_actor(features, initial.pi)
+        _, critic = self.lstm_critic(features, initial.vf)
+        return RNNStates(actor, critic)
 
 
 class NoAttentionPPO(FactualHistoryPPO):

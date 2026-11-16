@@ -27,7 +27,7 @@ from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, native_batch, retire_l
 from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
 from soku_rl.rl.cross_teaching import OriginalGodPolicy
 from soku_rl.rl.factual_history_ppo import FactualHistoryView
-from soku_rl.rl.factual_no_attention import NoAttentionPPO
+from soku_rl.rl.factual_no_attention import NoAttentionPPO, NoAttentionPolicy
 from soku_rl.rl.fast_rollout import fast_runtime
 from soku_rl.rl.frame_decisions import NativeDurationCallback
 from soku_rl.rl.source_stream import atomic_json
@@ -162,7 +162,7 @@ def run(args):
                 raise ValueError('Resume model counters differ from its receipt')
             restore_rng(torch.load(saved['rng'], map_location='cpu', weights_only=False))
         model.set_logger(configure(str(out/'scalars'), ['csv']))
-        history = ActualRecurrentHistory()
+        history = ActualRecurrentHistory(replay_episode_state=NoAttentionPolicy.replay_episode_state)
         audit = Audit(world, raw, out/'STOP', report)
         callbacks = CallbackList([history, NativeDurationCallback(), audit])
         report['status'] = 'RUNNING'
