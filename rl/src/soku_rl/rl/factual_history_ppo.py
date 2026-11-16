@@ -35,13 +35,15 @@ class FactualHistoryPolicy(PositionResidualPolicy):
 
 
 class FactualHistoryPPO(RecurrentPPO):
+    policy_type = FactualHistoryPolicy
+
     def __init__(self, *args, critic_gae_lambda=None, **kwargs):
         self.critic_gae_lambda = critic_gae_lambda
         super().__init__(*args, **kwargs)
 
     def _setup_model(self):
         super()._setup_model()
-        if type(self.policy) is not FactualHistoryPolicy or self.gamma != 1:
+        if type(self.policy) is not self.policy_type or self.gamma != 1:
             raise ValueError("Exact factual-history policy and native-duration gamma required")
         self.rollout_buffer = ResponseBuffer(
             self.n_steps, self.observation_space, self.action_space,
