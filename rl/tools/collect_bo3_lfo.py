@@ -6,7 +6,7 @@ Input truth is a separate audit sidecar. No nearest-frame pseudo-labels.
 import argparse
 from dataclasses import replace
 import gzip
-from itertools import count
+from itertools import chain, count
 import json
 import os
 from pathlib import Path
@@ -116,7 +116,7 @@ def self_choice(controller, native, decision):
 
 
 def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_commands=None,
-        on_trial_complete=None):
+        on_trial_complete=None, next_seed=None, on_trial_error=None):
     import psutil
     import torch
     from omegaconf import OmegaConf
@@ -147,6 +147,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         raise ValueError('Full raw BO3 requires two unmodified teacher controls')
     if args.reuse_game and not args.raw_full_bo3:
         raise ValueError('Process reuse is scoped to full raw teacher BO3')
+    if next_seed is not None and (not args.reuse_game or len(args.seeds) != 1):
+        raise ValueError('Dynamic dispatch requires one initial seed and in-process reset')
     for process in psutil.process_iter(['name', 'exe']):
         if (process.info['name'] or '').lower() != 'th123.exe':
             continue
@@ -272,7 +274,8 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, 'clear'
         batch.configure_observation(episode.backend_observation())
         with fast_runtime() as fast:
-            for index, seed in enumerate(args.seeds):
+            seeds = args.seeds if next_seed is None else chain(args.seeds, iter(next_seed, None))
+            for index, seed in enumerate(seeds):
                 folder = out/f'{index:02d}-{seed}'
                 folder.mkdir()
                 prefixes = [TeacherPrefix(), TeacherPrefix()]
@@ -364,8 +367,10 @@ def run(args, *, owned_game_root=None, on_native_frame=None, modify_teacher_comm
         for name, digest in pins.items():
             check(ROOT/name, digest)
         report['status'] = 'COLLECTED_NOT_CALIBRATED'
-    except BaseException:
+    except BaseException as error:
         report.update(status='FAILED', error=traceback.format_exc())
+        if on_trial_error is not None:
+            on_trial_error(error, report)
         raise
     finally:
         if observed_file: observed_file.close()
