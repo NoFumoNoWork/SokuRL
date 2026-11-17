@@ -102,15 +102,23 @@ def test_view_keeps_executor_first_and_charges_cost_once(monkeypatch):
     assert rewards[0] == pytest.approx(-.03)
 
 
-def test_bc_uses_earlier_visible_slot_and_ignores_teacher_rotation_timing():
+def test_bc_labels_only_final_rotation_into_the_cast_card():
     x = np.zeros((8, 1547), np.float32)
-    x[:, HAND_START:HAND_START + 10] = [100, 1, 202, 3, 101, 1, -1, 0, -1, 0]
-    x[7, HAND_START:HAND_START + 10] = [202, 3, 101, 1, 100, 1, -1, 0, -1, 0]
+    x[:4, HAND_START:HAND_START + 10] = [101, 1, 100, 1, 202, 3, -1, 0, -1, 0]
+    x[4:6, HAND_START:HAND_START + 10] = [100, 1, 202, 3, 101, 1, -1, 0, -1, 0]
+    x[6:, HAND_START:HAND_START + 10] = [202, 3, 101, 1, 100, 1, -1, 0, -1, 0]
     x[2:, 8 + NUMERIC.index("win_count")] = 1
-    seq = SimpleNamespace(observations=x, teacher=np.array([0, 0, 0, 0, 0, 1, 0, 2]),
-                          unavailable=np.zeros(8, dtype=bool), frames=np.arange(8) * 4)
-    labels = target_card_labels(seq, lookback_frames=24)
-    assert np.flatnonzero(labels[:, 0] > 0).tolist() == [2]
-    assert labels[2, 0] == 2   # Card ID 202 was in the second visible slot.
+    seq = SimpleNamespace(
+        observations=x, teacher=np.array([0, 0, 0, 1, 0, 1, 0, 2]),
+        unavailable=np.zeros(8, dtype=bool), frames=np.arange(8) * 4,
+        card_events=(dict(kind="confirmed_rotation", anchor=12, frame=13),
+                     dict(kind="confirmed_rotation", anchor=20, frame=21)),
+    )
+    labels = target_card_labels(seq)
+    assert np.flatnonzero(labels[:, 0] > 0).tolist() == [5]
+    assert labels[3, 0] == -1
+    assert labels[5, 0] == 2   # Card ID 202 was in the second visible slot.
     assert labels[5, 1] == 0   # Confirmed rotate, with no simultaneous cast.
     assert labels[7, 1] == 1
+    x[6:, 8 + NUMERIC.index("win_count")] = 2
+    assert not (target_card_labels(seq)[:, 0] > 0).any()

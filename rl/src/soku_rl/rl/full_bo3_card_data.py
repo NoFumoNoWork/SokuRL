@@ -18,6 +18,7 @@ class CardSequence:
     unavailable: np.ndarray
     empty: np.ndarray
     frames: np.ndarray
+    card_events: tuple = ()
 
 
 def load_sequences(export, seed, verified_use, *, include_observations=True):
@@ -44,9 +45,11 @@ def load_sequences(export, seed, verified_use, *, include_observations=True):
             teacher = np.full(len(frames), -1, dtype=np.int8)
             teacher[(frames+4 <= receipt['frames']) & ~pressed.any(axis=1)] = 0
             rotations = set()
+            card_events = []
             for label in labels:
                 if label['seat'] != seat or label['kind'] not in ('confirmed_rotation', 'confirmed_cast'):
                     continue
+                card_events.append(label)
                 anchor = label['anchor']//4
                 teacher[anchor] = -1
                 if label['kind'] == 'confirmed_rotation' and pressed[anchor, 0] and not pressed[anchor, 1]:
@@ -75,4 +78,4 @@ def load_sequences(export, seed, verified_use, *, include_observations=True):
                         raise ValueError('Teacher observations and windows have different timing')
                     observations = raw['observations']
             yield CardSequence(observations, windows['history'][seat] if include_observations else None,
-                               teacher, unavailable, empty, frames)
+                               teacher, unavailable, empty, frames, tuple(card_events))
