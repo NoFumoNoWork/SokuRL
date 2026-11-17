@@ -62,6 +62,11 @@ def test_resume_assigns_exactly_the_remaining_three_matches():
     assert phase_quotas(counts, 60) == [15, 15, 15, 15]
 
 
+def test_longer_safety_horizon_keeps_native_observation_time_scale():
+    episode = SimpleNamespace(backend_observation=lambda: {"mode": "animation", "max_frames": 100_000})
+    assert trainer.slot_observation_config(episode) == {"mode": "animation", "max_frames": 50_000}
+
+
 def test_two_remaining_phases_reuse_one_owned_private_game(monkeypatch, tmp_path):
     report = {"games": [{"phase": phase} for phase in range(4) for _ in range(100)]}
     args = SimpleNamespace(stop_at=None, output=tmp_path)

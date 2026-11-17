@@ -48,6 +48,7 @@ ROLES = ("MarisaGod", "MarisaPassive") * 3
 FRAME_COLUMN = 8 + 2 * FIGHTER_WIDTH
 CAST_COST = .005  # 50 HP equivalent in the existing normalized BO3 reward.
 TOTAL_MATCHES = QUOTA * 4 * len(ROLES)
+OBSERVATION_HORIZON = 50_000
 
 
 class StopControl:
@@ -108,6 +109,11 @@ def timer(function, totals, name):
         finally:
             totals[name] += time.perf_counter() - start
     return measured
+
+
+def slot_observation_config(episode):
+    # Keep the model's time scaling when extending the outer safety horizon.
+    return episode.backend_observation() | {"max_frames": OBSERVATION_HORIZON}
 
 
 class SlotHistoryView(FactualHistoryView):
@@ -252,7 +258,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
 
     batch = native_batch(None, lanes=lanes, allow_terminal_double_ko=True, frame_hook=account)
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
-    batch.configure_observation(episode.backend_observation())
+    batch.configure_observation(slot_observation_config(episode))
     try:
         opponents = {"MarisaGod": OriginalGodPolicy(scripts, "01_marisa_main.ai"),
                      "MarisaPassive": PassiveOpponent("evasive_keepaway")}
@@ -383,10 +389,13 @@ def run(args):
         raise ValueError("Named aBC or Bridge differs from the verified inputs")
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes, roles=ROLES,
                   quota=TOTAL_MATCHES, oge=False)
+    safety_frames = args.safety_frames
     stop_control = StopControl(out, report)
     model = None
     if args.resume:
         prior = read(out / "report.json")
+        if safety_frames is None:
+            safety_frames = prior.get("safety_frames")
         checkpoint = prior["checkpoint"]
         can_resume = prior["status"] in ("FAILED", "STOPPED")
         if (not can_resume or not prior["native_closed"] or prior["inputs"] != hashes
@@ -404,6 +413,11 @@ def run(args):
         model = Path(saved["model"])
     else:
         out.mkdir()
+    if safety_frames is None:
+        safety_frames = OBSERVATION_HORIZON
+    if type(safety_frames) is not int or safety_frames < OBSERVATION_HORIZON:
+        raise ValueError(f"Safety horizon must be at least {OBSERVATION_HORIZON} frames")
+    report.update(safety_frames=safety_frames, observation_horizon=OBSERVATION_HORIZON)
     atomic_json(out / "report.json", report)
     game = out / "game"
     os.environ.update(SOKURL_GAME_DIR=str(game), SOKURL_TRAINING_BO3="1", SOKURL_FRESH_RESET="1",
@@ -413,7 +427,7 @@ def run(args):
     for key in ("SOKURL_FAST_RESET_PROVIDER", "SOKURL_FIXED_WEATHER", "SOKURL_ISOLATED_GAME_ROOT"):
         os.environ.pop(key, None)
     cfg = OmegaConf.to_container(OmegaConf.load(DEFAULT_ENV), resolve=True)
-    episode = replace(EpisodeConfig.from_dict(cfg["episode"]), max_frames=50000, combat_reward=None)
+    episode = replace(EpisodeConfig.from_dict(cfg["episode"]), max_frames=safety_frames, combat_reward=None)
     interface = LearningInterface(episode, replace(LearningConfig(**cfg["wrappers"]), health_potential_scale=0.))
     scripts = package(DEFAULT_ENV)
     torch.set_num_threads(1)
@@ -450,6 +464,7 @@ def main():
     parser.add_argument("--seed", type=int, default=2026111767)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-at", type=int, choices=range(4, 100), metavar="FIRST_STAGE_BO3")
+    parser.add_argument("--safety-frames", type=int, help="Outer episode safety horizon; resumes inherit the saved setting")
     run(parser.parse_args())
 
 

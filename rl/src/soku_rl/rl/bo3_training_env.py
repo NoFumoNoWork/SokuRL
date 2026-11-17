@@ -290,7 +290,9 @@ class BO3Vec(VecEnv):
             info = dict(details[AGENTS[seat]], learner_seat=seat,
                         source_truncated=False, **{'TimeLimit.truncated': False})
             if trunc[AGENTS[seat]]:
-                raise RuntimeError('BO3 safety horizon reached without native match terminal')
+                raise RuntimeError(
+                    f"BO3 safety horizon reached without native match terminal: "
+                    f"frame={info['frame']} context={self.world.context[slot]} settlement={info['bo3']}")
             done = bool(term[AGENTS[seat]])
             info['episode_id'] = info.pop('episode')
             if done:
