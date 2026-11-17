@@ -92,12 +92,42 @@ class RecurrentCardResidual(CardHandResidual):
         nn.init.zeros_(self.hand_to_lstm.weight)
         self.requires_grad_(True)
 
-    def forward(self, observations, used, state=None):
+    def recurrent_facts(self, observations, used, state):
         facts = self.hand_features(observations, used)
         features = self.features(observations) + self.hand_to_lstm(facts)
         recurrent, state = self.lstm(features.unsqueeze(1), state)
         actor = self.actor(torch.cat((recurrent.squeeze(1), features), dim=1))
-        return self.output(torch.cat((actor, facts), dim=1)), state
+        return torch.cat((actor, facts), dim=1), state
+
+    def forward(self, observations, used, state=None):
+        facts, state = self.recurrent_facts(observations, used, state)
+        return self.output(facts), state
+
+
+class RecurrentTargetCardResidual(RecurrentCardResidual):
+    """Predict prepare and cast slots separately over the same visible hand."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self.slot = nn.Linear(self.output[0].in_features, 2 * HAND_SLOTS)
+        nn.init.zeros_(self.slot.weight)
+        nn.init.zeros_(self.slot.bias)
+        # Warm-start the cast prior on the selected card, like the old F action.
+        with torch.no_grad():
+            self.slot.bias[HAND_SLOTS] = 4.
+
+    def load_card_bc(self, weights):
+        missing, unexpected = self.load_state_dict(weights, strict=False)
+        if set(missing) != {"slot.weight", "slot.bias"} or unexpected:
+            raise ValueError("Expected a compatible original aBC checkpoint")
+
+    def forward(self, observations, used, state=None):
+        facts, state = self.recurrent_facts(observations, used, state)
+        eligible = observations[:, HAND_START:HAND_START + 2 * HAND_SLOTS:2] >= 0
+        slots = self.slot(facts).view(-1, 2, HAND_SLOTS)
+        slots = slots.masked_fill(~eligible[:, None, :], torch.finfo(slots.dtype).min)
+        logits = self.output(facts)[:, :, None] + slots.log_softmax(dim=2)
+        return logits.masked_fill(~eligible[:, None, :], -torch.inf), state
 
 
 class FrozenAction63WithCards:

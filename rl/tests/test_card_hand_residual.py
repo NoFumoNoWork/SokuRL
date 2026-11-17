@@ -4,7 +4,8 @@ from gymnasium import spaces
 
 from soku_rl.rl.action_state_history_bc import OFFSETS
 from soku_rl.rl.card_hand_residual import (
-    CardHandResidual, FrozenAction63WithCards, confirmed_card_history,
+    HAND_START, CardHandResidual, FrozenAction63WithCards, RecurrentCardResidual,
+    RecurrentTargetCardResidual, confirmed_card_history,
 )
 from soku_rl.rl.danger_contract import ACTION63_CONTROL_INDEX
 from soku_rl.rl.factual_history_ppo import CurrentFeatures1547, FactualHistoryPolicy, policy_kwargs
@@ -45,3 +46,29 @@ def test_card_head_update_cannot_change_ordinary_conditional_distribution():
     assert after.distribution.probs[0, 64] > before.distribution.probs[0, 64]
     ordinary = after.distribution.probs[:, :63]
     torch.testing.assert_close(ordinary / ordinary.sum(1, keepdim=True), prior.distribution.probs)
+
+
+def test_target_card_head_warm_starts_and_distinguishes_visible_slots():
+    torch.set_num_threads(1)
+    kwargs = dict(policy_kwargs(), features_extractor_class=CurrentFeatures1547)
+    base = FactualHistoryPolicy(spaces.Box(-np.inf, np.inf, (1547,), np.float32),
+                                spaces.Discrete(63), lambda _: 0.001, **kwargs)
+    original = RecurrentCardResidual(base).eval()
+    model = RecurrentTargetCardResidual(base).eval()
+    model.load_card_bc(original.state_dict())
+    x = torch.zeros(2, 1547)
+    x[:, -len(OFFSETS)] = 1
+    x[:, HAND_START:HAND_START + 10] = torch.tensor([
+        [100, 1, 202, 5, -1, 0, -1, 0, -1, 0],
+        [-1, 0, -1, 0, -1, 0, -1, 0, -1, 0],
+    ])
+    used = torch.from_numpy(confirmed_card_history([], seat=0, frames=[0, 4]))
+    old_scores, old_state = original(x, used)
+    scores, state = model(x, used)
+    assert scores.shape == (2, 2, 5)
+    assert torch.isneginf(scores[0, :, 2:]).all() and torch.isneginf(scores[1]).all()
+    assert torch.isfinite(scores[0, :, :2]).all()  # Unaffordable cards still have a training score.
+    torch.testing.assert_close(scores[0].logsumexp(dim=-1), old_scores[0])
+    assert scores[0, 1, 0] > scores[0, 1, 1]
+    for updated, old in zip(state, old_state, strict=True):
+        torch.testing.assert_close(updated, old)
