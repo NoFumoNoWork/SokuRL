@@ -5,6 +5,7 @@ import pytest
 
 from soku_rl.env.encoding import AGENTS
 from soku_rl.rl.bo3_training_env import BO3Vec
+import train_target_card_bo3 as trainer
 from train_target_card_bo3 import StopControl, phase_quotas
 
 
@@ -59,3 +60,23 @@ def test_stop_request_revisions_are_accepted_until_drain(tmp_path):
 def test_resume_assigns_exactly_the_remaining_three_matches():
     counts = [14, 14, 15, 14]
     assert phase_quotas(counts, 60) == [15, 15, 15, 15]
+
+
+def test_two_remaining_phases_reuse_one_owned_private_game(monkeypatch, tmp_path):
+    report = {"games": [{"phase": phase} for phase in range(4) for _ in range(100)]}
+    args = SimpleNamespace(stop_at=None, output=tmp_path)
+    game = tmp_path / "game"
+    game.mkdir()
+    calls = []
+    monkeypatch.setattr(trainer, "reopen_private_game", lambda *args: calls.append("reopen"))
+    monkeypatch.setattr(trainer, "configure_game", lambda *args: calls.append("configure"))
+
+    def stage(model, args, report, phase, *rest):
+        calls.append((phase, model))
+        report["games"].extend([{"phase": phase}] * 100)
+        return "continued", False
+
+    monkeypatch.setattr(trainer, "stage", stage)
+    assert not trainer.run_stages("checkpoint", args, report, None, None, None, game, None)
+    assert calls == ["reopen", "configure", (4, "checkpoint"), (5, "continued")]
+    assert len(report["games"]) == 600

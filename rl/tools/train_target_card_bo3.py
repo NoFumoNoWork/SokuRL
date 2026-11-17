@@ -348,6 +348,28 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         batch.close()
 
 
+def run_stages(model, args, report, episode, interface, scripts, game, stop_control):
+    prepared = False
+    for phase in range(1 if args.stop_at is not None else len(ROLES)):
+        if args.stop_at is not None and len(report["games"]) == args.stop_at:
+            break
+        if sum(row["phase"] == phase for row in report["games"]) == QUOTA * 4:
+            continue
+        if not prepared:
+            if game.exists():
+                reopen_private_game(game, args.output)
+            else:
+                private_game(ROOT / "rl/runs/post-reboot-startup-20261101/game", game, bridge=args.bridge)
+            configure_game(str(game))
+            # Each stage closes its own native batch. The learner retains the
+            # private archive registration for its entire runtime.
+            prepared = True
+        model, stopped = stage(model, args, report, phase, episode, interface, scripts, game, stop_control)
+        if stopped:
+            return True
+    return False
+
+
 def run(args):
     out = args.output = args.output.resolve()
     if not out.is_relative_to(Path("P:/SokuRL/runs").resolve()) or out.exists() != args.resume:
@@ -397,20 +419,7 @@ def run(args):
     torch.set_num_threads(1)
     try:
         with fast_runtime():
-            stopped = False
-            for phase in range(1 if args.stop_at is not None else len(ROLES)):
-                if args.stop_at is not None and len(report["games"]) == args.stop_at:
-                    break
-                if sum(row["phase"] == phase for row in report["games"]) == 100:
-                    continue
-                if game.exists():
-                    reopen_private_game(game, out)
-                else:
-                    private_game(ROOT / "rl/runs/post-reboot-startup-20261101/game", game, bridge=args.bridge)
-                configure_game(str(game))
-                model, stopped = stage(model, args, report, phase, episode, interface, scripts, game, stop_control)
-                if stopped:
-                    break
+            stopped = run_stages(model, args, report, episode, interface, scripts, game, stop_control)
         target = TOTAL_MATCHES if args.stop_at is None else args.stop_at
         if not stopped and len(report["games"]) != target:
             raise RuntimeError(f"Expected exactly {target} completed matches")
