@@ -96,7 +96,7 @@ def index(args):
 
 def private_game(template,target,*,bridge=None):
     """Keep private game bytes on P; local callers get a directory junction."""
-    from runtime_storage import STORAGE_ROOT, game_destination, link_directory, register_cleanup
+    from runtime_storage import STORAGE_ROOT, game_destination, link_directory, register_cleanup, bind_private_th105
     template=Path(template).resolve()
     if not any(template.is_relative_to(p.resolve()) for p in (ROOT,STORAGE_ROOT)) or not (template/'th123.exe').is_file():
         raise ValueError('Existing project or P-storage game template required')
@@ -127,6 +127,7 @@ def private_game(template,target,*,bridge=None):
         'replay','private-runtime-owner.json','private-archive-cleanup*'))
     bridge = ROOT/'platform/build/bridge/Release/SokuRLBridge.dll' if bridge is None else Path(bridge).resolve()
     shutil.copy2(bridge,target/'modules/SokuRLBridge/SokuRLBridge.dll')
+    bind_private_th105(target)
     register_cleanup(target)
     if alias is not None:link_directory(alias,target)
 

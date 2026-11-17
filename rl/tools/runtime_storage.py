@@ -80,6 +80,26 @@ def register_cleanup(game,owner_pid=None):
             creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
 
 
+def bind_private_th105(game):
+    """Bind the game's legacy resources to its own verified archive directory."""
+    import re
+    game = Path(game).resolve()
+    config = game / "configex123.ini"
+    data = config.read_bytes()
+    section = re.search(rb"(?im)^\[th105path\][^\r\n]*\r?\n(?:(?!\[)[^\r\n]*(?:\r?\n|$))*", data)
+    if section is None:
+        raise ValueError("Private runtime requires a th105path configuration section")
+    path = str(game / "th105").encode("mbcs")
+    updated, count = re.subn(rb'(?im)^path=[^\r\n]*', lambda _: b'path="' + path + b'"',
+                             section.group(), count=1)
+    if count != 1:
+        raise ValueError("Private runtime requires a th105 resource path")
+    for name in ("th105a.dat", "th105b.dat", "th105c.dat"):
+        if not (game / "th105" / name).is_file():
+            raise FileNotFoundError(game / "th105" / name)
+    config.write_bytes(data[:section.start()] + updated + data[section.end():])
+
+
 if __name__=='__main__':
     if len(sys.argv)==4 and sys.argv[1]=='register':
         owner=int(sys.argv[3])

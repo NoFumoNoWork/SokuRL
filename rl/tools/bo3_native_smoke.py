@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def reopen_private_game(game, evidence):
     """Restore only hash-identified immutable archives of a finished private run."""
     import psutil
-    from runtime_storage import ARCHIVES, owner_alive, file_hash, register_cleanup
+    from runtime_storage import ARCHIVES, owner_alive, file_hash, register_cleanup, bind_private_th105
     marker = game/'private-runtime-owner.json'
     spec = json.loads(marker.read_text())
     if owner_alive(spec['owner']):
@@ -39,6 +39,7 @@ def reopen_private_game(game, evidence):
             if file_hash(cache)!=digest: raise RuntimeError('Immutable cache hash differs')
             os.link(cache,target)
         elif file_hash(target)!=digest: raise RuntimeError('Private archive hash differs')
+    bind_private_th105(game)
     (evidence/'previous-runtime-owner.json').write_text(json.dumps(spec,indent=2))
     marker.unlink()
     register_cleanup(game)

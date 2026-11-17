@@ -18,12 +18,23 @@ def test_private_game_keeps_bytes_external_and_shares_only_immutable_archives(tm
     dll=source/'modules/SokuRLBridge/SokuRLBridge.dll';dll.parent.mkdir(parents=True);dll.write_bytes(b'old bridge')
     files['th105/th105a.dat']=b'th105 immutable archive'
     p=source/'th105/th105a.dat';p.parent.mkdir();p.write_bytes(files['th105/th105a.dat'])
+    files['configex123.ini']=b'[th105path]\r\npath="old/game/th105"\r\n[other]\r\nvalue=1\r\n'
+    (source/'configex123.ini').write_bytes(files['configex123.ini'])
+    for name in ('th105b.dat','th105c.dat'):
+        files['th105/'+name]=b'legacy archive'
+        (source/'th105'/name).write_bytes(b'legacy archive')
     target=external/'runtime-games/private';event_bc.private_game(source,target)
     other=external/'runtime-games/other';event_bc.private_game(source,other)
     for name,data in files.items():
         left,right=source/name,target/name
+        if name == 'configex123.ini':
+            assert str(target/'th105').encode('mbcs') in right.read_bytes()
+            assert b'old/game' not in right.read_bytes()
+            assert b'[other]\r\nvalue=1\r\n' in right.read_bytes()
+            assert left.read_bytes()==data
+            continue
         assert right.read_bytes()==data
-        if name in {'th123a.dat','th123b.dat','th123c.dat','th105/th105a.dat'}:
+        if name in {'th123a.dat','th123b.dat','th123c.dat','th105/th105a.dat','th105/th105b.dat','th105/th105c.dat'}:
             assert os.path.samefile(right,other/name)
             assert not os.path.samefile(left,right)
         else:
