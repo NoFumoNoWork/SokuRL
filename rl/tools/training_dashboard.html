@@ -88,7 +88,7 @@ const opponentStyles = new Map([
 ]);
 const unknownOpponent = ["未知对手", "Unknown opponent", "#aab6c8"];
 
-function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false, markerGames = new Map(), markerKind, timeoutMargins = new Map(), pointLabels = new Map(), footer, footerClass = "", roundGroups = []} = {}) {
+function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine = false, markBelow = false, markerGames = new Map(), markerKind, timeoutMargins = new Map(), pointLabels = new Map(), footer, footerClass = "", roundGroups = []} = {}) {
   const panel = document.createElement("article");
   panel.className = "chart-panel";
   const header = document.createElement("h2");
@@ -176,18 +176,22 @@ function chart(title, xLabel, lines, empty = "暂无数据", {min, max, zeroLine
     const color = lineColor ?? palette[index % palette.length];
     let path = "", move = true;
     for (const [x, y] of points) {
-      if (!finite(y)) { move = true; continue; }
+      if (!finite(y) || (markBelow && y < bottom)) { move = true; continue; }
       path += `${move ? "M" : "L"}${xAt(x)},${yAt(y)} `;
       move = false;
     }
-    if (!path) return;
-    if (!range) mark("path", {d: path, fill: "none", stroke: color, "stroke-width": dim ? 1 : 2.5, opacity: dim ? .4 : 1});
+    if (!path && !(markBelow && points.some(([, y]) => finite(y) && y < bottom))) return;
+    if (path && !range) mark("path", {d: path, fill: "none", stroke: color, "stroke-width": dim ? 1 : 2.5, opacity: dim ? .4 : 1});
     for (const [x, y] of points) {
       if (!finite(y) || range || noDots) continue;
       const marker = raw && markerGames.has(x)
         ? opponentStyles.get(markerGames.get(x)) ?? unknownOpponent : null;
       let dot;
-      if (marker && (markerKind === "timeout" || markerKind === "round_timeout")) {
+      if (markBelow && y < bottom) {
+        const cx = xAt(x), cy = yAt(bottom);
+        dot = mark("path", {d: `M${cx - 4},${cy - 7}H${cx + 4}L${cx},${cy}Z`, fill: color,
+          "data-below-range": "true"});
+      } else if (marker && (markerKind === "timeout" || markerKind === "round_timeout")) {
         const cx = xAt(x), cy = yAt(y), radius = 4;
         const margin = timeoutMargins.get(x);
         let shape;
@@ -521,7 +525,8 @@ function render() {
   }
   chart("Critic 解释方差", "环境步",
     [series(data.scalars, "step", "explained_variance", "训练记录值；优化续训按10局汇总")],
-    "暂无数据", {max: 1, zeroLine: true});
+    "暂无数据", {min: -3, max: 1, zeroLine: true, markBelow: true,
+      footer: language === "en" ? "▼ Below −3. Hover for the actual value." : "▼ 低于 −3，悬停查看原值。"});
   if(data.pressure.length)chart("受击 Churn 惩罚", "环境步", [series(data.pressure, "step", "penalty", "参考窗口记录")]);
 }
 
