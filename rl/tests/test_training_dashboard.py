@@ -47,6 +47,25 @@ def test_legacy_scalar_timestamps_still_supported(tmp_path):
     assert dashboard.scalars(tmp_path)==[dict(step=100,approx_kl=.002)]
 
 
+def test_slot_ppo_panel_tracks_bo3_and_only_matches_published_updates(tmp_path):
+    row = dict(game(321), scores=[0, 2], role='MarisaPassive',
+               rounds=[dict(winner=1, reason='timeout', frame=3000, scores=[0, 1]),
+                       dict(winner=1, reason='ko', frame=5000, scores=[0, 2])])
+    write(tmp_path/'report.json', dict(status='RUNNING', oge=False, quota=600, phase=2,
+        role='MarisaPassive', games=[row], cycles=[
+            dict(phase=1, transitions=100, updates=12, update_seconds=1),
+            dict(phase=2, transitions=104, updates=16, update_seconds=1),
+            dict(phase=2, transitions=106, updates=16, update_seconds=0)]))
+    csv = tmp_path/'scalars-2/progress.csv'
+    csv.parent.mkdir()
+    csv.write_text('train/n_updates,train/approx_kl\n12,0.01\n16,0.002\n20,0.03\n')
+    value = dashboard.snapshot(tmp_path, None)
+    assert value['target'] == 600 and value['completed'] == 1
+    assert value['match_format'] == 'bo3' and value['phase'] == 2 and value['role'] == 'MarisaPassive'
+    assert value['games'][0]['timeout'] and value['games'][0]['bo3']['score'] == [0, 2]
+    assert value['scalars'] == [dict(step=104, approx_kl=.002)]
+
+
 def test_bo3_cycle_scalars_follow_full_updates_across_lane_retirement(tmp_path):
     def cycle(step, full, kl):
         return dict(transitions=step, full_rollout=full, scalars={

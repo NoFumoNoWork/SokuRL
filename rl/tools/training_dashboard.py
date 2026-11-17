@@ -27,8 +27,15 @@ def read_json(path):
     return _json_at(str(path),path.stat().st_mtime_ns)
 
 
+def is_slot_ppo(report):
+    return report.get('oge') is False and type(report.get('quota')) is int and isinstance(report.get('games'), list)
+
+
 def read_report(run, *, current_stage_only=False):
     report=dict(read_json(run/'report.json'))
+    if is_slot_ppo(report):
+        report['training_games'] = report['games']
+        report['student_games_target'] = report['quota']
     if 'additional_games' in report:
         # Completed episodes are published immediately; report.json flushes every ten games.
         recorded = []
@@ -181,6 +188,27 @@ def bo3_match_detail(row):
 def scalars(run):
     points = {}
     raw=read_json(run/'report.json')
+    if is_slot_ppo(raw):
+        steps = {}
+        for cycle in raw['cycles']:
+            if cycle.get('update_seconds', 0) > 0:
+                steps.setdefault((cycle['phase'], cycle['updates']), cycle['transitions'])
+        for path in run.glob('scalars-*/progress.csv'):
+            phase = int(path.parent.name.split('-')[-1])
+            with path.open(encoding='utf-8', newline='') as stream:
+                for row in csv.DictReader(stream):
+                    updates = scalar(row.get('train/n_updates'))
+                    step = steps.get((phase, updates))
+                    if step is None:
+                        continue
+                    point = {'step': step}
+                    for key in ('approx_kl', 'explained_variance', 'value_loss', 'clip_fraction'):
+                        value = scalar(row.get(f'train/{key}'))
+                        if value is not None:
+                            point[key] = value
+                    if len(point) > 1:
+                        points[step] = point
+        return [points[step] for step in sorted(points)]
     if raw.get('schema') == 'bo3_cards_ppo_v1':
         # The cycle ledger survives logger-directory changes when lanes retire.
         # Partial rollouts can retain metrics from the previous update.
@@ -364,7 +392,7 @@ def lane_matchups(run, phase):
 
 def snapshot(run, probe, *, current_stage_only=False, after_game=0):
     report = read_report(run, current_stage_only=current_stage_only)
-    bo3 = report.get('schema') == 'bo3_cards_ppo_v1'
+    bo3 = report.get('schema') == 'bo3_cards_ppo_v1' or is_slot_ppo(report)
     games = []
     for index, row in enumerate(report["training_games"], 1):
         parts = row.get("reward_parts") or {}
@@ -443,6 +471,7 @@ def snapshot(run, probe, *, current_stage_only=False, after_game=0):
                 match_format='bo3' if bo3 else None,
                 round_limit_frames=report.get('round_limit_frames') if bo3 else None,
                 completed=completed, lanes=lanes, draw_weights=weights,
+                phase=report.get('phase'), role=report.get('role'),
                 resume_at=report.get('resume_at'),summary_games=report.get('summary_games',1),
                 scalars=[history_points[s] for s in sorted(history_points)],
                 validation=[validation[s] for s in sorted(validation)],report_mtime=stamp,
@@ -513,6 +542,7 @@ def serve(run, port, probe, *, current_stage_only=False, after_game=0, follow_co
                 content_type = "application/json"
                 try:
                     paths=[run/'report.json',run/'progress.json']+list(run.glob('phase-*/scalars/progress.csv'))
+                    paths.extend(run.glob('scalars-*/progress.csv'))
                     paths.extend(run.glob('weather-records/*/weather.jsonl'))
                     paths.extend(run.glob('phase-*/student-episodes.jsonl'))
                     if probe:paths.append(probe)

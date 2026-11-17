@@ -344,6 +344,12 @@ function render() {
   byId("run").textContent = data.name;
   const age = Math.max(0, Math.round(Date.now() / 1000 - data.report_mtime));
   byId("status").textContent = language === "en" ? `Log status ${t(data.status)} · PID ${data.pid ?? "—"} · Last write ${age}s ago · ${games.length} games plotted · Summarized every ${data.summary_games ?? 1} games` : `日志状态 ${data.status} · PID ${data.pid ?? "—"} · 上次写入 ${age} 秒前 · 图表统计至第${games.at(-1)?.game ?? "—"}局 · 每${data.summary_games ?? 1}局汇总`;
+  if (data.phase && data.role) {
+    const roles = language === "en"
+      ? {MarisaGod: "God Marisa", MarisaPassive: "Passive Marisa"}
+      : {MarisaGod: "神 AI 魔理沙", MarisaPassive: "消极魔理沙"};
+    byId("status").textContent += ` · ${language === "en" ? "Phase" : "阶段"} ${data.phase} · ${roles[data.role] ?? data.role}`;
+  }
   byId("status").className = "";
   byId("cards").replaceChildren();
   byId("charts").replaceChildren();
