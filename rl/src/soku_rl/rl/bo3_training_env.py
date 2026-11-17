@@ -168,7 +168,7 @@ class BO3World:
     """Fixed slot identities and live games survive VecEnv lane retirement."""
     def __init__(self, batch, episode_config, interface, opponents, seed, quota,
                  *, on_frame=None, lanes=LANES, phase=0, game_offset=0, defer_animation_history=False,
-                 matchups=None):
+                 matchups=None, world_seed_overrides=None):
         quotas = [quota]*4 if type(quota) is int else list(quota)
         if len(quotas) != 4 or any(type(q) is not int or not 1 <= q <= 400 for q in quotas):
             raise ValueError('Four explicit per-lane quotas1..400 required')
@@ -185,6 +185,7 @@ class BO3World:
         self.transforms = {slot: LearningEpisode(interface) for slot in range(4)}
         self.opponents = opponents
         self.matchups = matchups
+        self.world_seed_overrides = world_seed_overrides or {}
         self.on_frame = on_frame
         self.actors, self.observations, self.infos, self.context = {}, {}, {}, {}
         self.counts = [0]*4
@@ -203,10 +204,14 @@ class BO3World:
                 entropy.append(self.phase)
             world_seed, actor_seed = np.random.SeedSequence(entropy).generate_state(2)
             world_seed, actor_seed = int(world_seed % 0xFFFFFFFF), int(actor_seed % 0xFFFFFFFF)
+            original_world_seed = world_seed
+            world_seed = self.world_seed_overrides.get((slot, self.counts[slot]), world_seed)
             role, seat = self.lanes[slot]
             self.context[slot] = dict(lane_id=slot, role=role, player=seat,
                 match_ordinal=self.counts[slot], world_seed=world_seed, opponent_seed=actor_seed)
             self.context[slot]['phase'] = self.phase
+            if world_seed != original_world_seed:
+                self.context[slot]['original_world_seed'] = original_world_seed
             self.actors[slot] = self.opponents[role].spawn(actor_seed)
             self.decisions[slot] = 0
             seeds[slot] = world_seed

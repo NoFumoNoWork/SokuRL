@@ -67,6 +67,15 @@ def test_longer_safety_horizon_keeps_native_observation_time_scale():
     assert trainer.slot_observation_config(episode) == {"mode": "animation", "max_frames": 50_000}
 
 
+def test_single_world_seed_override_survives_resume_and_rejects_completed_game():
+    games = [{"phase": 2, "lane_id": 1, "context": {"match_ordinal": 0}}]
+    result = trainer.world_seed_overrides([], (2, 0, 0, 123), trainer.EXPANDED_PHASES, games)
+    assert result == [(2, 0, 0, 123)]
+    assert trainer.world_seed_overrides(result, None, trainer.EXPANDED_PHASES, games) == result
+    with pytest.raises(ValueError, match="completed match"):
+        trainer.world_seed_overrides(result, (2, 1, 0, 123), trainer.EXPANDED_PHASES, games)
+
+
 def test_expanded_curriculum_fills_600_and_preserves_the_first_200():
     prefix = [dict(phase=phase, lane_id=lane, role=role)
               for phase, (role, budget) in enumerate(trainer.DEFAULT_PHASES[:2])

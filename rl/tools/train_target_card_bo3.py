@@ -134,6 +134,21 @@ def validate_curriculum(games, phases):
             raise ValueError("Checkpoint games do not match the selected curriculum")
 
 
+def world_seed_overrides(saved, requested, phases, games):
+    overrides = {tuple(row[:3]): row[3] for row in saved}
+    completed = {(row["phase"], row["lane_id"], row["context"]["match_ordinal"]) for row in games}
+    if requested is not None:
+        phase, lane, ordinal, seed = requested
+        key = (phase, lane, ordinal)
+        if (not 0 <= phase < len(phases) or not 0 <= lane < 4 or
+                not 0 <= ordinal < phases[phase][1] // 4 or not 0 <= seed < 0xFFFFFFFF):
+            raise ValueError("World seed override must identify a valid phase, lane, ordinal and uint32 seed")
+        if key in completed:
+            raise ValueError("Cannot change the seed of a completed match")
+        overrides[key] = seed
+    return [(*key, seed) for key, seed in sorted(overrides.items())]
+
+
 def timer(function, totals, name):
     def measured(*args, **kwargs):
         start = time.perf_counter()
@@ -298,7 +313,9 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         matchups = slot_matchups(episode, lanes) if role in ("YoumuGod", "CirnoGod") else None
         opponents = {role: opponent}
         world = BO3World(batch, episode, interface, opponents, args.seed, quotas, lanes=lanes, phase=phase,
-                         defer_animation_history=True, matchups=matchups)
+                         defer_animation_history=True, matchups=matchups,
+                         world_seed_overrides={(lane, ordinal): seed for idx, lane, ordinal, seed
+                                               in report.get("world_seed_overrides", ()) if idx == phase})
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(4)]
         raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)
@@ -427,10 +444,12 @@ def run(args):
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
                   quota=TOTAL_MATCHES, oge=False)
     safety_frames = args.safety_frames
+    seed_overrides = []
     stop_control = StopControl(out, report)
     model = None
     if args.resume:
         prior = read(out / "report.json")
+        seed_overrides = prior.get("world_seed_overrides", [])
         if not args.expanded_roster and "phase_plan" in prior:
             phases = tuple(tuple(row) for row in prior["phase_plan"])
         if safety_frames is None:
@@ -458,7 +477,9 @@ def run(args):
     if type(safety_frames) is not int or safety_frames < OBSERVATION_HORIZON:
         raise ValueError(f"Safety horizon must be at least {OBSERVATION_HORIZON} frames")
     report.update(safety_frames=safety_frames, observation_horizon=OBSERVATION_HORIZON,
-                  roles=[role for role, _ in phases], phase_plan=phases)
+                  roles=[role for role, _ in phases], phase_plan=phases,
+                  world_seed_overrides=world_seed_overrides(seed_overrides, args.world_seed_override,
+                                                           phases, report["games"]))
     atomic_json(out / "report.json", report)
     game = out / "game"
     os.environ.update(SOKURL_GAME_DIR=str(game), SOKURL_TRAINING_BO3="1", SOKURL_FRESH_RESET="1",
@@ -507,6 +528,8 @@ def main():
     parser.add_argument("--stop-at", type=int, choices=range(4, 100), metavar="FIRST_STAGE_BO3")
     parser.add_argument("--safety-frames", type=int, help="Outer episode safety horizon; resumes inherit the saved setting")
     parser.add_argument("--expanded-roster", action="store_true", help="Use Youmu and Cirno blocks after the first 200 matches")
+    parser.add_argument("--world-seed-override", nargs=4, type=int, metavar=("PHASE0", "LANE0", "ORDINAL0", "SEED"),
+                        help="Replace just one unfinished match's world seed; persist in the run ledger")
     run(parser.parse_args())
 
 
