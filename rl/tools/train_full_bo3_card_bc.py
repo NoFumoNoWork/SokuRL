@@ -48,12 +48,12 @@ def training_blocks(seq, seed):
     return selected
 
 
-def fit_match(head, optimizer, seed, sequences, device, report):
+def fit_match(head, optimizer, seed, sequences, device, report, *, sample_offset=0):
     head.train()
     counts = Counter()
     last = None
     for seat, seq in enumerate(sequences):
-        train = training_blocks(seq, 2*seed + seat)
+        train = training_blocks(seq, 2*seed + seat + sample_offset)
         candidates = int((seq.teacher == 2).sum())
         accepted = 0
         state = None
