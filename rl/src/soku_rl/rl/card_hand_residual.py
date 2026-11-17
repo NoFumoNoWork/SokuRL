@@ -172,3 +172,19 @@ class FrozenAction63WithRecurrentCards(FrozenAction63WithCards):
         cards, next_card = self.residual(base_obs, used, None if starts.item() else card_state)
         joint = torch.cat((ordinary, cards.masked_fill(~mask, -torch.inf)), dim=1)
         return CategoricalDistribution(65).proba_distribution(joint), (next_base, next_card)
+
+
+class FrozenAction63WithTargetCards(FrozenAction63WithCards):
+    """Frozen inference for the packed TargetCardView action contract."""
+
+    def get_distribution(self, observations, state, starts, used):
+        base_state, card_state = state
+        base_obs, ordinary, _, mask, next_base = self.ordinary_distribution(observations, base_state, starts)
+        if len(observations) != 1 or starts.numel() != 1:
+            raise ValueError("Use separate policy state for each live seat")
+        cards, next_card = self.residual(base_obs, used, None if starts.item() else card_state)
+        prepare = nn.functional.pad(cards[:, 0], (1, 0))
+        casts = cards[:, 1].masked_fill(~mask[:, 1:], -torch.inf)
+        primary = torch.cat((ordinary, casts), dim=1)
+        packed = (primary[:, :, None] + prepare[:, None, :]).flatten(1)
+        return CategoricalDistribution(packed.shape[1]).proba_distribution(packed), (next_base, next_card)

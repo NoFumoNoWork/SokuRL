@@ -4,7 +4,7 @@ from gymnasium import spaces
 
 from soku_rl.rl.action_state_history_bc import OFFSETS
 from soku_rl.rl.card_hand_residual import (
-    HAND_START, CardHandResidual, FrozenAction63WithCards, RecurrentCardResidual,
+    HAND_START, CardHandResidual, FrozenAction63WithCards, FrozenAction63WithTargetCards, RecurrentCardResidual,
     RecurrentTargetCardResidual, confirmed_card_history,
 )
 from soku_rl.rl.danger_contract import ACTION63_CONTROL_INDEX
@@ -72,3 +72,12 @@ def test_target_card_head_warm_starts_and_distinguishes_visible_slots():
     assert scores[0, 1, 0] > scores[0, 1, 1]
     for updated, old in zip(state, old_state, strict=True):
         torch.testing.assert_close(updated, old)
+    policy = FrozenAction63WithTargetCards(base, model)
+    recurrent = tuple(torch.zeros(base.lstm_hidden_state_shape) for _ in range(2))
+    joint, _ = policy.get_distribution(x[:1], (recurrent, None), torch.ones(1), used[:1])
+    packed = joint.distribution.probs.reshape(68, 6)
+    assert (packed[:, 3:] == 0).all() and (packed[65:] == 0).all()
+    assert packed[64, :3].sum() > 0  # Visible non-selected slot can be rejected by the executor.
+    plain, _ = base.get_distribution(x[:1], recurrent, torch.ones(1))
+    ordinary = packed[:63].sum(1)
+    torch.testing.assert_close(ordinary / ordinary.sum(), plain.distribution.probs[0])
