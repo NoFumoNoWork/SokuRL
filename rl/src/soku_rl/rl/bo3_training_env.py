@@ -167,11 +167,13 @@ class BO3Episode(Episode):
 class BO3World:
     """Fixed slot identities and live games survive VecEnv lane retirement."""
     def __init__(self, batch, episode_config, interface, opponents, seed, quota,
-                 *, on_frame=None, lanes=LANES, phase=0, game_offset=0, defer_animation_history=False):
+                 *, on_frame=None, lanes=LANES, phase=0, game_offset=0, defer_animation_history=False,
+                 matchups=None):
         quotas = [quota]*4 if type(quota) is int else list(quota)
         if len(quotas) != 4 or any(type(q) is not int or not 1 <= q <= 400 for q in quotas):
             raise ValueError('Four explicit per-lane quotas1..400 required')
-        if len(lanes) != 4 or any(role not in ('MarisaGod','MarisaPassive') or seat not in (0,1) for role,seat in lanes):
+        if len(lanes) != 4 or any(role not in ('MarisaGod', 'MarisaPassive', 'YoumuGod', 'CirnoGod')
+                                  or seat not in (0,1) for role,seat in lanes):
             raise ValueError('Four known role/seat bindings required')
         if episode_config.combat_reward is not None or interface.config.health_potential_scale:
             raise ValueError('BO3 accounting owns HP/result reward; duplicate shaping forbidden')
@@ -182,6 +184,7 @@ class BO3World:
                          for slot in range(4)}
         self.transforms = {slot: LearningEpisode(interface) for slot in range(4)}
         self.opponents = opponents
+        self.matchups = matchups
         self.on_frame = on_frame
         self.actors, self.observations, self.infos, self.context = {}, {}, {}, {}
         self.counts = [0]*4
@@ -209,10 +212,16 @@ class BO3World:
             seeds[slot] = world_seed
         before = {s: self.batch.processes[s].pid for s in slots if s in self.batch.processes}
         start = time.perf_counter()
-        states = self.batch.reset_slots(seeds)
+        states = (self.batch.reset_slots(seeds) if self.matchups is None else
+                  self.batch.reset_matchups(seeds, {slot: self.matchups[slot] for slot in seeds}))
         elapsed = time.perf_counter()-start
         for slot in slots:
             players = states[slot].diagnostics['shared_native_context'][0].players
+            if self.matchups is not None:
+                expected = [self.matchups[slot][f'player_{seat}']['character'] for seat in range(2)]
+                if [int(player['char']) for player in players] != expected:
+                    raise RuntimeError(f"Actual characters differ from lane {slot}'s matchup")
+                self.context[slot]['opponent_character'] = expected[1 - self.lanes[slot][1]]
             if slot not in self.cold_inventory:
                 self.cold_inventory[slot] = match_inventory(players)
             inventory = validate_new_match_inventory(players, self.cold_inventory[slot])
@@ -309,9 +318,12 @@ class BO3Vec(VecEnv):
                     teacher_card_uses=None, student_card_uses=None,
                     card_use_status='pending_verified_counter', source_truncated=False)
                 record.update(self.world.card_counts.get(slot, {}))
-                record['card_use_status'] = ('confirmed_lower_bound' if all(
-                    record[k] is not None for k in ('teacher_card_uses','student_card_uses'))
-                    else 'incomplete_evidence')
+                if record['student_card_uses'] is None:
+                    record['card_use_status'] = 'incomplete_evidence'
+                elif record['teacher_card_uses'] is None:
+                    record['card_use_status'] = 'student_confirmed_opponent_unavailable'
+                else:
+                    record['card_use_status'] = 'confirmed_lower_bound'
                 self.world.games.append(record)
                 self.world.counts[slot] += 1
                 if self.world.counts[slot] == self.world.quotas[slot]:

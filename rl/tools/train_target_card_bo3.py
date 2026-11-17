@@ -45,6 +45,16 @@ from soku_rl.rl.target_card_view import PREPARE_CHOICES, REJECTIONS, TargetCardV
 
 QUOTA = 25
 ROLES = ("MarisaGod", "MarisaPassive") * 3
+DEFAULT_PHASES = tuple((role, QUOTA * 4) for role in ROLES)
+EXPANDED_PHASES = DEFAULT_PHASES[:2] + (
+    ("YoumuGod", 120), ("MarisaGod", 40), ("MarisaPassive", 40),
+    ("CirnoGod", 120), ("MarisaGod", 40), ("MarisaPassive", 40),
+)
+GOD_OPPONENTS = {
+    "MarisaGod": (1, "01_marisa_main.ai"),
+    "YoumuGod": (5, "05_youmu_main.ai"),
+    "CirnoGod": (16, "16_chirno_main.ai"),
+}
 FRAME_COLUMN = 8 + 2 * FIGHTER_WIDTH
 CAST_COST = .005  # 50 HP equivalent in the existing normalized BO3 reward.
 TOTAL_MATCHES = QUOTA * 4 * len(ROLES)
@@ -88,17 +98,40 @@ class StopControl:
         return allowed
 
 
-def phase_quotas(counts, cap=None):
+def phase_quotas(counts, cap=None, budget=QUOTA * 4):
     if cap is None:
-        return [QUOTA] * 4
+        return [budget // 4] * 4
     quotas = [counts[i] for i in range(4)]
-    if not sum(quotas) <= cap <= QUOTA * 4:
+    if not sum(quotas) <= cap <= budget:
         raise ValueError("Requested early stop is outside the remaining first-stage budget")
     for _ in range(cap - sum(quotas)):
         slot = min(range(4), key=quotas.__getitem__)
         quotas[slot] += 1
     # BO3World validates irrelevant, retired-lane quota entries too.
     return [max(1, q) for q in quotas]
+
+
+def slot_matchups(episode, lanes):
+    matches = {}
+    for lane, (role, student_seat) in enumerate(lanes):
+        character = GOD_OPPONENTS[role][0]
+        match = episode.backend_observation()["match"]
+        match[f"player_{student_seat}"] = dict(character=1, palette=0, deck=0)
+        match[f"player_{1 - student_seat}"] = dict(character=character, palette=0, deck=0)
+        matches[lane] = match
+    return matches
+
+
+def validate_curriculum(games, phases):
+    counts = Counter()
+    for row in games:
+        phase, lane = row["phase"], row["lane_id"]
+        if not 0 <= phase < len(phases) or not 0 <= lane < 4:
+            raise ValueError("Checkpoint has an unknown phase or lane")
+        role, budget = phases[phase]
+        counts[phase, lane] += 1
+        if row["role"] != role or counts[phase, lane] > budget // 4:
+            raise ValueError("Checkpoint games do not match the selected curriculum")
 
 
 def timer(function, totals, name):
@@ -191,9 +224,9 @@ def save(model, out, report):
     atomic_json(out / "report.json", report)
 
 
-def summarize(games):
+def summarize(games, phases=DEFAULT_PHASES):
     result = {}
-    for phase, role in enumerate(ROLES):
+    for phase, (role, _) in enumerate(phases):
         matches = [row for row in games if row["phase"] == phase]
         digest = Counter()
         kinds = Counter()
@@ -212,10 +245,10 @@ def summarize(games):
 
 
 def stage(model, args, report, phase, episode, interface, scripts, game, stop_control):
-    role = ROLES[phase]
+    role, budget = report.get("phase_plan", DEFAULT_PHASES)[phase]
     lanes = tuple((role, seat) for seat in (0, 1, 0, 1))
     counts = Counter(row["lane_id"] for row in report["games"] if row["phase"] == phase)
-    quotas = phase_quotas(counts, args.stop_at)
+    quotas = phase_quotas(counts, args.stop_at, budget)
     slots = [lane for lane in range(4) if counts[lane] < quotas[lane]]
     slots = slots[:stop_control.admit(len(report["games"]), 0, len(slots))]
     if not slots:
@@ -260,10 +293,12 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
     batch.configure_observation(slot_observation_config(episode))
     try:
-        opponents = {"MarisaGod": OriginalGodPolicy(scripts, "01_marisa_main.ai"),
-                     "MarisaPassive": PassiveOpponent("evasive_keepaway")}
+        opponent = (PassiveOpponent("evasive_keepaway") if role == "MarisaPassive" else
+                    OriginalGodPolicy(scripts, GOD_OPPONENTS[role][1]))
+        matchups = slot_matchups(episode, lanes) if role in ("YoumuGod", "CirnoGod") else None
+        opponents = {role: opponent}
         world = BO3World(batch, episode, interface, opponents, args.seed, quotas, lanes=lanes, phase=phase,
-                         defer_animation_history=True)
+                         defer_animation_history=True, matchups=matchups)
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(4)]
         raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)
@@ -356,10 +391,11 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
 
 def run_stages(model, args, report, episode, interface, scripts, game, stop_control):
     prepared = False
-    for phase in range(1 if args.stop_at is not None else len(ROLES)):
+    phases = report.get("phase_plan", DEFAULT_PHASES)
+    for phase, (_, budget) in enumerate(phases[:1] if args.stop_at is not None else phases):
         if args.stop_at is not None and len(report["games"]) == args.stop_at:
             break
-        if sum(row["phase"] == phase for row in report["games"]) == QUOTA * 4:
+        if sum(row["phase"] == phase for row in report["games"]) == budget:
             continue
         if not prepared:
             if game.exists():
@@ -387,13 +423,16 @@ def run(args):
                   bridge=sha256(args.bridge), env=sha256(DEFAULT_ENV), seed=args.seed, cast_cost=CAST_COST)
     if hashes["base"] != named["base_sha256"] or hashes["head"] != named["head_sha256"] or hashes["bridge"] != args.bridge_sha:
         raise ValueError("Named aBC or Bridge differs from the verified inputs")
-    report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes, roles=ROLES,
+    phases = EXPANDED_PHASES if args.expanded_roster else DEFAULT_PHASES
+    report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
                   quota=TOTAL_MATCHES, oge=False)
     safety_frames = args.safety_frames
     stop_control = StopControl(out, report)
     model = None
     if args.resume:
         prior = read(out / "report.json")
+        if not args.expanded_roster and "phase_plan" in prior:
+            phases = tuple(tuple(row) for row in prior["phase_plan"])
         if safety_frames is None:
             safety_frames = prior.get("safety_frames")
         checkpoint = prior["checkpoint"]
@@ -402,6 +441,7 @@ def run(args):
                 or sha256(checkpoint["path"]) != checkpoint["sha256"]):
             raise ValueError("Resume requires a matching stopped or failed run")
         saved = read(Path(checkpoint["path"]))
+        validate_curriculum(saved["games"], phases)
         if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
             raise ValueError("Model or RNG checkpoint changed")
         report.update(games=saved["games"], checkpoint=checkpoint, cycles=prior["cycles"],
@@ -417,7 +457,8 @@ def run(args):
         safety_frames = OBSERVATION_HORIZON
     if type(safety_frames) is not int or safety_frames < OBSERVATION_HORIZON:
         raise ValueError(f"Safety horizon must be at least {OBSERVATION_HORIZON} frames")
-    report.update(safety_frames=safety_frames, observation_horizon=OBSERVATION_HORIZON)
+    report.update(safety_frames=safety_frames, observation_horizon=OBSERVATION_HORIZON,
+                  roles=[role for role, _ in phases], phase_plan=phases)
     atomic_json(out / "report.json", report)
     game = out / "game"
     os.environ.update(SOKURL_GAME_DIR=str(game), SOKURL_TRAINING_BO3="1", SOKURL_FRESH_RESET="1",
@@ -437,7 +478,7 @@ def run(args):
         target = TOTAL_MATCHES if args.stop_at is None else args.stop_at
         if not stopped and len(report["games"]) != target:
             raise RuntimeError(f"Expected exactly {target} completed matches")
-        report["phase_summary"] = summarize(report["games"])
+        report["phase_summary"] = summarize(report["games"], phases)
         report["status"] = "STOPPED" if stopped or args.stop_at is not None else "COMPLETE"
         if args.stop_at is not None:
             report["requested_stop_at"] = args.stop_at
@@ -465,6 +506,7 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-at", type=int, choices=range(4, 100), metavar="FIRST_STAGE_BO3")
     parser.add_argument("--safety-frames", type=int, help="Outer episode safety horizon; resumes inherit the saved setting")
+    parser.add_argument("--expanded-roster", action="store_true", help="Use Youmu and Cirno blocks after the first 200 matches")
     run(parser.parse_args())
 
 

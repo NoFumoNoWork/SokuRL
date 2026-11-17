@@ -67,6 +67,27 @@ def test_longer_safety_horizon_keeps_native_observation_time_scale():
     assert trainer.slot_observation_config(episode) == {"mode": "animation", "max_frames": 50_000}
 
 
+def test_expanded_curriculum_fills_600_and_preserves_the_first_200():
+    prefix = [dict(phase=phase, lane_id=lane, role=role)
+              for phase, (role, budget) in enumerate(trainer.DEFAULT_PHASES[:2])
+              for lane in range(4) for _ in range(budget // 4)]
+    trainer.validate_curriculum(prefix, trainer.EXPANDED_PHASES)
+    assert [budget for _, budget in trainer.EXPANDED_PHASES] == [100, 100, 120, 40, 40, 120, 40, 40]
+    assert phase_quotas({}, budget=120) == [30] * 4
+    assert phase_quotas({}, budget=40) == [10] * 4
+    with pytest.raises(ValueError, match="selected curriculum"):
+        trainer.validate_curriculum(prefix + [dict(phase=2, lane_id=0, role="MarisaGod")],
+                                    trainer.EXPANDED_PHASES)
+
+
+def test_expanded_matchups_keep_student_marisa_on_both_seats():
+    episode = SimpleNamespace(backend_observation=lambda: {"match": {}})
+    lanes = [("YoumuGod", 0), ("YoumuGod", 1), ("CirnoGod", 0), ("CirnoGod", 1)]
+    matches = trainer.slot_matchups(episode, lanes)
+    assert [[match[f"player_{seat}"]["character"] for seat in range(2)] for match in matches.values()] == [
+        [1, 5], [5, 1], [1, 16], [16, 1]]
+
+
 def test_two_remaining_phases_reuse_one_owned_private_game(monkeypatch, tmp_path):
     report = {"games": [{"phase": phase} for phase in range(4) for _ in range(100)]}
     args = SimpleNamespace(stop_at=None, output=tmp_path)

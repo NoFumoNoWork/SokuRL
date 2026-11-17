@@ -406,6 +406,8 @@ def snapshot(run, probe, *, current_stage_only=False, after_game=0):
             opponent = 'passive_marisa'
         if row.get('role') in ('MarisaGod', 'MarisaPassive'):
             opponent = 'passive_marisa' if row['role'] == 'MarisaPassive' else 1
+        elif row.get('role') in ('YoumuGod', 'CirnoGod'):
+            opponent = (row.get('context') or {}).get('opponent_character')
         games.append(dict(game=index, opponent=opponent, reward=scalar((row.get("episode") or {}).get("r")),
                           dealt=dealt, taken=taken,
                           net=dealt - taken if dealt is not None and taken is not None else None,
