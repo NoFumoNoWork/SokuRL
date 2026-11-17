@@ -249,8 +249,9 @@ class BO3World:
 
 class BO3Vec(VecEnv):
     """Primitive1F learner view. Student macro decisions remain above this view."""
-    def __init__(self, world, slots=(0, 1, 2, 3)):
+    def __init__(self, world, slots=(0, 1, 2, 3), *, restart_budget=None):
         self.world, self.slots = world, list(slots)
+        self.restart_budget = restart_budget
         self.render_mode = None
         self.pending = None
         self.retire = set()
@@ -317,6 +318,12 @@ class BO3Vec(VecEnv):
             rewards.append(reward[AGENTS[seat]])
             dones.append(done)
             infos.append(info)
+        if reset and self.restart_budget is not None:
+            completed = self.world.game_offset + len(self.world.games)
+            in_flight = len(self.slots) - sum(dones)
+            allowed = self.restart_budget(completed, in_flight, len(reset))
+            self.retire.update(reset[allowed:])
+            reset = reset[:allowed]
         if reset:
             self.world.reset_slots(reset)
         self.update_reset_infos()

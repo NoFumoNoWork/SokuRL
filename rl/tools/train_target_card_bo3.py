@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import time
@@ -14,6 +15,7 @@ import torch
 from omegaconf import OmegaConf
 from stable_baselines3.common.callbacks import CallbackList
 from stable_baselines3.common.logger import configure
+from unittest.mock import patch
 
 from bo3_native_smoke import reopen_private_game
 from event_bc import package, private_game
@@ -45,6 +47,67 @@ QUOTA = 25
 ROLES = ("MarisaGod", "MarisaPassive") * 3
 FRAME_COLUMN = 8 + 2 * FIGHTER_WIDTH
 CAST_COST = .005  # 50 HP equivalent in the existing normalized BO3 reward.
+TOTAL_MATCHES = QUOTA * 4 * len(ROLES)
+
+
+class StopControl:
+    """Keep the last valid request while a controller replaces its JSON file."""
+
+    def __init__(self, output, report):
+        self.path = output / "stop-at.json"
+        self.report = report
+        self.target = None
+        self.draining = False
+
+    def read(self):
+        if self.draining:
+            return self.target
+        try:
+            request = json.loads(self.path.read_bytes())["stop_at"]
+            if request is not None and (type(request) is not int or not 1 <= request <= TOTAL_MATCHES):
+                raise ValueError(f"stop_at must be null or an integer from 1 to {TOTAL_MATCHES}")
+        except FileNotFoundError:
+            return self.target
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            self.report["stop_control_error"] = str(error)
+            return self.target
+        self.report.pop("stop_control_error", None)
+        self.target = self.report["external_stop_at"] = request
+        return self.target
+
+    def admit(self, completed, in_flight, candidates):
+        target = self.read()
+        if target is None:
+            return candidates
+        reserved = completed + in_flight
+        allowed = min(candidates, max(0, target - reserved))
+        if allowed < candidates and not self.draining:
+            self.draining = True
+            self.report["external_stop_floor"] = reserved
+        return allowed
+
+
+def phase_quotas(counts, cap=None):
+    if cap is None:
+        return [QUOTA] * 4
+    quotas = [counts[i] for i in range(4)]
+    if not sum(quotas) <= cap <= QUOTA * 4:
+        raise ValueError("Requested early stop is outside the remaining first-stage budget")
+    for _ in range(cap - sum(quotas)):
+        slot = min(range(4), key=quotas.__getitem__)
+        quotas[slot] += 1
+    # BO3World validates irrelevant, retired-lane quota entries too.
+    return [max(1, q) for q in quotas]
+
+
+def timer(function, totals, name):
+    def measured(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            totals[name] += time.perf_counter() - start
+    return measured
 
 
 class SlotHistoryView(FactualHistoryView):
@@ -142,20 +205,25 @@ def summarize(games):
     return result
 
 
-def stage(model, args, report, phase, episode, interface, scripts, game):
+def stage(model, args, report, phase, episode, interface, scripts, game, stop_control):
     role = ROLES[phase]
     lanes = tuple((role, seat) for seat in (0, 1, 0, 1))
     counts = Counter(row["lane_id"] for row in report["games"] if row["phase"] == phase)
-    slots = [lane for lane in range(4) if counts[lane] < QUOTA]
+    quotas = phase_quotas(counts, args.stop_at)
+    slots = [lane for lane in range(4) if counts[lane] < quotas[lane]]
+    slots = slots[:stop_control.admit(len(report["games"]), 0, len(slots))]
     if not slots:
-        return model, False
+        return model, stop_control.target is not None and len(report["games"]) >= stop_control.target
     books, terminals = {}, {}
+    round_profiles = {}
 
     def account(slot, native, timestep, step):
         seat = lanes[slot][1]
         frame = int(native.frameId)
         if frame == 0:
             books[slot] = CardUseAccounting(seat, int(native.segmentId))
+            if args.stop_at is not None:
+                round_profiles[slot] = []
         details = timestep.diagnostics
         book = books[slot]
         book.observe(frame, details["shared_native_context"][0].players, details.get("native_combat_events"),
@@ -163,6 +231,24 @@ def stage(model, args, report, phase, episode, interface, scripts, game):
         if step.terminated:
             terminals[slot] = book
             world.card_counts[slot] = book.summary()
+        if args.stop_at is not None:
+            now = time.perf_counter()
+            rows = round_profiles[slot]
+            if "awaiting_native_score" in step.events or "forfeit_requested" in step.events:
+                rows[-1]["settle_clock"] = now
+            if "round_finished" in step.events:
+                row = rows[-1]
+                row["finish_clock"] = row.get("settle_clock", now)
+                row["seconds"] = row["finish_clock"] - row["start_clock"]
+            if "round_started" in step.events:
+                rows.append(dict(start_frame=frame, start_clock=now))
+            if step.terminated:
+                world.card_counts[slot]["round_wall_profile"] = [
+                    dict(start_frame=row["start_frame"], seconds=row["seconds"],
+                         intermission_seconds=(rows[i+1]["start_clock"] - row["finish_clock"]
+                                               if i+1 < len(rows) else now - row["finish_clock"]))
+                    for i, row in enumerate(rows)
+                ]
 
     batch = native_batch(None, lanes=lanes, allow_terminal_double_ko=True, frame_hook=account)
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
@@ -170,10 +256,10 @@ def stage(model, args, report, phase, episode, interface, scripts, game):
     try:
         opponents = {"MarisaGod": OriginalGodPolicy(scripts, "01_marisa_main.ai"),
                      "MarisaPassive": PassiveOpponent("evasive_keepaway")}
-        world = BO3World(batch, episode, interface, opponents, args.seed, QUOTA, lanes=lanes, phase=phase)
+        world = BO3World(batch, episode, interface, opponents, args.seed, quotas, lanes=lanes, phase=phase)
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(4)]
-        raw = BO3Vec(world, slots=slots)
+        raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)
         commands = TargetCardView(raw, interface, scripts, cast_penalties=dict.fromkeys(REJECTIONS, CAST_COST))
         view = SlotHistoryView(commands, books, terminals)
         if isinstance(model, Path):
@@ -199,14 +285,27 @@ def stage(model, args, report, phase, episode, interface, scripts, game):
         while raw.slots and not (args.output / "STOP").exists():
             before = model._n_updates
             begin = time.perf_counter()
-            with measure_update(model) as timing:
-                model.learn(model.n_steps * view.num_envs, callback=callbacks, reset_num_timesteps=False,
-                            log_interval=None)
+            profile = Counter()
+            if args.stop_at is not None:
+                from sokurl_platform import batch as engine
+                with (patch.object(engine, "wait_for_steps", timer(engine.wait_for_steps, profile, "ipc_wait")),
+                      patch.object(engine, "drain_frames_into", timer(engine.drain_frames_into, profile, "ring_drain")),
+                      patch.object(batch, "_observe", timer(batch._observe, profile, "native_observe")),
+                      patch.object(batch, "step", timer(batch.step, profile, "native_step")),
+                      patch.object(model.policy, "forward", timer(model.policy.forward, profile, "policy_forward")),
+                      measure_update(model) as timing):
+                    model.learn(model.n_steps * view.num_envs, callback=callbacks, reset_num_timesteps=False,
+                                log_interval=None)
+            else:
+                with measure_update(model) as timing:
+                    model.learn(model.n_steps * view.num_envs, callback=callbacks, reset_num_timesteps=False,
+                                log_interval=None)
             full = model.rollout_buffer.full
             if full != (model._n_updates > before):
                 raise RuntimeError("Rollout/update counters disagree")
             wall = time.perf_counter() - begin
             retained = None
+            all_retired = len(raw.retire) == len(raw.slots)
             if raw.retire:
                 keep = [i for i, slot in enumerate(raw.slots) if slot not in raw.retire]
                 commands.preparations = [commands.preparations[i] for i in keep]
@@ -224,17 +323,20 @@ def stage(model, args, report, phase, episode, interface, scripts, game):
             report["cycles"].append(dict(phase=phase + 1, matches=len(world.games), time=wall,
                                          sample_seconds=wall - timing["seconds"], update_seconds=timing["seconds"],
                                          refresh_seconds=time.perf_counter() - refreshed,
-                                         transitions=model.num_timesteps, updates=model._n_updates))
+                                         transitions=model.num_timesteps, updates=model._n_updates,
+                                         frame_profile=dict(profile)))
             if ("checkpoint" not in report or report["checkpoint"]["completed"] < len(world.games)):
                 save(model, args.output, report)
             else:
                 atomic_json(args.output / "report.json", report)
             model.logger.dump(model.num_timesteps)
-            if getattr(audit, "last_dones", None) is not None and world.counts == [QUOTA] * 4:
+            if all_retired or world.counts == quotas:
                 break
-        stopped = (args.output / "STOP").exists()
-        if not stopped and (world.counts != [QUOTA] * 4 or model._n_updates <= starting_updates
-                            or any(row["student_card_uses"] is None for row in world.games if row["phase"] == phase)):
+        external_stop = stop_control.target is not None and len(world.games) >= stop_control.target
+        stopped = (args.output / "STOP").exists() or external_stop
+        if (any(row["student_card_uses"] is None for row in world.games if row["phase"] == phase)
+                or (not stopped and (world.counts != quotas
+                                     or (args.stop_at is None and model._n_updates <= starting_updates)))):
             raise RuntimeError("Phase did not produce its verified match quota and real PPO updates")
         if any(row["same_pid"] is False for row in world.resets):
             raise RuntimeError("In-process reset changed the owned instance")
@@ -257,20 +359,25 @@ def run(args):
     if hashes["base"] != named["base_sha256"] or hashes["head"] != named["head_sha256"] or hashes["bridge"] != args.bridge_sha:
         raise ValueError("Named aBC or Bridge differs from the verified inputs")
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes, roles=ROLES,
-                  quota=600, oge=False)
+                  quota=TOTAL_MATCHES, oge=False)
+    stop_control = StopControl(out, report)
     model = None
     if args.resume:
         prior = read(out / "report.json")
         checkpoint = prior["checkpoint"]
-        if (prior["status"] != "FAILED" or not prior["native_closed"] or prior["inputs"] != hashes
+        can_resume = prior["status"] in ("FAILED", "STOPPED")
+        if (not can_resume or not prior["native_closed"] or prior["inputs"] != hashes
                 or sha256(checkpoint["path"]) != checkpoint["sha256"]):
-            raise ValueError("Resume requires a matching failed run")
+            raise ValueError("Resume requires a matching stopped or failed run")
         saved = read(Path(checkpoint["path"]))
         if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
             raise ValueError("Model or RNG checkpoint changed")
         report.update(games=saved["games"], checkpoint=checkpoint, cycles=prior["cycles"],
                       reset_receipts=prior["reset_receipts"],
-                      prior_errors=prior.get("prior_errors", []) + [prior["error"]])
+                      prior_errors=prior.get("prior_errors", []) + ([prior["error"]] if "error" in prior else []))
+        target = stop_control.read()
+        if target is not None and target <= len(saved["games"]) and prior["status"] == "STOPPED":
+            return
         model = Path(saved["model"])
     else:
         out.mkdir()
@@ -290,7 +397,9 @@ def run(args):
     try:
         with fast_runtime():
             stopped = False
-            for phase in range(len(ROLES)):
+            for phase in range(1 if args.stop_at is not None else len(ROLES)):
+                if args.stop_at is not None and len(report["games"]) == args.stop_at:
+                    break
                 if sum(row["phase"] == phase for row in report["games"]) == 100:
                     continue
                 if game.exists():
@@ -298,13 +407,16 @@ def run(args):
                 else:
                     private_game(ROOT / "rl/runs/post-reboot-startup-20261101/game", game, bridge=args.bridge)
                 configure_game(str(game))
-                model, stopped = stage(model, args, report, phase, episode, interface, scripts, game)
+                model, stopped = stage(model, args, report, phase, episode, interface, scripts, game, stop_control)
                 if stopped:
                     break
-        if not stopped and len(report["games"]) != 600:
-            raise RuntimeError("Expected exactly 600 completed matches")
+        target = TOTAL_MATCHES if args.stop_at is None else args.stop_at
+        if not stopped and len(report["games"]) != target:
+            raise RuntimeError(f"Expected exactly {target} completed matches")
         report["phase_summary"] = summarize(report["games"])
-        report["status"] = "STOPPED" if stopped else "COMPLETE"
+        report["status"] = "STOPPED" if stopped or args.stop_at is not None else "COMPLETE"
+        if args.stop_at is not None:
+            report["requested_stop_at"] = args.stop_at
     except BaseException as exc:
         report.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
         raise
@@ -317,12 +429,17 @@ def run(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog='Atomically replace OUTPUT/stop-at.json with {"stop_at": 60} to stop at a cumulative '
+               'BO3 count. Already started matches finish. Use null to clear the request before draining starts.',
+    )
     for name in ("named_model", "bridge", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--bridge-sha", required=True)
     parser.add_argument("--seed", type=int, default=2026111767)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--stop-at", type=int, choices=range(4, 100), metavar="FIRST_STAGE_BO3")
     run(parser.parse_args())
 
 

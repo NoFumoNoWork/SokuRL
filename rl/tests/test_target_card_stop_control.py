@@ -1,0 +1,61 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from soku_rl.env.encoding import AGENTS
+from soku_rl.rl.bo3_training_env import BO3Vec
+from train_target_card_bo3 import StopControl, phase_quotas
+
+
+@pytest.mark.parametrize(("target", "restarted"), [(60, {0, 1}), (59, {0}), (57, set())])
+def test_parallel_terminals_reserve_active_bo3s_before_reset(tmp_path, target, restarted):
+    report = {}
+    control = StopControl(tmp_path, report)
+    control.path.write_text(f'{{"stop_at": {target}}}', encoding="utf-8")
+    vec = BO3Vec.__new__(BO3Vec)
+    vec.restart_budget = control.admit
+    vec.retire, vec.slots, vec.pending = set(), list(range(4)), np.zeros(4)
+    vec.stack = lambda: None
+    vec.update_reset_infos = lambda: None
+    player = AGENTS[0]
+    obs = {player: np.zeros(1)}
+    info = dict(episode=0, bo3_return=1, frame=1, hp=(1, 0), outcome="p1_win",
+                bo3={"scores": (2, 0)}, bo3_rounds=[], signed_net_hp_total=1, bo3_damage={})
+    vec.world = SimpleNamespace(
+        step=lambda slots, _: {slot: (obs, {player: 0}, {player: slot < 2}, {player: False}, {player: info})
+                               for slot in slots},
+        lanes=[("MarisaGod", 0)] * 4, context={0: {}, 1: {}}, card_counts={},
+        games=[None] * 54, game_offset=0, phase=0, counts=[13, 13, 14, 14], quotas=[25] * 4,
+        reset_slots=lambda slots: assert_reset(slots, restarted),
+    )
+    vec.step_wait()
+    assert len(vec.world.games) == 56
+    assert vec.retire == {0, 1} - restarted
+    assert 56 + 2 + len(restarted) == max(target, 58)
+
+
+def assert_reset(slots, expected):
+    assert set(slots) == expected
+
+
+def test_stop_request_revisions_are_accepted_until_drain(tmp_path):
+    report = {}
+    control = StopControl(tmp_path, report)
+    assert control.admit(50, 3, 1) == 1
+    control.path.write_text('{"stop_at": 60}', encoding="utf-8")
+    assert control.admit(54, 3, 1) == 1
+    control.path.write_text('{"stop_at": true}', encoding="utf-8")
+    assert control.admit(55, 3, 1) == 1
+    assert "stop_control_error" in report
+    control.path.write_text('{"stop_at": 59}', encoding="utf-8")
+    assert control.admit(56, 3, 1) == 0
+    assert "stop_control_error" not in report
+    control.path.write_text('{"stop_at": null}', encoding="utf-8")
+    assert control.admit(57, 2, 1) == 0
+    assert report["external_stop_floor"] == report["external_stop_at"] == 59
+
+
+def test_resume_assigns_exactly_the_remaining_three_matches():
+    counts = [14, 14, 15, 14]
+    assert phase_quotas(counts, 60) == [15, 15, 15, 15]
