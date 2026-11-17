@@ -11,6 +11,7 @@ from torch import nn
 from .danger_contract import ACTION63_CONTROL_INDEX, CATEGORIES, NUMERIC
 from .factual65_policy import CardFactualPolicy
 from .factual_history_ppo import FactualHistoryPolicy
+from .factual_no_attention import NoAttentionPolicy
 
 
 HAND_START = 8 + len(NUMERIC) + len(CATEGORIES) + 64
@@ -103,8 +104,8 @@ class FrozenAction63WithCards:
     """Compose an existing PPO policy with a separately trainable card head."""
 
     def __init__(self, base, residual):
-        if type(base) is not FactualHistoryPolicy:
-            raise ValueError('Exact factual Action63 base policy required')
+        if type(base) not in (FactualHistoryPolicy, NoAttentionPolicy):
+            raise ValueError('Factual or attention-free Action63 base policy required')
         self.base = base
         self.base.set_training_mode(False)
         self.base.requires_grad_(False)
