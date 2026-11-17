@@ -121,13 +121,16 @@ class RecurrentTargetCardResidual(RecurrentCardResidual):
         if set(missing) != {"slot.weight", "slot.bias"} or unexpected:
             raise ValueError("Expected a compatible original aBC checkpoint")
 
-    def forward(self, observations, used, state=None):
-        facts, state = self.recurrent_facts(observations, used, state)
+    def slot_logits(self, observations, facts):
         eligible = observations[:, HAND_START:HAND_START + 2 * HAND_SLOTS:2] >= 0
         slots = self.slot(facts).view(-1, 2, HAND_SLOTS)
         slots = slots.masked_fill(~eligible[:, None, :], torch.finfo(slots.dtype).min)
         logits = self.output(facts)[:, :, None] + slots.log_softmax(dim=2)
-        return logits.masked_fill(~eligible[:, None, :], -torch.inf), state
+        return logits.masked_fill(~eligible[:, None, :], -torch.inf)
+
+    def forward(self, observations, used, state=None):
+        facts, state = self.recurrent_facts(observations, used, state)
+        return self.slot_logits(observations, facts), state
 
 
 class FrozenAction63WithCards:
@@ -183,8 +186,12 @@ class FrozenAction63WithTargetCards(FrozenAction63WithCards):
         if len(observations) != 1 or starts.numel() != 1:
             raise ValueError("Use separate policy state for each live seat")
         cards, next_card = self.residual(base_obs, used, None if starts.item() else card_state)
-        prepare = nn.functional.pad(cards[:, 0], (1, 0))
-        casts = cards[:, 1].masked_fill(~mask[:, 1:], -torch.inf)
-        primary = torch.cat((ordinary, casts), dim=1)
-        packed = (primary[:, :, None] + prepare[:, None, :]).flatten(1)
-        return CategoricalDistribution(packed.shape[1]).proba_distribution(packed), (next_base, next_card)
+        return target_card_distribution(ordinary, cards, mask[:, 1:]), (next_base, next_card)
+
+
+def target_card_distribution(ordinary, cards, use_mask):
+    prepare = nn.functional.pad(cards[:, 0], (1, 0))
+    casts = cards[:, 1].masked_fill(~use_mask, -torch.inf)
+    primary = torch.cat((ordinary, casts), dim=1)
+    packed = (primary[:, :, None] + prepare[:, None, :]).flatten(1)
+    return CategoricalDistribution(packed.shape[1]).proba_distribution(packed)

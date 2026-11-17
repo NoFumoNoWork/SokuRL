@@ -1,0 +1,330 @@
+"""600 complete BO3s of slot-card PPO, alternating original God and passive."""
+
+import argparse
+from collections import Counter
+from dataclasses import replace
+import os
+from pathlib import Path
+import time
+
+from gymnasium import spaces
+import numpy as np
+import psutil
+import torch
+from omegaconf import OmegaConf
+from stable_baselines3.common.callbacks import CallbackList
+from stable_baselines3.common.logger import configure
+
+from bo3_native_smoke import reopen_private_game
+from event_bc import package, private_game
+from evaluate_target_card_bo3 import ROOT, read, sha256
+from game_runtime.startup import configure_game
+from train_bo3_cards import DEFAULT_ENV
+from train_grounded_ppo import measure_update, restore_rng, rng_state
+from train_no_attention_bo3 import Audit as Action63Audit
+from soku_rl.env.hisouten_env import EpisodeConfig
+from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
+from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, native_batch, retire_lanes
+from soku_rl.rl.card_hand_residual import HAND_START, confirmed_card_history
+from soku_rl.rl.card_use_accounting import CardUseAccounting
+from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
+from soku_rl.rl.cross_teaching import OriginalGodPolicy
+from soku_rl.rl.danger_contract import FIGHTER_WIDTH
+from soku_rl.rl.factual_history_ppo import FactualHistoryView
+from soku_rl.rl.factual_no_attention import NoAttentionPPO
+from soku_rl.rl.fast_rollout import fast_runtime
+from soku_rl.rl.frame_decisions import NativeDurationCallback
+from soku_rl.rl.passive_opponents import PassiveOpponent
+from soku_rl.rl.source_stream import atomic_json
+from soku_rl.rl.target_card_ppo import (OBSERVATION_WIDTH, TargetCardPPO, TargetCardPolicy,
+                                      initialize_target_ppo)
+from soku_rl.rl.target_card_view import PREPARE_CHOICES, REJECTIONS, TargetCardView
+
+
+QUOTA = 25
+ROLES = ("MarisaGod", "MarisaPassive") * 3
+FRAME_COLUMN = 8 + 2 * FIGHTER_WIDTH
+CAST_COST = .005  # 50 HP equivalent in the existing normalized BO3 reward.
+
+
+class SlotHistoryView(FactualHistoryView):
+    def __init__(self, commands, books, terminals):
+        super().__init__(commands)
+        self.observation_space = spaces.Box(-np.inf, np.inf, (OBSERVATION_WIDTH,), np.float32)
+        self.books, self.card_terminals = books, terminals
+
+    def _append(self, obs, dones=None, infos=None):
+        factual = super()._append(obs, dones, infos)
+        rows = []
+        for i, slot in enumerate(self.venv.venv.slots):
+            row = factual[i]
+            book = self.books[slot]
+            if dones is not None and dones[i]:
+                terminal = self.card_terminals.pop(slot)
+                end = infos[i]["terminal_observation"]
+                infos[i]["terminal_observation"] = self.with_cards(end, terminal)
+            rows.append(self.with_cards(row, book))
+        return np.stack(rows)
+
+    @staticmethod
+    def with_cards(row, book):
+        frame = int(row[FRAME_COLUMN])
+        if book.frame != frame or not book.available[book.student_seat]:
+            raise RuntimeError("Confirmed activations do not match the causal decision frame")
+        used = confirmed_card_history(book.records, seat=book.student_seat, frames=[frame])[0]
+        return np.concatenate((row, used))
+
+
+class SlotAudit(Action63Audit):
+    def __init__(self, world, raw, stop, report):
+        super().__init__(world, raw, stop, report)
+        self.cards = {slot: Counter() for slot in raw.slots}
+
+    def _on_step(self):
+        seen = self.seen
+        keep_running = super()._on_step()
+        for i, (slot, action, info) in enumerate(zip(self.raw.slots, self.locals["actions"],
+                                                      self.locals["infos"], strict=True)):
+            card = self.cards[slot]
+            if int(action) % PREPARE_CHOICES:
+                card["prepare_requests"] += 1
+            attempt = info["target_cast_attempt"]
+            if attempt is not None:
+                card["cast_requests"] += 1
+                card["cast_" + (attempt["rejection"] or "submitted")] += 1
+            card["decisions"] += 1
+            card["penalty"] += sum(frame["target_cast_penalty"] for frame in info["decision_frame_infos"])
+            # A protected command fixes the primary action. An independent
+            # preparation choice still has policy gradient if a card is visible.
+            if info["forced_input_continuation"]:
+                self.actor_keep[-1][i] = bool(self.locals["obs_tensor"][i, HAND_START] >= 0)
+        for row in self.world.games[seen:]:
+            row["target_card_audit"] = dict(self.cards[row["lane_id"]])
+            self.cards[row["lane_id"]].clear()
+        return keep_running
+
+
+def save(model, out, report):
+    # Unique update+match checkpoints let prior verified attempts survive a crash.
+    suffix = f"{len(report['games']):04d}-{model.num_timesteps:09d}"
+    target, rng = out / f"checkpoint-{suffix}.zip", out / f"rng-{suffix}.pt"
+    pending = target.with_suffix(".pending.zip")
+    model.save(pending)
+    pending.replace(target)
+    pending = rng.with_suffix(".pending.pt")
+    torch.save(rng_state(), pending)
+    pending.replace(rng)
+    receipt = out / f"checkpoint-{suffix}.json"
+    atomic_json(receipt, dict(games=report["games"], model=str(target), rng=str(rng),
+                              model_sha256=sha256(target), rng_sha256=sha256(rng),
+                              transitions=model.num_timesteps, updates=model._n_updates))
+    report["checkpoint"] = dict(path=str(receipt), sha256=sha256(receipt), completed=len(report["games"]))
+    atomic_json(out / "report.json", report)
+
+
+def summarize(games):
+    result = {}
+    for phase, role in enumerate(ROLES):
+        matches = [row for row in games if row["phase"] == phase]
+        digest = Counter()
+        kinds = Counter()
+        for row in matches:
+            digest.update(row["target_card_audit"])
+            kinds.update(row["student_card_uses_by_kind"])
+        if matches:
+            result[str(phase + 1)] = dict(
+                role=role, matches=len(matches),
+                wins=sum(row["scores"][row["learner_seat"]] == 2 for row in matches),
+                damage_mean=sum(row["reward_parts"]["damage_dealt"] for row in matches) / len(matches),
+                confirmed_cards=sum(kinds.values()), confirmed_by_kind=dict(kinds),
+                policy_card_calls=dict(digest),
+            )
+    return result
+
+
+def stage(model, args, report, phase, episode, interface, scripts, game):
+    role = ROLES[phase]
+    lanes = tuple((role, seat) for seat in (0, 1, 0, 1))
+    counts = Counter(row["lane_id"] for row in report["games"] if row["phase"] == phase)
+    slots = [lane for lane in range(4) if counts[lane] < QUOTA]
+    if not slots:
+        return model, False
+    books, terminals = {}, {}
+
+    def account(slot, native, timestep, step):
+        seat = lanes[slot][1]
+        frame = int(native.frameId)
+        if frame == 0:
+            books[slot] = CardUseAccounting(seat, int(native.segmentId))
+        details = timestep.diagnostics
+        book = books[slot]
+        book.observe(frame, details["shared_native_context"][0].players, details.get("native_combat_events"),
+                     complete="native_combat_events" in details)
+        if step.terminated:
+            terminals[slot] = book
+            world.card_counts[slot] = book.summary()
+
+    batch = native_batch(None, lanes=lanes, allow_terminal_double_ko=True, frame_hook=account)
+    batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
+    batch.configure_observation(episode.backend_observation())
+    try:
+        opponents = {"MarisaGod": OriginalGodPolicy(scripts, "01_marisa_main.ai"),
+                     "MarisaPassive": PassiveOpponent("evasive_keepaway")}
+        world = BO3World(batch, episode, interface, opponents, args.seed, QUOTA, lanes=lanes, phase=phase)
+        world.games = report["games"]
+        world.counts = [counts[slot] for slot in range(4)]
+        raw = BO3Vec(world, slots=slots)
+        commands = TargetCardView(raw, interface, scripts, cast_penalties=dict.fromkeys(REJECTIONS, CAST_COST))
+        view = SlotHistoryView(commands, books, terminals)
+        if isinstance(model, Path):
+            model = TargetCardPPO.load(model, env=view, device="cpu")
+            saved = read(Path(report["checkpoint"]["path"]))
+            if (model.num_timesteps, model._n_updates) != (saved["transitions"], saved["updates"]):
+                raise ValueError("Checkpoint PPO counters do not match its receipt")
+            restore_rng(torch.load(saved["rng"], map_location="cpu", weights_only=False))
+        elif model is None:
+            base = NoAttentionPPO.load(args.named_model / "base.zip", device="cpu")
+            head = torch.load(args.named_model / "card-head.pt", map_location="cpu", weights_only=True)["head"]
+            model = initialize_target_ppo(base, head, view, args.seed)
+        else:
+            model.n_envs = view.num_envs
+            model.set_env(view)
+            model.reset_live_buffer()
+        model.set_logger(configure(str(args.output / f"scalars-{phase+1}"), ["csv"]))
+        history = ActualRecurrentHistory(replay_episode_state=TargetCardPolicy.replay_episode_state)
+        audit = SlotAudit(world, raw, args.output / "STOP", report)
+        callbacks = CallbackList([history, NativeDurationCallback(), audit])
+        report.update(status="RUNNING", phase=phase + 1, role=role)
+        starting_updates = model._n_updates
+        while raw.slots and not (args.output / "STOP").exists():
+            before = model._n_updates
+            begin = time.perf_counter()
+            with measure_update(model) as timing:
+                model.learn(model.n_steps * view.num_envs, callback=callbacks, reset_num_timesteps=False,
+                            log_interval=None)
+            full = model.rollout_buffer.full
+            if full != (model._n_updates > before):
+                raise RuntimeError("Rollout/update counters disagree")
+            wall = time.perf_counter() - begin
+            retained = None
+            if raw.retire:
+                keep = [i for i, slot in enumerate(raw.slots) if slot not in raw.retire]
+                commands.preparations = [commands.preparations[i] for i in keep]
+                commands.episode_costs = commands.episode_costs[keep]
+                retained = retire_lanes(view, history, model, audit.last_obs, audit.last_dones)
+            refreshed = time.perf_counter()
+            if retained is not None:
+                model.n_envs = view.num_envs
+                model.set_env(view)
+                model.reset_live_buffer()
+                model._last_obs, model._last_episode_starts = retained
+                history.refresh(model)
+            elif full:
+                history.refresh(model)
+            report["cycles"].append(dict(phase=phase + 1, matches=len(world.games), time=wall,
+                                         sample_seconds=wall - timing["seconds"], update_seconds=timing["seconds"],
+                                         refresh_seconds=time.perf_counter() - refreshed,
+                                         transitions=model.num_timesteps, updates=model._n_updates))
+            if ("checkpoint" not in report or report["checkpoint"]["completed"] < len(world.games)):
+                save(model, args.output, report)
+            else:
+                atomic_json(args.output / "report.json", report)
+            model.logger.dump(model.num_timesteps)
+            if getattr(audit, "last_dones", None) is not None and world.counts == [QUOTA] * 4:
+                break
+        stopped = (args.output / "STOP").exists()
+        if not stopped and (world.counts != [QUOTA] * 4 or model._n_updates <= starting_updates
+                            or any(row["student_card_uses"] is None for row in world.games if row["phase"] == phase)):
+            raise RuntimeError("Phase did not produce its verified match quota and real PPO updates")
+        if any(row["same_pid"] is False for row in world.resets):
+            raise RuntimeError("In-process reset changed the owned instance")
+        report["reset_receipts"].extend(dict(stage=phase + 1, **row) for row in world.resets)
+        save(model, args.output, report)
+        return model, stopped
+    finally:
+        batch.close()
+
+
+def run(args):
+    out = args.output = args.output.resolve()
+    if not out.is_relative_to(Path("P:/SokuRL/runs").resolve()) or out.exists() != args.resume:
+        raise ValueError("Use a new isolated P output, or --resume the failed training")
+    if any((p.info["name"] or "").lower() == "th123.exe" for p in psutil.process_iter(["name"])):
+        raise RuntimeError("Native resources are occupied")
+    named = read(args.named_model / "manifest.json")
+    hashes = dict(base=sha256(args.named_model / "base.zip"), head=sha256(args.named_model / "card-head.pt"),
+                  bridge=sha256(args.bridge), env=sha256(DEFAULT_ENV), seed=args.seed, cast_cost=CAST_COST)
+    if hashes["base"] != named["base_sha256"] or hashes["head"] != named["head_sha256"] or hashes["bridge"] != args.bridge_sha:
+        raise ValueError("Named aBC or Bridge differs from the verified inputs")
+    report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes, roles=ROLES,
+                  quota=600, oge=False)
+    model = None
+    if args.resume:
+        prior = read(out / "report.json")
+        checkpoint = prior["checkpoint"]
+        if (prior["status"] != "FAILED" or not prior["native_closed"] or prior["inputs"] != hashes
+                or sha256(checkpoint["path"]) != checkpoint["sha256"]):
+            raise ValueError("Resume requires a matching failed run")
+        saved = read(Path(checkpoint["path"]))
+        if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
+            raise ValueError("Model or RNG checkpoint changed")
+        report.update(games=saved["games"], checkpoint=checkpoint, cycles=prior["cycles"],
+                      reset_receipts=prior["reset_receipts"],
+                      prior_errors=prior.get("prior_errors", []) + [prior["error"]])
+        model = Path(saved["model"])
+    else:
+        out.mkdir()
+    atomic_json(out / "report.json", report)
+    game = out / "game"
+    os.environ.update(SOKURL_GAME_DIR=str(game), SOKURL_TRAINING_BO3="1", SOKURL_FRESH_RESET="1",
+                      SOKURL_HUMAN_MATCH="0", SOKURL_IDLE_WAIT="1", SOKURL_MUTE_AUDIO="1",
+                      SOKURL_NATIVE_INPUT_COUNTERS="1", SOKURL_ANIMATION_PLAYERS_ONLY="1",
+                      SOKURL_COMBAT_EVENTS="1", SOKURL_COMBAT_PROVENANCE_V10="1", SOKURL_WEATHER_HP_AUDIT="1")
+    for key in ("SOKURL_FAST_RESET_PROVIDER", "SOKURL_FIXED_WEATHER", "SOKURL_ISOLATED_GAME_ROOT"):
+        os.environ.pop(key, None)
+    cfg = OmegaConf.to_container(OmegaConf.load(DEFAULT_ENV), resolve=True)
+    episode = replace(EpisodeConfig.from_dict(cfg["episode"]), max_frames=50000, combat_reward=None)
+    interface = LearningInterface(episode, replace(LearningConfig(**cfg["wrappers"]), health_potential_scale=0.))
+    scripts = package(DEFAULT_ENV)
+    torch.set_num_threads(1)
+    try:
+        with fast_runtime():
+            stopped = False
+            for phase in range(len(ROLES)):
+                if sum(row["phase"] == phase for row in report["games"]) == 100:
+                    continue
+                if game.exists():
+                    reopen_private_game(game, out)
+                else:
+                    private_game(ROOT / "rl/runs/post-reboot-startup-20261101/game", game, bridge=args.bridge)
+                configure_game(str(game))
+                model, stopped = stage(model, args, report, phase, episode, interface, scripts, game)
+                if stopped:
+                    break
+        if not stopped and len(report["games"]) != 600:
+            raise RuntimeError("Expected exactly 600 completed matches")
+        report["phase_summary"] = summarize(report["games"])
+        report["status"] = "STOPPED" if stopped else "COMPLETE"
+    except BaseException as exc:
+        report.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
+        raise
+    finally:
+        dll = game / "modules/SokuRLBridge/SokuRLBridge.dll"
+        report["bridge_verified"] = dll.exists() and sha256(dll) == args.bridge_sha
+        report["native_closed"] = not any((p.info["name"] or "").lower() == "th123.exe"
+                                          for p in psutil.process_iter(["name"]))
+        atomic_json(out / "report.json", report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("named_model", "bridge", "output"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--bridge-sha", required=True)
+    parser.add_argument("--seed", type=int, default=2026111767)
+    parser.add_argument("--resume", action="store_true")
+    run(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

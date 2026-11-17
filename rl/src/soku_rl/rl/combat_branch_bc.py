@@ -106,14 +106,15 @@ class ActualRecurrentHistory(BaseCallback):
     def refresh(self,model):
         if self.histories is None:raise ValueError('No actual student history recorded')
         policy=model.policy;policy.set_training_mode(False)
-        shape=(1,len(self.histories),256)
+        layers, _, width = policy.lstm_hidden_state_shape
+        shape=(layers,len(self.histories),width)
         pi=tuple(torch.zeros(shape,device=model.device) for _ in range(2))
         vf=tuple(torch.zeros(shape,device=model.device) for _ in range(2))
         with torch.no_grad():
             for lane,history in enumerate(self.histories):
                 if not history:continue
                 x=torch.as_tensor(np.stack(history),device=model.device)
-                zero=tuple(torch.zeros(1,1,256,device=model.device) for _ in range(2))
+                zero=tuple(torch.zeros(layers,1,width,device=model.device) for _ in range(2))
                 initial = RNNStates(zero, tuple(z.clone() for z in zero))
                 if self.replay_episode_state is None:
                     starts=torch.zeros(len(x),device=model.device);starts[0]=1
