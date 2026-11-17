@@ -11,6 +11,19 @@ def fact(frame=0, round=0, scores=(0,0), hp=(10000,10000), phase='battle', match
     return MatchState(match,round,frame,scores,hp,phase)
 
 
+def test_terminal_requirement_rolls_back_proposed_round_and_can_retry():
+    book = BO3Accounting(0)
+    book.observe(fact())
+    before = deepcopy(book.__dict__)
+    next_round = fact(1, round=1, scores=(1, 0), hp=(10000, 0))
+    with pytest.raises(ContinuityError, match='did not confirm'):
+        book.observe(next_round, require_terminal=True)
+    assert book.__dict__ == before
+    step = book.observe(next_round)
+    assert step.events == ('awaiting_native_score', 'round_finished')
+    assert len(book.rounds) == 1
+
+
 @pytest.mark.parametrize('seat', [0,1])
 @pytest.mark.parametrize('hp', [(10000,1),(1,10000),(5000,5000)])
 def test_timeout_always_forfeits_student_and_never_fabricates_score(seat,hp):

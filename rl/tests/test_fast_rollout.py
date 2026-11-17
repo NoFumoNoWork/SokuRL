@@ -4,6 +4,7 @@ from test_teacher_shared_native import native_example, public_example
 from soku_rl.env.observation import shared_native as shared
 from soku_rl.rl.fast_rollout import fast_runtime
 from soku_rl.rl.danger_tokens import DangerBuilder,DangerLayout
+from soku_rl.env.observation_history import AnimationHistory
 
 
 def test_parent_only_object_transport_matches_numeric_and_restores(monkeypatch):
@@ -44,3 +45,19 @@ def test_validation_not_lost_by_avoiding_numeric_padding(monkeypatch,bad):
     if bad=='box_count':native.players[0]['hitarea_n']=0
     with fast_runtime(verify_observations=0):
         with pytest.raises(ValueError):shared.assemble_shared(public,native,public_frame=0)
+
+
+def test_deferred_frame_validates_and_decodes_without_packing_public():
+    native = native_example()
+    public = public_example(native)
+    history = AnimationHistory(tuple(public[:1768].reshape(8, 221)))
+    commands = tuple(map(tuple, public[-64:].reshape(8, 8)))
+    deferred = shared.DeferredSharedFrame(history, commands, native, public_frame=0)
+    eager = shared.decode_shared(shared.assemble_shared(public, native, public_frame=0), schema=shared.SCHEMA)
+    assert shared.decode_shared(deferred, schema=shared.SCHEMA) == eager
+    assert "public" not in vars(deferred)
+    np.testing.assert_array_equal(deferred[:shared.PUBLIC_FEATURES], public)
+    np.testing.assert_array_equal(deferred.copy().public, public)
+    assert "public" in vars(deferred)
+    with pytest.raises(ValueError):
+        shared.DeferredSharedFrame(history, commands, native, public_frame=1)

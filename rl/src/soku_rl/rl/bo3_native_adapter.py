@@ -10,8 +10,6 @@ on native score>=2 and latches g_humanFinished. MatchState has no postmatch enum
 only this signal PLUS a valid final score may be converted to battle for final
 settlement, and accounting must actually terminate. No Platform changes.
 """
-from copy import deepcopy
-
 from sokurl_platform.bridge_shared import RawFrameState
 from sokurl_platform.human_session import HumanMatchSnapshot
 from sokurl_platform.match_state import MatchState
@@ -50,11 +48,7 @@ class NativeBO3Adapter:
                            'battle' if postmatch else status.phase)
         if self.accounting.last is None and status.round != 0:
             raise ContinuityError('Fresh native round zero required')
-        book = deepcopy(self.accounting)
-        step = book.observe(state, synthetic_hp_zero=synthetic_hp_zero)
-        if postmatch and not step.terminated:
-            raise ContinuityError('Native postmatch did not confirm the observed match result')
-        self.accounting = book
+        step = self.accounting.observe(state, synthetic_hp_zero=synthetic_hp_zero, require_terminal=postmatch)
         self.last_diagnostic = dict(match=status.match, frame=status.frame,
             native_round=status.round, lifecycle_phase=status.phase)
         return step

@@ -5,11 +5,12 @@ changes capture timing. Zero redaction slots are padding, not observed key/deck
 values; every teacher access to these channels must be denied explicitly.
 """
 from dataclasses import dataclass
+from functools import cached_property
 import os
 
 import numpy as np
 
-from .memory_schema import FIGHTER_NAMES, OBJECT_NAMES, PRIVILEGED_FEATURES, WORLD_NAMES
+from .memory_schema import FIGHTER_NAMES, MAX_BOXES, MAX_OBJECTS, OBJECT_NAMES, PRIVILEGED_FEATURES, WORLD_NAMES
 from .privileged import PrivilegedObservation, encode_privileged, decode_privileged
 from .animation import frame_width
 
@@ -23,6 +24,10 @@ REDACTED = {'deck':20}
 
 def _validate_alignment(public,native):
     current=public[:8*frame_width(16,True)].reshape(8,-1)[-1]
+    _validate_current_alignment(current, native)
+
+
+def _validate_current_alignment(current, native):
     for seat,player in enumerate(native.players):
         token=current[seat*10:seat*10+10]
         if token[0]==0: continue
@@ -80,6 +85,43 @@ class SharedFrame:
     def copy(self): return SharedFrame(self.public.copy(), self.native)
 
 
+class DeferredSharedFrame(SharedFrame):
+    """Already validated native state with a public vector packed on demand."""
+
+    def __init__(self, history, commands, native, *, public_frame):
+        if type(public_frame) is not int or public_frame < 0 or native.world['frame'] != public_frame:
+            raise ValueError('public/native frame mismatch; do not pair stale captures')
+        _validate_current_alignment(history.frames[-1], native)
+        validate_native(native)
+        object.__setattr__(self, 'native', sanitize_native(native))
+        object.__setattr__(self, '_history', history)
+        object.__setattr__(self, '_commands', commands)
+
+    @cached_property
+    def public(self):
+        return np.concatenate((*self._history.frames, np.asarray(self._commands, np.float32).reshape(-1)))
+
+
+def validate_native(native):
+    numbers = [native.world[k] for k in WORLD_NAMES]
+    for player in native.players:
+        if len(player['objects']) != player['obj_n'] or len(player['objects']) > MAX_OBJECTS:
+            raise ValueError('object observation exceeds declared space')
+        for key in ('cards', 'skills', 'special', 'keys', 'deck'):
+            numbers.extend(player[key])
+        for entity, names in [(player, FIGHTER_NAMES), *((obj, OBJECT_NAMES) for obj in player['objects'])]:
+            numbers.extend(entity[k] for k in names)
+            for kind in ('hitarea', 'attackarea'):
+                if len(entity[kind]) != entity[kind + '_n'] or len(entity[kind]) > MAX_BOXES:
+                    raise ValueError('invalid collision box count')
+                for box in entity[kind]:
+                    if len(box) != 4:
+                        raise ValueError('invalid box shape')
+                    numbers.extend(box)
+    if not np.isfinite(np.asarray(numbers, np.float64)).all():
+        raise ValueError('nonfinite native data')
+
+
 def assemble_shared(public, native, *, public_frame):
     """Preserve the1832prefix; append only SAME-frame sanitized native context."""
     if (not isinstance(public,np.ndarray) or public.shape!=(PUBLIC_FEATURES,) or
@@ -98,6 +140,8 @@ def assemble_shared(public, native, *, public_frame):
 def decode_shared(values, *, schema):
     if schema!=SCHEMA:
         raise ValueError('explicit shared observation version required')
+    if isinstance(values, DeferredSharedFrame):
+        return values.native
     if isinstance(values, SharedFrame):
         _validate_alignment(values.public, values.native)
         for seat, player in enumerate(values.native.players):

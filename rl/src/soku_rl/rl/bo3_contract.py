@@ -9,7 +9,7 @@ without a previously observed result is an integration fault, never a loss.
 Damage outputs are positive real HP decreases, not total reward or hit labels;
 weather remains part of native HP. They exclude forced HP zero and round refill.
 """
-from copy import deepcopy
+from copy import copy
 from dataclasses import dataclass
 
 from sokurl_platform.match_state import MatchState
@@ -95,14 +95,18 @@ class BO3Accounting:
         self.phase = 'interrupted'
         return BO3Step(self.phase, self.scores, ('match_interrupted',), reason=reason, truncated=True)
 
-    def observe(self, snapshot, *, synthetic_hp_zero=False):
+    def observe(self, snapshot, *, synthetic_hp_zero=False, require_terminal=False):
         if not isinstance(snapshot, MatchState):
             raise TypeError('Existing native MatchState required')
         if type(synthetic_hp_zero) is not bool:
             raise TypeError('Explicit boolean synthetic HP provenance required')
         # Rejected observations cannot partially commit a score or damage.
-        proposed = deepcopy(self)
+        # Published receipts and the pending settlement are read-only during
+        # observation. Only a newly completed round replaces the receipt list.
+        proposed = copy(self)
         result = proposed._observe(snapshot, synthetic_hp_zero)
+        if require_terminal and not result.terminated:
+            raise ContinuityError('Native postmatch did not confirm the observed match result')
         self.__dict__.update(proposed.__dict__)
         return result
 
@@ -179,7 +183,7 @@ class BO3Accounting:
                 raise ContinuityError('Native winner contradicts KO/timeout contract')
             self.scores = state.scores
             self.round_confirmed = True
-            self.rounds.append(dict(self.pending, winner=winner, scores=self.scores))
+            self.rounds = [*self.rounds, dict(self.pending, winner=winner, scores=self.scores)]
             events.append('round_finished')
             if self.config.wins_required in self.scores:
                 self.phase = 'finished'

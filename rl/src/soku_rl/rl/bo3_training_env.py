@@ -167,7 +167,7 @@ class BO3Episode(Episode):
 class BO3World:
     """Fixed slot identities and live games survive VecEnv lane retirement."""
     def __init__(self, batch, episode_config, interface, opponents, seed, quota,
-                 *, on_frame=None, lanes=LANES, phase=0, game_offset=0):
+                 *, on_frame=None, lanes=LANES, phase=0, game_offset=0, defer_animation_history=False):
         quotas = [quota]*4 if type(quota) is int else list(quota)
         if len(quotas) != 4 or any(type(q) is not int or not 1 <= q <= 400 for q in quotas):
             raise ValueError('Four explicit per-lane quotas1..400 required')
@@ -178,7 +178,8 @@ class BO3World:
         self.batch, self.interface, self.seed, self.quota = batch, interface, seed, quota
         self.quotas, self.lanes = quotas, tuple(lanes)
         self.phase, self.game_offset = phase, game_offset
-        self.episodes = {slot: BO3Episode(episode_config) for slot in range(4)}
+        self.episodes = {slot: BO3Episode(episode_config, defer_animation_history=defer_animation_history)
+                         for slot in range(4)}
         self.transforms = {slot: LearningEpisode(interface) for slot in range(4)}
         self.opponents = opponents
         self.on_frame = on_frame

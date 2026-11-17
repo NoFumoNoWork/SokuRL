@@ -1,5 +1,6 @@
 """Stack consecutive public observations for training and live inference."""
 from collections import deque
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -9,11 +10,19 @@ from soku_rl.env.encoding import AGENTS
 from soku_rl.env.observation.animation import AnimationObservation, HISTORY_OFFSETS
 
 
+@dataclass(frozen=True)
+class AnimationHistory:
+    frames: tuple
+
+
 class ObservationHistory:
-    def __init__(self, config, agents):
+    def __init__(self, config, agents, *, defer_animation_history=False):
         if not agents or len(set(agents)) != len(agents) or any(agent not in AGENTS for agent in agents):
             raise ValueError("history requires distinct supported agent names")
         self.config = config
+        if defer_animation_history and not config.shared_teacher_context:
+            raise ValueError("Deferred history requires shared animation observations")
+        self.defer_animation_history = defer_animation_history
         self.indices = {agent: AGENTS.index(agent) for agent in agents}
         length = 13 if config.observation_mode == 'animation' else config.history_frames
         self.history = {agent: deque(maxlen=length) for agent in agents}
@@ -51,6 +60,9 @@ class ObservationHistory:
     def observations(self):
         if self.frame < 0:
             raise RuntimeError("reset observation history before reading it")
+        if self.defer_animation_history:
+            return {agent: AnimationHistory(tuple(history[-1-offset] for offset in HISTORY_OFFSETS))
+                    for agent, history in self.history.items()}
         result = {agent: np.concatenate([history[-1-offset] for offset in HISTORY_OFFSETS]
                                          if self.config.observation_mode == 'animation' else history)
                   for agent, history in self.history.items()}

@@ -121,9 +121,10 @@ class EpisodeConfig:
 
 class Episode:
     """Own episode counters and observation history, never a policy."""
-    def __init__(self, config):
+    def __init__(self, config, *, defer_animation_history=False):
         self.config = config
-        self.observation_history = ObservationHistory(config, AGENTS)
+        self.observation_history = ObservationHistory(config, AGENTS,
+            defer_animation_history=defer_animation_history)
         self.ready = False
         self.ended = True
         self.frame = 0

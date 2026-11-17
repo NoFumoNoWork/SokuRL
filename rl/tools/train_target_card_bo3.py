@@ -256,7 +256,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
     try:
         opponents = {"MarisaGod": OriginalGodPolicy(scripts, "01_marisa_main.ai"),
                      "MarisaPassive": PassiveOpponent("evasive_keepaway")}
-        world = BO3World(batch, episode, interface, opponents, args.seed, quotas, lanes=lanes, phase=phase)
+        world = BO3World(batch, episode, interface, opponents, args.seed, quotas, lanes=lanes, phase=phase,
+                         defer_animation_history=True)
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(4)]
         raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)

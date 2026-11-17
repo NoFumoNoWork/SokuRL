@@ -8,6 +8,7 @@ import numpy as np
 from pettingzoo.utils.wrappers import BaseParallelWrapper
 
 from soku_rl.env.encoding import AGENTS, decode_action
+from soku_rl.env.observation_history import AnimationHistory
 from soku_rl.env.wrappers.features import RELATIVE_FEATURES, health_potential, relative_features
 
 
@@ -122,6 +123,11 @@ class LearningEpisode:
         return scale * health_potential(observation, self.interface.episode.observation_mode) if scale else 0.
 
     def _observations(self, observations, infos):
+        if isinstance(observations[AGENTS[0]], AnimationHistory):
+            from soku_rl.env.observation.shared_native import DeferredSharedFrame
+            return {agent: DeferredSharedFrame(history, tuple(self.history[agent]),
+                        infos[agent]['shared_native_context'], public_frame=infos[agent]['frame'])
+                    for agent, history in observations.items()}
         result = {agent: self.observation(agent, observation, infos[agent]["frame"])
                   for agent, observation in observations.items()}
         if getattr(self.interface.episode,'shared_teacher_context',False):
