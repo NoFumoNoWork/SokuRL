@@ -14,6 +14,18 @@ from evaluate_target_card_bo3 import ROOT, read, sha256
 from soku_rl.rl.source_stream import atomic_json
 
 
+def read_cleanup(path, timeout=120):
+    """The independent cleanup owner may finish after the training process."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return read(path)
+        except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(min(.25, max(0, deadline - time.monotonic())))
+
+
 def validate(output, count):
     report = read(output / 'report.json')
     if (report['status'] != 'COMPLETE' or len(report['games']) != count
@@ -26,7 +38,7 @@ def validate(output, count):
     for key in ('model', 'rng'):
         if sha256(saved[key]) != saved[key + '_sha256']:
             raise RuntimeError(f'Changed {key}')
-    cleanup = read(output / 'game/private-archive-cleanup.json')
+    cleanup = read_cleanup(output / 'game/private-archive-cleanup.json')
     if (cleanup['status'] != 'REMOVED_PRIVATE_ARCHIVES' or cleanup['source_game_modified']
             or any((output / 'game' / p).exists() for p in cleanup['removed'])):
         raise RuntimeError('Private runtime cleanup failed')
