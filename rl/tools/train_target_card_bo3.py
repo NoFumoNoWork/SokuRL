@@ -64,6 +64,23 @@ TOTAL_MATCHES = QUOTA * 4 * len(ROLES)
 OBSERVATION_HORIZON = 50_000
 
 
+def validate_reset_receipts(rows):
+    """A successful owned restart is valid; it is not an in-process reset.
+
+    EngineBatch raises if its one restart fails. BO3World adds a receipt only
+    after reset returns and the new match inventory/characters are validated.
+    Keep PID changes visible without rejecting that supported recovery path.
+    """
+    for row in rows:
+        before, after = row['pid_before'], row['pid_after']
+        expected = before == after if before is not None else None
+        if (type(after) is not int or after <= 0
+                or (before is not None and (type(before) is not int or before <= 0))
+                or row['same_pid'] is not expected
+                or row.get('inventory_matches_cold') is not True):
+            raise RuntimeError('Invalid completed reset receipt')
+
+
 class StopControl:
     """Keep the last valid request while a controller replaces its JSON file."""
 
@@ -453,9 +470,9 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                      or (args.stop_at is None and not getattr(args, 'frozen', False)
                                          and model._n_updates <= starting_updates)))):
             raise RuntimeError("Phase did not produce its verified match quota and real PPO updates")
-        if any(row["same_pid"] is False for row in world.resets):
-            raise RuntimeError("In-process reset changed the owned instance")
         report["reset_receipts"].extend(dict(stage=phase + 1, **row) for row in world.resets)
+        atomic_json(args.output / "report.json", report)
+        validate_reset_receipts(world.resets)
         save(model, args.output, report)
         return model, stopped
     finally:
