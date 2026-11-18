@@ -23,7 +23,7 @@ ACTION_COUNT = PRIMARY_CHOICES * PREPARE_CHOICES
 class TargetCardPolicy(NoAttentionPolicy):
     """Pack the two Actor LSTMs in the rollout state; Critic uses its first slice."""
 
-    def __init__(self, observation_space, action_space, lr_schedule, **kwargs):
+    def __init__(self, observation_space, action_space, lr_schedule, oge_artifact=None, **kwargs):
         if observation_space.shape != (OBSERVATION_WIDTH,) or action_space.n != ACTION_COUNT:
             raise ValueError("Require visible factual history and packed target-card actions")
         super().__init__(spaces.Box(-np.inf, np.inf, (WIDTH,), np.float32),
@@ -33,6 +33,11 @@ class TargetCardPolicy(NoAttentionPolicy):
         self.action_space = action_space
         self.lstm_hidden_state_shape = (2, 1, self.lstm_actor.hidden_size)
         self.optimizer.add_param_group({"params": list(self.card.parameters()), "group_name": "slot_card_actor"})
+        self.configure_oge(oge_artifact)
+
+    def configure_oge(self, artifact):
+        from .slot_oge import SlotGuide
+        self.oge = None if artifact is None else SlotGuide(artifact).to(self.device)
 
     def _split(self, observations):
         x = observations[:, :WIDTH].clone()
@@ -49,6 +54,8 @@ class TargetCardPolicy(NoAttentionPolicy):
         actor = self.mlp_extractor.forward_actor(latent) + self.history_encoder(x[:, 1481:])
         ordinary = super()._distribution(x, actor).distribution.logits
         ordinary = ordinary.masked_fill(~mask[:, :63], -torch.inf).log_softmax(dim=1)
+        if self.oge is not None:
+            ordinary = self.oge.apply(ordinary, x, mask)
         facts = self.card.hand_features(x, used)
         card_features = self.card.features(x) + self.card.hand_to_lstm(facts)
         card_hidden, card_next = self._process_sequence(card_features, tuple(t[1:] for t in state), starts, self.card.lstm)

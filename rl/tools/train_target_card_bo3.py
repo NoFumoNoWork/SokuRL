@@ -41,6 +41,9 @@ from soku_rl.rl.source_stream import atomic_json
 from soku_rl.rl.target_card_ppo import (OBSERVATION_WIDTH, TargetCardPPO, TargetCardPolicy,
                                       initialize_target_ppo)
 from soku_rl.rl.target_card_view import PREPARE_CHOICES, REJECTIONS, TargetCardView
+from soku_rl.rl.ppo_gradient_audit import audit_gradients
+from soku_rl.rl.card_credit_audit import record_card_credit
+from soku_rl.rl.danger_contract import CATEGORIES, NUMERIC
 
 
 QUOTA = 25
@@ -196,10 +199,15 @@ class SlotAudit(Action63Audit):
     def __init__(self, world, raw, stop, report):
         super().__init__(world, raw, stop, report)
         self.cards = {slot: Counter() for slot in raw.slots}
+        self.oge_observations, self.oge_actions = [], []
+        self.card_credit = []
 
     def _on_step(self):
         seen = self.seen
         keep_running = super()._on_step()
+        if self.model.policy.oge is not None:
+            self.oge_observations.append(self.locals['obs_tensor'].detach().cpu().clone())
+            self.oge_actions.append(torch.as_tensor(self.locals['actions']).cpu().flatten() // PREPARE_CHOICES)
         for i, (slot, action, info) in enumerate(zip(self.raw.slots, self.locals["actions"],
                                                       self.locals["infos"], strict=True)):
             card = self.cards[slot]
@@ -209,6 +217,12 @@ class SlotAudit(Action63Audit):
             if attempt is not None:
                 card["cast_requests"] += 1
                 card["cast_" + (attempt["rejection"] or "submitted")] += 1
+                if self.report.get('card_credit_audit'):
+                    own = self.locals['obs_tensor'][i]
+                    self.card_credit.append(dict(step=self.model.rollout_buffer.pos,lane=i,
+                        slot=attempt['slot'],card_id=attempt['card_id'],rejection=attempt['rejection'],
+                        own_action=int(own[8+len(NUMERIC)+CATEGORIES.index('act')]),
+                        penalty=sum(f['target_cast_penalty'] for f in info['decision_frame_infos'])))
             card["decisions"] += 1
             card["penalty"] += sum(frame["target_cast_penalty"] for frame in info["decision_frame_infos"])
             # A protected command fixes the primary action. An independent
@@ -323,10 +337,20 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         view = SlotHistoryView(commands, books, terminals)
         if isinstance(model, Path):
             model = TargetCardPPO.load(model, env=view, device="cpu")
-            saved = read(Path(report["checkpoint"]["path"]))
+            saved = read(Path(report.get("checkpoint", report.get("initial_checkpoint"))["path"]))
             if (model.num_timesteps, model._n_updates) != (saved["transitions"], saved["updates"]):
                 raise ValueError("Checkpoint PPO counters do not match its receipt")
             restore_rng(torch.load(saved["rng"], map_location="cpu", weights_only=False))
+            artifact = getattr(args, 'oge_artifact', None)
+            if artifact is not None and model.policy.oge is None:
+                config = read(artifact)
+                config.pop('sources', None)
+                model.policy.configure_oge(config)
+                model.policy_kwargs['oge_artifact'] = config
+            if getattr(args, 'frozen', False):
+                torch.manual_seed(args.seed)
+                if model.policy.oge is not None:
+                    model.policy.oge.enabled.zero_()
         elif model is None:
             base = NoAttentionPPO.load(args.named_model / "base.zip", device="cpu")
             head = torch.load(args.named_model / "card-head.pt", map_location="cpu", weights_only=True)["head"]
@@ -345,6 +369,12 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             before = model._n_updates
             begin = time.perf_counter()
             profile = Counter()
+            gradients = {}
+            frozen = getattr(args, 'frozen', False)
+            audit.oge_observations.clear()
+            audit.oge_actions.clear()
+            audit.card_credit.clear()
+            credit = {}
             if args.stop_at is not None:
                 from sokurl_platform import batch as engine
                 with (patch.object(engine, "wait_for_steps", timer(engine.wait_for_steps, profile, "ipc_wait")),
@@ -356,12 +386,36 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                     model.learn(model.n_steps * view.num_envs, callback=callbacks, reset_num_timesteps=False,
                                 log_interval=None)
             else:
-                with measure_update(model) as timing:
+                from contextlib import nullcontext
+                original_train = model.train
+                def captured_train():
+                    if report.get('card_credit_audit'):
+                        credit.update(record_card_credit(model.rollout_buffer,audit.card_credit,
+                                                         args.output/'card-credit.jsonl',model.num_timesteps))
+                    capture = args.output / 'first-rollout.pt'
+                    if getattr(args, 'capture_first_rollout', False) and not capture.exists():
+                        torch.save(dict(policy=model.policy.state_dict(), optimizer=model.policy.optimizer.state_dict(),
+                                        buffer=model.rollout_buffer, transitions=model.num_timesteps,
+                                        policy_kwargs=model.policy_kwargs), capture)
+                    return original_train()
+                freeze_context = patch.object(model, 'train', (lambda: None) if frozen else captured_train)
+                gradient_context = audit_gradients(model) if getattr(args, 'gradient_audit', False) else nullcontext({})
+                with freeze_context, gradient_context as gradients, measure_update(model) as timing:
                     model.learn(model.n_steps * view.num_envs, callback=callbacks, reset_num_timesteps=False,
                                 log_interval=None)
             full = model.rollout_buffer.full
-            if full != (model._n_updates > before):
+            if (not frozen and full != (model._n_updates > before)) or (frozen and model._n_updates != before):
                 raise RuntimeError("Rollout/update counters disagree")
+            oge_audit = {}
+            if model.policy.oge is not None and audit.oge_observations:
+                guide = model.policy.oge
+                prior = guide.exposures.sum().item()
+                if not frozen:
+                    guide.observe(torch.cat(audit.oge_observations).to(model.device),
+                                  torch.cat(audit.oge_actions).to(model.device))
+                oge_audit = dict(exposures=guide.exposures.sum().item(), added=guide.exposures.sum().item()-prior,
+                                 retired_context_techniques=int(((guide.exposures >= guide.exposure_budget) &
+                                                                (guide.counts > 0)).sum()), enabled=float(guide.enabled))
             wall = time.perf_counter() - begin
             retained = None
             all_retired = len(raw.retire) == len(raw.slots)
@@ -383,7 +437,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                          sample_seconds=wall - timing["seconds"], update_seconds=timing["seconds"],
                                          refresh_seconds=time.perf_counter() - refreshed,
                                          transitions=model.num_timesteps, updates=model._n_updates,
-                                         frame_profile=dict(profile)))
+                                         frame_profile=dict(profile), gradients=gradients, oge_audit=oge_audit,
+                                         card_credit=credit))
             if ("checkpoint" not in report or report["checkpoint"]["completed"] < len(world.games)):
                 save(model, args.output, report)
             else:
@@ -395,7 +450,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         stopped = (args.output / "STOP").exists() or external_stop
         if (any(row["student_card_uses"] is None for row in world.games if row["phase"] == phase)
                 or (not stopped and (world.counts != quotas
-                                     or (args.stop_at is None and model._n_updates <= starting_updates)))):
+                                     or (args.stop_at is None and not getattr(args, 'frozen', False)
+                                         and model._n_updates <= starting_updates)))):
             raise RuntimeError("Phase did not produce its verified match quota and real PPO updates")
         if any(row["same_pid"] is False for row in world.resets):
             raise RuntimeError("In-process reset changed the owned instance")
@@ -441,8 +497,28 @@ def run(args):
     if hashes["base"] != named["base_sha256"] or hashes["head"] != named["head_sha256"] or hashes["bridge"] != args.bridge_sha:
         raise ValueError("Named aBC or Bridge differs from the verified inputs")
     phases = EXPANDED_PHASES if args.expanded_roster else DEFAULT_PHASES
+    if getattr(args, 'single_role', None):
+        if args.matches < 4 or args.matches % 4:
+            raise ValueError('Single-role matches must be a positive multiple of four')
+        phases = ((args.single_role, args.matches),)
+    total_matches = sum(budget for _, budget in phases)
+    initial = getattr(args, 'initial_checkpoint', None)
+    artifact = getattr(args, 'oge_artifact', None)
+    if initial:
+        hashes['initial_checkpoint'] = sha256(initial)
+    if artifact:
+        hashes['oge_artifact'] = sha256(artifact)
+    if initial or getattr(args, 'frozen', False):
+        hashes['frozen'] = getattr(args, 'frozen', False)
+    if (artifact or getattr(args, 'frozen', False)) and not initial:
+        raise ValueError('OGE and frozen trials require an independent packed initial checkpoint')
+    if getattr(args, 'frozen', False) and args.stop_at is not None:
+        raise ValueError('Use --single-role --matches for frozen evaluation')
+    if getattr(args, 'card_credit_audit', False):
+        hashes['card_credit_audit'] = True
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
-                  quota=TOTAL_MATCHES, oge=False)
+                  quota=total_matches, oge=artifact is not None,
+                  card_credit_audit=getattr(args, 'card_credit_audit', False))
     safety_frames = args.safety_frames
     seed_overrides = []
     stop_control = StopControl(out, report)
@@ -466,12 +542,20 @@ def run(args):
         report.update(games=saved["games"], checkpoint=checkpoint, cycles=prior["cycles"],
                       reset_receipts=prior["reset_receipts"],
                       prior_errors=prior.get("prior_errors", []) + ([prior["error"]] if "error" in prior else []))
+        if 'initial_checkpoint' in prior:
+            report['initial_checkpoint'] = prior['initial_checkpoint']
         target = stop_control.read()
         if target is not None and target <= len(saved["games"]) and prior["status"] == "STOPPED":
             return
         model = Path(saved["model"])
     else:
         out.mkdir()
+        if initial:
+            saved = read(initial)
+            if sha256(saved['model']) != saved['model_sha256'] or sha256(saved['rng']) != saved['rng_sha256']:
+                raise ValueError('Initial model or RNG differs from its receipt')
+            report['initial_checkpoint'] = dict(path=str(initial.resolve()), sha256=sha256(initial))
+            model = Path(saved['model'])
     if safety_frames is None:
         safety_frames = OBSERVATION_HORIZON
     if type(safety_frames) is not int or safety_frames < OBSERVATION_HORIZON:
@@ -496,7 +580,7 @@ def run(args):
     try:
         with fast_runtime():
             stopped = run_stages(model, args, report, episode, interface, scripts, game, stop_control)
-        target = TOTAL_MATCHES if args.stop_at is None else args.stop_at
+        target = sum(budget for _, budget in phases) if args.stop_at is None else args.stop_at
         if not stopped and len(report["games"]) != target:
             raise RuntimeError(f"Expected exactly {target} completed matches")
         report["phase_summary"] = summarize(report["games"], phases)
@@ -528,6 +612,14 @@ def main():
     parser.add_argument("--stop-at", type=int, choices=range(4, 100), metavar="FIRST_STAGE_BO3")
     parser.add_argument("--safety-frames", type=int, help="Outer episode safety horizon; resumes inherit the saved setting")
     parser.add_argument("--expanded-roster", action="store_true", help="Use Youmu and Cirno blocks after the first 200 matches")
+    parser.add_argument('--initial-checkpoint', type=Path, help='Verified packed checkpoint JSON for an independent trial')
+    parser.add_argument('--single-role', choices=tuple(GOD_OPPONENTS))
+    parser.add_argument('--matches', type=int, default=200)
+    parser.add_argument('--oge-artifact', type=Path)
+    parser.add_argument('--gradient-audit', action='store_true')
+    parser.add_argument('--capture-first-rollout', action='store_true')
+    parser.add_argument('--card-credit-audit', action='store_true')
+    parser.add_argument('--frozen', action='store_true', help='No optimizer updates and all hints disabled')
     parser.add_argument("--world-seed-override", nargs=4, type=int, metavar=("PHASE0", "LANE0", "ORDINAL0", "SEED"),
                         help="Replace just one unfinished match's world seed; persist in the run ledger")
     run(parser.parse_args())
