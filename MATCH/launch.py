@@ -12,12 +12,25 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from match_panel_config import CONFIG, GOD_AI, MODELS, PACKAGE, Settings, application_root, policy_choices, read_config, write_config
+from match_panel_config import CONFIG, GOD_AI, MODELS, PACKAGE, Settings, application_root, model_catalog, policy_choices, read_config, write_config
 from match_patch_runtime import TH123_SHA256, check_game, check_patch, install_patch, make_session, release_archives
 
 
 APP_ROOT = application_root()
 GOD_WORKER = APP_ROOT/'rl/tools/human_god_worker.py'
+WORKERS = {'factual63': 'rl/tools/human_policy_worker.py',
+           'target_card': 'rl/tools/human_target_card_worker.py'}
+
+
+def worker_for(name):
+    kind = model_catalog()[name]['worker']
+    return GOD_WORKER if kind == 'god' else APP_ROOT/WORKERS[kind]
+
+
+def check_card_mode(settings):
+    mode = 0 if settings.disable_cards else 1
+    if mode not in model_catalog()[settings.model]['card_modes']:
+        raise ValueError(f'{settings.model} does not allow card mode {mode}. Select a permitted mode.')
 
 
 def python_console():
@@ -38,10 +51,13 @@ def preflight(settings, config, *, verify_rule=True):
     choices, _ = policy_choices()
     if settings.model not in choices:
         raise ValueError('Select God AI or a checkpoint ZIP with its matching environment in MATCH/models.')
+    check_card_mode(settings)
     check_patch()
-    for relative in ('platform/tools/human_vs_policy.py', 'rl/tools/human_policy_worker.py', 'rl/run.py'):
+    for relative in ('platform/tools/human_vs_policy.py', 'rl/run.py'):
         if not (APP_ROOT/relative).is_file():
             raise ValueError('MATCH runtime is incomplete: ' + relative)
+    if not worker_for(settings.model).is_file():
+        raise ValueError('MATCH runtime is incomplete: ' + str(worker_for(settings.model)))
     if settings.model == GOD_AI and verify_rule:
         result = subprocess.run([str(python_console()), '-B', '-X', 'utf8', str(GOD_WORKER), '--check'],
                                 cwd=APP_ROOT, capture_output=True, text=True, encoding='utf-8',
@@ -55,7 +71,7 @@ def preflight(settings, config, *, verify_rule=True):
             requests = '\n'.join(json.dumps(row) for row in (
                 dict(id=1, kind='describe', bridge=str(check_patch()[1])), dict(id=2, kind='close'))) + '\n'
             result = subprocess.run([str(python_console()), '-B', '-X', 'utf8',
-                str(APP_ROOT/'rl/tools/human_policy_worker.py'), '--checkpoint', str(model.checkpoint),
+                str(worker_for(settings.model)), '--checkpoint', str(model.checkpoint),
                 '--environment', str(model.environment), '--output', output], input=requests,
                 cwd=APP_ROOT, capture_output=True, text=True, encoding='utf8', errors='replace',
                 creationflags=subprocess.CREATE_NO_WINDOW, timeout=120, env=runtime_environment())
@@ -80,7 +96,8 @@ def run_game(settings, config, report, max_frames=0):
     if model is None:
         command += ['--rule-policy-worker', str(GOD_WORKER)]
     else:
-        command += ['--checkpoint', str(model.checkpoint), '--environment', str(model.environment)]
+        command += ['--checkpoint', str(model.checkpoint), '--environment', str(model.environment),
+                    '--policy-worker', str(worker_for(settings.model))]
         if settings.sample:
             command.append('--sample')
     if max_frames:
@@ -177,8 +194,8 @@ def panel(config):
     def refresh():
         found, issues = policy_choices()
         picker['values'] = tuple(found)
-        if model.get() not in found and len(found) <= 2:
-            model.set(next(iter(found)))
+        if model.get() not in found:
+            model.set(GOD_AI)
         update_selection()
         for issue in issues:
             log_line(issue, True)
@@ -192,25 +209,41 @@ def panel(config):
     ttk.Button(options, text='Open models', command=open_models).grid(row=0, column=3)
     ttk.Label(options, text='AI seat').grid(row=1, column=0, sticky='w', pady=(10, 4))
     ttk.Combobox(options, textvariable=seat, values=('P1', 'P2'), state='readonly', width=5).grid(row=1, column=1, sticky='w')
-    ttk.Checkbutton(options, text='Disable cards', variable=cards).grid(row=2, column=0, sticky='w', pady=5)
+    card_toggle = ttk.Checkbutton(options, text='Disable cards', variable=cards)
+    card_toggle.grid(row=2, column=0, sticky='w', pady=5)
     sampling = ttk.Checkbutton(options, text='Sample model actions', variable=sample)
     sampling.grid(row=2, column=1, sticky='w')
 
     def update_selection(event=None):
         sampling.state(['disabled'] if model.get() == GOD_AI else ['!disabled'])
+        entry = model_catalog().get(model.get())
+        if entry:
+            modes = entry['card_modes']
+            if len(modes) == 1:
+                cards.set(modes[0] == 0)
+                card_toggle.state(['disabled'])
+            else:
+                card_toggle.state(['!disabled'])
+            description.set(entry['description'])
+        else:
+            description.set('Select an installed model.')
 
     picker.bind('<<ComboboxSelected>>', update_selection)
-    ttk.Label(options, text='In TH123 choose VS PLAYER. Select Marisa on the AI seat.').grid(row=3, column=0, columnspan=4, sticky='w')
+    description = tk.StringVar()
+    ttk.Label(options, textvariable=description, wraplength=620).grid(row=3, column=0, columnspan=4, sticky='w')
+    ttk.Label(options, text='In TH123 choose VS PLAYER. Select Marisa on the AI seat.').grid(row=4, column=0, columnspan=4, sticky='w')
 
     def current():
         return Settings(exe.get().strip(), sessions.get().strip(), model.get(), seat.get(), sample.get(), cards.get())
 
     def save():
         try:
-            write_config(config, current())
+            snapshot = current()
+            check_card_mode(snapshot)
+            write_config(config, snapshot)
             log_line(f'Saved configuration: {config}')
             return True
-        except OSError as error:
+        except (OSError, ValueError) as error:
             log_line(f'Could not save configuration: {error}', True)
             return False
 
@@ -299,7 +332,7 @@ def main():
             settings = read_config(config)
             executable, model = preflight(settings, config)
             print(json.dumps(dict(valid=True, executable=str(executable), sha256=TH123_SHA256,
-                                  policy='god_ai' if model is None else 'ppo',
+                                  policy=model_catalog()[settings.model]['worker'],
                                   checkpoint=str(model.checkpoint) if model else None,
                                   environment=str(model.environment) if model else None,
                                   settings=asdict(settings)), ensure_ascii=False, indent=2))

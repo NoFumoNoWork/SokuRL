@@ -25,6 +25,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 from match_patch_runtime import WINDOW_RESIZER_SHA256
+from match_panel_config import model_catalog
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -278,6 +279,7 @@ def copy_app(root, package):
     for path in sorted((root/'MATCH').glob('*.py')):
         if path.name != 'package_portable.py':
             copy_file(path, package/path.name)
+    copy_file(root/'MATCH/model_catalog.json', package/'model_catalog.json')
     copy_file(root/'MATCH/start_match.cmd', package/'start_match.cmd')
     for name in ('d3d9.dll','SokuRLBridge.dll'):
         copy_file(root/'MATCH/patch'/name, package/'patch'/name)
@@ -391,8 +393,12 @@ def build(args):
     extract_cpu_wheel(args.torch_wheel, site)
     own_licenses = copy_app(ROOT, package)
     crt = copy_x86_crt(args.x86_crt, package)
+    catalog = model_catalog(ROOT/'MATCH/model_catalog.json')
+    if args.model_name not in catalog or catalog[args.model_name]['worker'] == 'god':
+        raise ValueError('Portable model must be listed in model_catalog.json')
+    disabled = catalog[args.model_name]['card_modes'] == [0]
     config = ('[game]\nexecutable = ""\nsession_directory = "%LOCALAPPDATA%/SokuRL/MATCH/sessions"\n'
-              'disable_cards = false\n\n[model]\n'+f'name = {json.dumps(args.model_name)}\n'
+              f'disable_cards = {str(disabled).lower()}\n\n[model]\n'+f'name = {json.dumps(args.model_name)}\n'
               'seat = "P2"\nsample = false\n')
     for name in ('config.toml','config.example.toml'):
         (package/name).write_text(config,encoding='utf-8')

@@ -6,6 +6,8 @@ session_directory = "%LOCALAPPDATA%/SokuRL/MATCH/sessions"
 disable_cards = false
 
 # Place each model ZIP and its environment.yaml under MATCH/models/<name>/.
+# model_catalog.json describes each supported model and its allowed card modes:
+# 0 = cards disabled, 1 = cards enabled.
 # Set name = "God AI (Marisa)" to play against the original Lua controller.
 # The AI seat must select Marisa in VS PLAYER.
 [model]

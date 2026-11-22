@@ -5,7 +5,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from match_panel_config import GOD_AI, Settings, discover_models, policy_choices, read_config, write_config
+from match_panel_config import GOD_AI, Settings, discover_models, model_catalog, policy_choices, read_config, write_config
 from match_patch_runtime import ARCHIVES, check_game
 
 
@@ -63,6 +63,23 @@ def test_god_ai_is_selectable_without_a_checkpoint(tmp_path):
     choices, issues = policy_choices(tmp_path)
     assert choices == {GOD_AI: None}
     assert len(issues) == 1 and 'reserved' in issues[0]
+
+
+def test_catalog_card_permissions_and_worker_selection():
+    from launch import check_card_mode, worker_for
+    catalog = model_catalog()
+    assert catalog[GOD_AI]['card_modes'] == [0, 1]
+    assert catalog['PPO5000_261110']['card_modes'] == [0]
+    assert catalog['aBC20800']['card_modes'] == [1]
+    assert catalog['aPPO800']['card_modes'] == [1]
+    assert worker_for('aPPO800').name == 'human_target_card_worker.py'
+    assert worker_for('aBC20800').name == 'human_target_card_worker.py'
+    for name, disable in ((GOD_AI, False), (GOD_AI, True),
+                          ('PPO5000_261110', True), ('aBC20800', False), ('aPPO800', False)):
+        check_card_mode(Settings(model=name, disable_cards=disable))
+    for name, disable in (('PPO5000_261110', False), ('aBC20800', True), ('aPPO800', True)):
+        with pytest.raises(ValueError, match='does not allow card mode'):
+            check_card_mode(Settings(model=name, disable_cards=disable))
 
 
 def test_private_match_game_can_resize_without_changing_original(tmp_path, monkeypatch):

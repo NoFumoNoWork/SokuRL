@@ -1,0 +1,30 @@
+{
+  "schema": "sokurl_match_models_v1",
+  "models": {
+    "God AI (Marisa)": {
+      "description": "原版神 AI 魔理沙。使用原版 Lua 对战策略。",
+      "card_modes": [0, 1],
+      "worker": "god"
+    },
+    "PPO5000_261110": {
+      "description": "早期 63 动作循环策略；按原评测设置禁用符卡。",
+      "card_modes": [0],
+      "worker": "factual63"
+    },
+    "PPO2900": {
+      "description": "早期 63 动作循环策略；按原评测设置禁用符卡。",
+      "card_modes": [0],
+      "worker": "factual63"
+    },
+    "aBC20800": {
+      "description": "模仿学习的目标卡策略；使用完整对局历史与备卡目标。",
+      "card_modes": [1],
+      "worker": "target_card"
+    },
+    "aPPO800": {
+      "description": "aBC 后无 OGE 续训 800 局的目标卡 PPO；包含妖梦对手阶段。",
+      "card_modes": [1],
+      "worker": "target_card"
+    }
+  }
+}

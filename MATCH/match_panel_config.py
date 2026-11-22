@@ -10,7 +10,26 @@ PACKAGE = Path(__file__).resolve().parent
 CONFIG = PACKAGE / 'config.toml'
 MODELS = PACKAGE / 'models'
 PATCH = PACKAGE / 'patch'
+CATALOG = PACKAGE / 'model_catalog.json'
 GOD_AI = 'God AI (Marisa)'
+
+
+def model_catalog(path=CATALOG):
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    if set(data) != {'schema', 'models'} or data['schema'] != 'sokurl_match_models_v1' or not isinstance(data['models'], dict):
+        raise ValueError('Invalid MATCH model catalog')
+    for name, entry in data['models'].items():
+        if (not isinstance(name, str) or not name or not isinstance(entry, dict)
+                or set(entry) != {'description', 'card_modes', 'worker'}
+                or not isinstance(entry['description'], str) or not entry['description'].strip()
+                or not isinstance(entry['card_modes'], list) or not entry['card_modes']
+                or any(type(mode) is not int or mode not in (0, 1) for mode in entry['card_modes'])
+                or len(set(entry['card_modes'])) != len(entry['card_modes'])
+                or entry['worker'] not in ('god', 'factual63', 'target_card')):
+            raise ValueError(f'Invalid MATCH model catalog entry: {name}')
+    if data['models'].get(GOD_AI, {}).get('worker') != 'god':
+        raise ValueError('God AI must use the built-in worker')
+    return data['models']
 
 
 def application_root(package=PACKAGE):
@@ -83,9 +102,14 @@ class Model:
 
 def policy_choices(root=MODELS):
     models, issues = discover_models(root)
+    catalog = model_catalog()
     if GOD_AI in models:
         del models[GOD_AI]
         issues.append(f'{GOD_AI}: this name is reserved. Rename the model bundle.')
+    for name in tuple(models):
+        if name not in catalog or catalog[name]['worker'] == 'god':
+            del models[name]
+            issues.append(f'{name}: no usable entry in model_catalog.json.')
     return {**models, GOD_AI: None}, issues
 
 
