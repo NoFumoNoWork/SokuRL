@@ -111,8 +111,8 @@ class CommandDecisionView(FrameDecisionView):
     explicitly replaces an unfinished input program; completion is never assumed.
     A per-frame observer can collect teacher evidence without controlling inputs.
     """
-    def __init__(self, venv, interface, package, slots=64):
-        super().__init__(venv, frames=4, compact_slots=slots)
+    def __init__(self, venv, interface, package, slots=64, frames=4):
+        super().__init__(venv, frames=frames, compact_slots=slots)
         self.interface = interface
         self.controllers = [IntentController(SourceCommandCompiler(package)) for _ in range(self.num_envs)]
         self.catalog = intent_catalog()
