@@ -24,6 +24,7 @@ class BO3Config:
     round_limit_frames: int | None = 7200
     wins_required: int = 2
     allow_terminal_double_ko: bool = False
+    damage_goal_hp: int | None = None
 
     def __post_init__(self):
         limit = self.round_limit_frames
@@ -33,6 +34,9 @@ class BO3Config:
             raise ValueError('This contract is exactly first-to-two rounds')
         if type(self.allow_terminal_double_ko) is not bool:
             raise ValueError('Terminal double KO requires explicit opt-in')
+        if self.damage_goal_hp is not None and (type(self.damage_goal_hp) is not int
+                                                 or not 1 <= self.damage_goal_hp <= 10000):
+            raise ValueError('Damage goal must be 1..10000 HP or None')
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,7 @@ class BO3Accounting:
             raise TypeError('BO3Config required')
         self.last = None
         self.round_start = None
+        self.round_start_hp = None
         self.scores = (0, 0)
         self.phase = 'waiting'
         self.pending = None
@@ -119,7 +124,8 @@ class BO3Accounting:
             if (state.phase != 'battle' or state.frame != 0 or state.scores != (0, 0)
                     or min(state.hp) <= 0 or synthetic):
                 raise ContinuityError('Fresh living frame-zero native match required')
-            self.last, self.round_start, self.phase = state, state.frame, 'battle'
+            self.last, self.round_start, self.round_start_hp, self.phase = (
+                state, state.frame, state.hp, 'battle')
             return BO3Step(self.phase, self.scores, ('match_started', 'round_started'))
         old = self.last
         if state.match != old.match:
@@ -146,9 +152,12 @@ class BO3Accounting:
         )
         if deltas not in ((0,0), (1,0), (0,1)) and not terminal_double_ko:
             raise ContinuityError('Non-single native score change; no fabricated tie resolution')
-        if synthetic and (self.pending is None or self.pending['reason'] != 'timeout'
-                          or state.hp[self.student_seat] > 0):
-            raise ContinuityError('Forced HP zero requires a pending timeout and student HP zero')
+        if synthetic:
+            if self.pending is None or self.pending['reason'] not in ('timeout', 'damage_goal'):
+                raise ContinuityError('Forced HP zero requires a pending timeout or damage goal')
+            loser = self.student_seat if self.pending['reason'] == 'timeout' else 1-self.student_seat
+            if state.hp[loser] > 0:
+                raise ContinuityError('Forced HP zero must affect the expected losing seat')
         events, request = [], False
         dealt = taken = 0
         if (not self.round_confirmed and self.pending is None
@@ -168,6 +177,12 @@ class BO3Accounting:
                     self.pending = self._settlement(state, old.round, winner,
                                                     'double_ko' if winner is None else 'ko')
                     events.append('awaiting_native_score')
+                elif (self.config.damage_goal_hp is not None
+                      and self.round_start_hp[1-self.student_seat] - state.hp[1-self.student_seat]
+                      >= self.config.damage_goal_hp):
+                    self.pending = self._settlement(state, old.round, self.student_seat, 'damage_goal')
+                    request = True
+                    events.append('damage_goal_forfeit_requested')
                 elif limit is not None and elapsed == limit:
                     self.pending = self._settlement(state, old.round, 1-self.student_seat, 'timeout')
                     request = True
@@ -200,6 +215,7 @@ class BO3Accounting:
                      and min(state.hp) > 0 and state.phase == 'battle' and not synthetic)
             if ready:
                 self.round_start = state.frame
+                self.round_start_hp = state.hp
                 self.round_damage_dealt = self.round_damage_taken = 0
                 self.round_confirmed, self.pending, self.phase = False, None, 'battle'
                 events.append('round_started')

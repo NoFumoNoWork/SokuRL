@@ -95,8 +95,9 @@ class StopControl:
             return self.target
         try:
             request = json.loads(self.path.read_bytes())["stop_at"]
-            if request is not None and (type(request) is not int or not 1 <= request <= TOTAL_MATCHES):
-                raise ValueError(f"stop_at must be null or an integer from 1 to {TOTAL_MATCHES}")
+            budget = self.report.get("quota", TOTAL_MATCHES)
+            if request is not None and (type(request) is not int or not 1 <= request <= budget):
+                raise ValueError(f"stop_at must be null or an integer from 1 to {budget}")
         except FileNotFoundError:
             return self.target
         except (OSError, ValueError, TypeError, KeyError) as error:
@@ -118,14 +119,17 @@ class StopControl:
         return allowed
 
 
-def phase_quotas(counts, cap=None, budget=QUOTA * 4):
+def phase_quotas(counts, cap=None, budget=QUOTA * 4, lane_count=4):
+    if budget % lane_count:
+        raise ValueError("Stage budget must divide equally across lanes")
     if cap is None:
-        return [budget // 4] * 4
-    quotas = [counts[i] for i in range(4)]
+        return [budget // lane_count] * lane_count
+    quotas = ([counts[i] for i in range(lane_count)] if isinstance(counts, (list, tuple))
+              else [counts.get(i, 0) for i in range(lane_count)])
     if not sum(quotas) <= cap <= budget:
         raise ValueError("Requested early stop is outside the remaining first-stage budget")
     for _ in range(cap - sum(quotas)):
-        slot = min(range(4), key=quotas.__getitem__)
+        slot = min(range(lane_count), key=quotas.__getitem__)
         quotas[slot] += 1
     # BO3World validates irrelevant, retired-lane quota entries too.
     return [max(1, q) for q in quotas]
@@ -142,26 +146,26 @@ def slot_matchups(episode, lanes):
     return matches
 
 
-def validate_curriculum(games, phases):
+def validate_curriculum(games, phases, lane_count=4):
     counts = Counter()
     for row in games:
         phase, lane = row["phase"], row["lane_id"]
-        if not 0 <= phase < len(phases) or not 0 <= lane < 4:
+        if not 0 <= phase < len(phases) or not 0 <= lane < lane_count:
             raise ValueError("Checkpoint has an unknown phase or lane")
         role, budget = phases[phase]
         counts[phase, lane] += 1
-        if row["role"] != role or counts[phase, lane] > budget // 4:
+        if row["role"] != role or counts[phase, lane] > budget // lane_count:
             raise ValueError("Checkpoint games do not match the selected curriculum")
 
 
-def world_seed_overrides(saved, requested, phases, games):
+def world_seed_overrides(saved, requested, phases, games, lane_count=4):
     overrides = {tuple(row[:3]): row[3] for row in saved}
     completed = {(row["phase"], row["lane_id"], row["context"]["match_ordinal"]) for row in games}
     if requested is not None:
         phase, lane, ordinal, seed = requested
         key = (phase, lane, ordinal)
-        if (not 0 <= phase < len(phases) or not 0 <= lane < 4 or
-                not 0 <= ordinal < phases[phase][1] // 4 or not 0 <= seed < 0xFFFFFFFF):
+        if (not 0 <= phase < len(phases) or not 0 <= lane < lane_count or
+                not 0 <= ordinal < phases[phase][1] // lane_count or not 0 <= seed < 0xFFFFFFFF):
             raise ValueError("World seed override must identify a valid phase, lane, ordinal and uint32 seed")
         if key in completed:
             raise ValueError("Cannot change the seed of a completed match")
@@ -292,10 +296,11 @@ def summarize(games, phases=DEFAULT_PHASES):
 
 def stage(model, args, report, phase, episode, interface, scripts, game, stop_control):
     role, budget = report.get("phase_plan", DEFAULT_PHASES)[phase]
-    lanes = tuple((role, seat) for seat in (0, 1, 0, 1))
+    lane_count = getattr(args, "lane_count", 4)
+    lanes = tuple((role, seat) for seat in (0, 1) * (lane_count // 2))
     counts = Counter(row["lane_id"] for row in report["games"] if row["phase"] == phase)
-    quotas = phase_quotas(counts, args.stop_at, budget)
-    slots = [lane for lane in range(4) if counts[lane] < quotas[lane]]
+    quotas = phase_quotas(counts, args.stop_at, budget, lane_count)
+    slots = [lane for lane in range(lane_count) if counts[lane] < quotas[lane]]
     slots = slots[:stop_control.admit(len(report["games"]), 0, len(slots))]
     if not slots:
         return model, stop_control.target is not None and len(report["games"]) >= stop_control.target
@@ -335,11 +340,13 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                     for i, row in enumerate(rows)
                 ]
 
-    batch = native_batch(None, lanes=lanes, allow_terminal_double_ko=True, frame_hook=account)
+    damage_goal = getattr(args, 'damage_goal_hp', None) if role == 'MarisaPassive' else None
+    batch = native_batch(getattr(args, "round_limit", None), lanes=lanes,
+                         allow_terminal_double_ko=True, damage_goal_hp=damage_goal, frame_hook=account)
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
     batch.configure_observation(slot_observation_config(episode))
     try:
-        opponent = (PassiveOpponent("evasive_keepaway") if role == "MarisaPassive" else
+        opponent = (PassiveOpponent(getattr(args, "passive_profile", "evasive_keepaway")) if role == "MarisaPassive" else
                     OriginalGodPolicy(scripts, GOD_OPPONENTS[role][1]))
         matchups = slot_matchups(episode, lanes) if role in ("YoumuGod", "CirnoGod") else None
         opponents = {role: opponent}
@@ -347,8 +354,9 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          defer_animation_history=True, matchups=matchups,
                          world_seed_overrides={(lane, ordinal): seed for idx, lane, ordinal, seed
                                                in report.get("world_seed_overrides", ()) if idx == phase})
+        world.damage_goal_hp = damage_goal
         world.games = report["games"]
-        world.counts = [counts[slot] for slot in range(4)]
+        world.counts = [counts[slot] for slot in range(lane_count)]
         raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)
         commands = TargetCardView(raw, interface, scripts, cast_penalties=dict.fromkeys(REJECTIONS, CAST_COST))
         view = SlotHistoryView(commands, books, terminals)
@@ -499,6 +507,10 @@ def run_stages(model, args, report, episode, interface, scripts, game, stop_cont
         model, stopped = stage(model, args, report, phase, episode, interface, scripts, game, stop_control)
         if stopped:
             return True
+        if (getattr(args, 'pause_between_stages', False) and phase + 1 < len(phases)
+                and sum(row['phase'] == phase for row in report['games']) == budget):
+            report['stage_boundary_pause'] = phase + 1
+            return True
     return False
 
 
@@ -514,11 +526,33 @@ def run(args):
     if hashes["base"] != named["base_sha256"] or hashes["head"] != named["head_sha256"] or hashes["bridge"] != args.bridge_sha:
         raise ValueError("Named aBC or Bridge differs from the verified inputs")
     phases = EXPANDED_PHASES if args.expanded_roster else DEFAULT_PHASES
+    lane_count = getattr(args, "lane_count", 4)
+    if lane_count not in (4, 6):
+        raise ValueError("Only four or six BO3 lanes are supported")
+    if getattr(args, "passive_god_two_cycle", False):
+        if (lane_count, getattr(args, "round_limit", None),
+                getattr(args, "passive_profile", None)) != (6, 7200, "responsive_keepaway"):
+            raise ValueError("Two-cycle course requires six lanes, 7200F and responsive_keepaway")
+        phases = (("MarisaPassive", 300), ("MarisaGod", 150),
+                  ("MarisaPassive", 300), ("MarisaGod", 150))
     if getattr(args, 'single_role', None):
-        if args.matches < 4 or args.matches % 4:
-            raise ValueError('Single-role matches must be a positive multiple of four')
+        if args.matches < lane_count or args.matches % lane_count:
+            raise ValueError('Single-role matches must be a positive multiple of active lanes')
         phases = ((args.single_role, args.matches),)
+    damage_goal = getattr(args, 'damage_goal_hp', None)
+    if damage_goal is not None and (getattr(args, 'single_role', None) != 'MarisaPassive'
+                                    or getattr(args, 'round_limit', None) != 7200
+                                    or getattr(args, 'passive_profile', None) != 'responsive_keepaway'):
+        raise ValueError('Damage goal requires 7200F single-role responsive passive')
     total_matches = sum(budget for _, budget in phases)
+    if any(budget % lane_count for _, budget in phases):
+        raise ValueError("Every phase must divide equally across active lanes")
+    if getattr(args, "passive_god_two_cycle", False) or lane_count != 4 or damage_goal is not None:
+        hashes.update(lane_count=lane_count, round_limit=args.round_limit,
+                      passive_profile=args.passive_profile,
+                      phase_plan=[list(phase) for phase in phases],
+                      pause_between_stages=getattr(args, 'pause_between_stages', False),
+                      damage_goal_hp=damage_goal)
     initial = getattr(args, 'initial_checkpoint', None)
     artifact = getattr(args, 'oge_artifact', None)
     if initial:
@@ -553,7 +587,7 @@ def run(args):
                 or sha256(checkpoint["path"]) != checkpoint["sha256"]):
             raise ValueError("Resume requires a matching stopped or failed run")
         saved = read(Path(checkpoint["path"]))
-        validate_curriculum(saved["games"], phases)
+        validate_curriculum(saved["games"], phases, lane_count)
         if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
             raise ValueError("Model or RNG checkpoint changed")
         report.update(games=saved["games"], checkpoint=checkpoint, cycles=prior["cycles"],
@@ -580,7 +614,7 @@ def run(args):
     report.update(safety_frames=safety_frames, observation_horizon=OBSERVATION_HORIZON,
                   roles=[role for role, _ in phases], phase_plan=phases,
                   world_seed_overrides=world_seed_overrides(seed_overrides, args.world_seed_override,
-                                                           phases, report["games"]))
+                                                           phases, report["games"], lane_count))
     atomic_json(out / "report.json", report)
     game = out / "game"
     os.environ.update(SOKURL_GAME_DIR=str(game), SOKURL_TRAINING_BO3="1", SOKURL_FRESH_RESET="1",
@@ -630,13 +664,23 @@ def main():
     parser.add_argument("--safety-frames", type=int, help="Outer episode safety horizon; resumes inherit the saved setting")
     parser.add_argument("--expanded-roster", action="store_true", help="Use Youmu and Cirno blocks after the first 200 matches")
     parser.add_argument('--initial-checkpoint', type=Path, help='Verified packed checkpoint JSON for an independent trial')
-    parser.add_argument('--single-role', choices=tuple(GOD_OPPONENTS))
+    parser.add_argument('--single-role', choices=(*GOD_OPPONENTS, 'MarisaPassive'))
     parser.add_argument('--matches', type=int, default=200)
     parser.add_argument('--oge-artifact', type=Path)
     parser.add_argument('--gradient-audit', action='store_true')
     parser.add_argument('--capture-first-rollout', action='store_true')
     parser.add_argument('--card-credit-audit', action='store_true')
     parser.add_argument('--frozen', action='store_true', help='No optimizer updates and all hints disabled')
+    parser.add_argument('--lane-count', type=int, choices=(4, 6), default=4)
+    parser.add_argument('--round-limit', type=int, choices=(7200,))
+    parser.add_argument('--passive-profile', choices=('evasive_keepaway', 'responsive_keepaway'),
+                        default='evasive_keepaway')
+    parser.add_argument('--damage-goal-hp', type=int, choices=(1000, 3000, 6000, 10000),
+                        help='Native opponent forfeit after this much real damage in a passive round')
+    parser.add_argument('--passive-god-two-cycle', action='store_true',
+                        help='300 responsive passive + 150 God, repeated twice')
+    parser.add_argument('--pause-between-stages', action='store_true',
+                        help='Stop at each exact phase boundary for frozen retention evaluation')
     parser.add_argument("--world-seed-override", nargs=4, type=int, metavar=("PHASE0", "LANE0", "ORDINAL0", "SEED"),
                         help="Replace just one unfinished match's world seed; persist in the run ledger")
     run(parser.parse_args())

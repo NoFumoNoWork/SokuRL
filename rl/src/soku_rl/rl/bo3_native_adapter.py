@@ -20,9 +20,8 @@ class NativeBO3Adapter:
     """observe(status, raw, synthetic_hp_zero=False) -> BO3Step.
 
     Inputs must describe one frame/segment/scene/round. A mixed snapshot is an
-    error with no state mutation. Synthetic HP zero is only the student's
-    previously requested timeout forfeit; opponent fixture forfeits are not
-    combat wins and need separate explicit test accounting, never false damage.
+    error with no state mutation. Synthetic HP zero is only an explicitly
+    requested timeout or curriculum damage-goal forfeit, never real damage.
     """
     def __init__(self, student_seat, config=None):
         self.accounting = BO3Accounting(student_seat, config)

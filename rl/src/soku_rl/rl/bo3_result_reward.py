@@ -72,7 +72,7 @@ class BO3ResultReward:
         scores = step.scores
         if (type(scores) is not tuple or len(scores) != 2
                 or any(type(x) is not int or not 0 <= x <= 2 for x in scores)
-                or step.reason not in ('ko', 'double_ko', 'timeout')):
+                or step.reason not in ('ko', 'double_ko', 'timeout', 'damage_goal')):
             raise ValueError('Validated native score, round winner and reason required')
         terminal_double_ko = (step.round_winner is None and step.reason == 'double_ko'
                               and match_end and scores.count(2) == 1)
@@ -96,6 +96,8 @@ class BO3ResultReward:
             raise ValueError('Match terminal requires native first-to-two result')
         if step.reason == 'timeout' and step.round_winner == self.student_seat:
             raise ValueError('Timeout forfeits the student round, never opponent round')
+        if step.reason == 'damage_goal' and step.round_winner != self.student_seat:
+            raise ValueError('Damage goal forfeits the opponent round')
         cfg = self.config
         penalty = cfg.round_forfeit_hp if step.reason == 'timeout' else 0.
         terminal = (cfg.match_win_hp if step.match_winner == self.student_seat

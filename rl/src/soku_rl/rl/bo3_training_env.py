@@ -43,10 +43,12 @@ def validate_new_match_inventory(players, cold):
 
 
 class BO3FrameAccounting:
-    def __init__(self, seat, round_limit=7200, *, allow_terminal_double_ko=False):
+    def __init__(self, seat, round_limit=7200, *, allow_terminal_double_ko=False,
+                 damage_goal_hp=None):
         self.seat = seat
         self.adapter = NativeBO3Adapter(seat, BO3Config(round_limit_frames=round_limit,
-                                                        allow_terminal_double_ko=allow_terminal_double_ko))
+                                                        allow_terminal_double_ko=allow_terminal_double_ko,
+                                                        damage_goal_hp=damage_goal_hp))
         self.results = BO3ResultReward(seat, RESULT_REWARD)
         self.net_hp = 0.
         self.total = 0.
@@ -87,7 +89,7 @@ class BO3FrameAccounting:
 
 
 def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, compact_observations=False,
-                 allow_terminal_double_ko=False):
+                 allow_terminal_double_ko=False, damage_goal_hp=None):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -114,7 +116,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                 raise RuntimeError('BO3 card training requires native cards enabled')
             if int(raw.frameId) == 0:
                 self.books[slot] = BO3FrameAccounting(lanes[slot][1], round_limit,
-                                                       allow_terminal_double_ko=allow_terminal_double_ko)
+                                                       allow_terminal_double_ko=allow_terminal_double_ko,
+                                                       damage_goal_hp=damage_goal_hp)
             book = self.books[slot]
             step, reward, parts = book.observe(status, raw)
             if step.truncated:
@@ -133,7 +136,9 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                 frame_hook(slot, raw, result, step)
             if step.request_forfeit:
                 client = self.clients[slot]
-                ack = client.wait_for_ack(client.forfeit_round(book.seat), timeout=5.)
+                reason = book.adapter.accounting.pending['reason']
+                loser = book.seat if reason == 'timeout' else 1-book.seat
+                ack = client.wait_for_ack(client.forfeit_round(loser), timeout=5.)
                 if ack.result_name != 'COMPLETE' or ack.game_frame != int(raw.frameId):
                     raise RuntimeError('Native forfeit rejected or advanced unexpectedly')
                 changed = client.snapshot().latest
@@ -142,7 +147,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                 if synthetic_reward != 0 or synthetic_step.terminated:
                     raise RuntimeError('Forfeit command fabricated reward/result before native settlement')
                 self.forfeits.append(dict(slot=slot, match=int(raw.segmentId),
-                    frame=int(raw.frameId), seat=book.seat, damage_reward=0.))
+                    frame=int(raw.frameId), seat=loser, reason=reason, damage_reward=0.))
             return result
 
         def _close_slots(self, slots):
@@ -169,28 +174,30 @@ class BO3World:
     def __init__(self, batch, episode_config, interface, opponents, seed, quota,
                  *, on_frame=None, lanes=LANES, phase=0, game_offset=0, defer_animation_history=False,
                  matchups=None, world_seed_overrides=None):
-        quotas = [quota]*4 if type(quota) is int else list(quota)
-        if len(quotas) != 4 or any(type(q) is not int or not 1 <= q <= 400 for q in quotas):
-            raise ValueError('Four explicit per-lane quotas1..400 required')
-        if len(lanes) != 4 or any(role not in ('MarisaGod', 'MarisaPassive', 'YoumuGod', 'CirnoGod')
+        lane_count = len(lanes)
+        quotas = [quota]*lane_count if type(quota) is int else list(quota)
+        if lane_count not in (4, 6) or len(quotas) != lane_count or any(
+                type(q) is not int or not 1 <= q <= 400 for q in quotas):
+            raise ValueError('Four or six explicit per-lane quotas1..400 required')
+        if any(role not in ('MarisaGod', 'MarisaPassive', 'YoumuGod', 'CirnoGod')
                                   or seat not in (0,1) for role,seat in lanes):
-            raise ValueError('Four known role/seat bindings required')
+            raise ValueError('Known role/seat bindings required')
         if episode_config.combat_reward is not None or interface.config.health_potential_scale:
             raise ValueError('BO3 accounting owns HP/result reward; duplicate shaping forbidden')
         self.batch, self.interface, self.seed, self.quota = batch, interface, seed, quota
         self.quotas, self.lanes = quotas, tuple(lanes)
         self.phase, self.game_offset = phase, game_offset
         self.episodes = {slot: BO3Episode(episode_config, defer_animation_history=defer_animation_history)
-                         for slot in range(4)}
-        self.transforms = {slot: LearningEpisode(interface) for slot in range(4)}
+                         for slot in range(lane_count)}
+        self.transforms = {slot: LearningEpisode(interface) for slot in range(lane_count)}
         self.opponents = opponents
         self.matchups = matchups
         self.world_seed_overrides = world_seed_overrides or {}
         self.on_frame = on_frame
         self.actors, self.observations, self.infos, self.context = {}, {}, {}, {}
-        self.counts = [0]*4
+        self.counts = [0]*lane_count
         self.games, self.resets = [], []
-        self.decisions = [0]*4
+        self.decisions = [0]*lane_count
         self.card_counts = {}
         self.cold_inventory = {}
 
@@ -209,6 +216,8 @@ class BO3World:
             role, seat = self.lanes[slot]
             self.context[slot] = dict(lane_id=slot, role=role, player=seat,
                 match_ordinal=self.counts[slot], world_seed=world_seed, opponent_seed=actor_seed)
+            if getattr(self, 'damage_goal_hp', None) is not None:
+                self.context[slot]['damage_goal_hp'] = self.damage_goal_hp
             self.context[slot]['phase'] = self.phase
             if world_seed != original_world_seed:
                 self.context[slot]['original_world_seed'] = original_world_seed
