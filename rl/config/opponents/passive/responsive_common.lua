@@ -10,9 +10,26 @@ local old_hp = 10000
 local last_guard_loss = -1000
 local next_probe = 0
 local force_escape = false
+local previous_action = -1
+local crush_escape_until = -1
+local crush_escape_budget = 0
 
 local function corner()
     return (x < 180 and ex > x) or (x > 1100 and ex < x)
+end
+
+local function board_escape_axis()
+    if x < 180 then return ACT_RIGHT end
+    if x > 1100 then return ACT_LEFT end
+    return back
+end
+
+local function jump_escape_axis()
+    return corner() and ACT_UP or u_back
+end
+
+local function wake_axis()
+    return x < 640 and ACT_RIGHT or ACT_LEFT
 end
 
 local function phase(name, reason)
@@ -35,6 +52,13 @@ local function mode(name, reason)
 end
 
 local function feedback()
+    if (my_act == 143 or my_act == 145) and previous_action ~= my_act and my_hp > 4000 then
+        mode("escape", "guard_crush_recovery")
+        crush_escape_until = frame + 120
+        crush_escape_budget = 3
+        passive_crush_entries = passive_crush_entries + 1
+    end
+    previous_action = my_act
     if pending ~= nil and (frame - pending.at >= 28 or my_hp < pending.hp) then
         local room_gain = math.min(x, 1280-x) - pending.room
         local gap_gain = dis - pending.gap
@@ -174,6 +198,7 @@ function passive_run(name)
     passive_guard_failures, passive_source_guards, passive_graze_requests = 0, 0, 0
     passive_shot_attempts, passive_melee_attempts = 0, 0
     passive_low_hp_guard_choices, passive_quiet_resets = 0, 0
+    passive_crush_entries, passive_crush_escape_attempts = 0, 0
     passive_rest_low = math.random(4) ~= 1
     next_probe = frame + math.random(45,75)
     old_hp = my_hp
@@ -182,19 +207,24 @@ function passive_run(name)
         if my_hp <= 0 or enemy_hp <= 0 then
             emit(nil,nil,1,"round_finished","hp_zero")
         elseif my_act == 97 or my_act == 98 then
-            if passive_mode == "escape" then
-                emit(corner() and front or back,ACT_D,3,"wake_escape","original_tech_motion")
-            else
-                guarded(3,"stay_put_on_wakeup")
-            end
+            -- The original Marisa controller holds directional wakeup input for 20F.
+            emit(wake_axis(),ACT_D,20,"wake_escape","toward_farther_board_edge")
         elseif my_act >= 50 and my_act < 200 then
             guarded(3,"respect_reaction_and_blockstun")
         elseif weather == 17 and y > 180 and my_airEX >= 1 and my_rei >= 400 then
             emit(d_back,ACT_D,5,"weather_land","scorching_sun")
             guarded(2,"landing_release")
+        elseif crush_escape_budget > 0 and frame <= crush_escape_until
+               and my_hp > 4000 and pending == nil and mobile()
+               and (enemy_act < 300 or dis >= 240) and not near_projectile() then
+            crush_escape_budget = crush_escape_budget - 1
+            passive_crush_escape_attempts = passive_crush_escape_attempts + 1
+            attempt(y == 0 and jump_escape_axis() or board_escape_axis(),
+                    my_rei >= 400 and ACT_D or nil,"crush_recovery_escape")
         elseif passive_mode == "escape" and force_escape and mobile() then
             force_escape = false
-            attempt(y == 0 and u_back or back, my_rei >= 400 and ACT_D or nil,"guard_failure_escape")
+            attempt(y == 0 and jump_escape_axis() or board_escape_axis(),
+                    my_rei >= 400 and ACT_D or nil,"guard_failure_escape")
         elseif passive_mode == "guard" then
             if name == "responsive_keepaway" and my_hp > 4000 and mobile()
                and enemy_act < 300 and enemy_obj_n == 0 and dis > 240
@@ -205,7 +235,7 @@ function passive_run(name)
                 guarded(2, "guard_release_before_movement")
             elseif my_rei < 400 and enemy_act >= 300 and mobile() then
                 mode("escape","guard_resource_pressure")
-                attempt(u_back,ACT_D,"resource_escape")
+                attempt(jump_escape_axis(),ACT_D,"resource_escape")
             else
                 guarded(4,"retain_successful_defense")
             end
@@ -228,7 +258,7 @@ function passive_run(name)
             elseif math.abs(y-ey)>150 and my_airEX >= 1 and my_rei>=500 then
                 attempt(front,ACT_D,"corner_cross")
             else
-                attempt(back,nil,"corner_guarded_retreat")
+                attempt(board_escape_axis(),nil,"corner_guarded_retreat")
             end
         elseif name == "responsive_keepaway" and frame >= next_probe
                and dis >= 500 and dis_y < 110 and y == 0 and my_act <= 10
@@ -241,16 +271,16 @@ function passive_run(name)
             probe_attack(ACT_A, "idle_close_melee")
         elseif y > 0 then
             if dis < 420 and my_airEX >= 1 and my_rei >= 600 then
-                emit(y > 270 and d_back or back,ACT_D,5,"air_retreat","distance_and_air_resource")
+                emit(y > 270 and d_back or board_escape_axis(),ACT_D,5,"air_retreat","distance_and_air_resource")
                 guarded(2,"flight_release")
             else
-                emit(back,nil,5,"air_guard_land","conserve_air_resources")
+                emit(board_escape_axis(),nil,5,"air_guard_land","conserve_air_resources")
             end
         elseif dis < 360 and my_rei >= 600 then
-            emit(u_back,ACT_D,4,"retreat_highjump","leave_pursuer_without_attacking")
+            emit(jump_escape_axis(),ACT_D,4,"retreat_highjump","leave_pursuer_without_attacking")
             guarded(2,"jump_release")
         else
-            emit(back,nil,6,"retreat_walk","increase_distance_or_camp_far_corner")
+            emit(board_escape_axis(),nil,6,"retreat_walk","increase_distance_or_leave_near_wall")
         end
     end
 end

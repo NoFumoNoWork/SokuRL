@@ -167,6 +167,45 @@ def test_responsive_profile_can_leave_stale_guard_when_opponent_stays_quiet():
     assert low_hp.report()['mode']=='guard' and low_hp.report()['quiet_resets']==0
 
 
+def test_responsive_near_wall_movement_uses_absolute_direction():
+    left=PassiveOpponent('responsive_keepaway').spawn(14)
+    right=PassiveOpponent('responsive_keepaway').spawn(14)
+    left_key=inputs(left,sample(0,own_x=80,distance=600))
+    right_key=inputs(right,sample(0,own_x=1200,distance=-600,facing=-1))
+    assert left_key[0] == 1 and right_key[0] == -1
+    assert 'retreat_walk' in left.report()['phase_frames']
+
+
+@pytest.mark.parametrize('own_x,distance,facing,direction',[
+    (80,160,1,1),(1200,-160,-1,-1)])
+def test_responsive_wakeup_holds_direction_to_farther_wall(
+        own_x,distance,facing,direction):
+    actor=PassiveOpponent('responsive_keepaway').spawn(17)
+    keys=[inputs(actor,sample(frame,own_x=own_x,distance=distance,
+                               facing=facing,own_action=97)) for frame in range(20)]
+    assert all(key[0] == direction and key[5] for key in keys)
+    assert actor.report()['phase_frames']['wake_escape'] == 20
+
+
+def test_responsive_guard_crush_seeks_mobility_after_recovery_at_high_hp():
+    high=PassiveOpponent('responsive_keepaway').spawn(3)
+    low=PassiveOpponent('responsive_keepaway').spawn(3)
+    pressured=PassiveOpponent('responsive_keepaway').spawn(3)
+    for frame in range(70):
+        action=143 if frame < 3 else 0
+        inputs(high,sample(frame,distance=300,own_action=action))
+        inputs(low,sample(frame,distance=300,own_action=action,hp=3500))
+        inputs(pressured,sample(frame,distance=120,own_action=action,
+                               enemy_action=303))
+    assert high.report()['crush_entries'] == 1
+    assert high.report()['crush_escape_attempts'] >= 1
+    assert 'crush_recovery_escape' in high.report()['phase_frames']
+    assert low.report()['crush_entries'] == low.report()['crush_escape_attempts'] == 0
+    assert pressured.report()['crush_entries'] == 1
+    assert pressured.report()['crush_escape_attempts'] == 0
+    assert 'source_guard' in pressured.report()['phase_frames'] or 'patient_guard' in pressured.report()['phase_frames']
+
+
 def test_low_resource_airborne_falls_back_to_guard():
     actor=PassiveOpponent('evasive_keepaway').spawn(8)
     for frame in range(30):

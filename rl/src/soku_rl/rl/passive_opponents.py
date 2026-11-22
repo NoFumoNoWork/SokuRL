@@ -118,6 +118,7 @@ class PassiveActor(StyleActor):
         for key in ('escape_attempts','escape_failures','escape_successes','guard_failures',
                     'mode_switches','source_guards','graze_requests'):
             result[key] = int(g[('passive_'+key).encode()])
-        for key in ('shot_attempts','melee_attempts','low_hp_guard_choices','quiet_resets'):
+        for key in ('shot_attempts','melee_attempts','low_hp_guard_choices','quiet_resets',
+                    'crush_entries','crush_escape_attempts'):
             result[key] = int(g[('passive_'+key).encode()] or 0)
         return result
