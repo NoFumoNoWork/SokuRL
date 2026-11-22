@@ -80,7 +80,9 @@ def main():
     start_delivered = False
     while True:
         tally = counts(db_path)
-        workers = [read(root/f'worker{slot}'/'report.json') for slot in range(6)]
+        worker_dirs = read(wake/'active-workers.json')
+        workers = [read(root/worker_dirs.get(str(slot), f'worker{slot}')/'report.json')
+                   for slot in range(6)]
         active = [slot for slot,row in enumerate(workers) if alive(row)]
         if not start_delivered and tally['DONE'] > 6 and len(active) == 6:
             emit('god-passive-started',
@@ -89,10 +91,12 @@ def main():
         faults = [slot for slot,row in enumerate(workers) if row.get('status') == 'FAILED' or
                   (row.get('status') in ('RUNNING','PREPARING') and not alive(row))]
         for slot in faults:
-            if slot not in seen_faults:
-                emit(f'god-passive-worker{slot}-failed',
+            row = workers[slot]
+            fault_key = (slot, row.get('pid'))
+            if fault_key not in seen_faults:
+                emit(f'god-passive-worker{slot}-{row.get("pid", "unknown")}-failed',
                      f'采样 {tally["DONE"]}/100，工作路 {slot} 异常；其余有效 {len(active)}/6。')
-                seen_faults.add(slot)
+                seen_faults.add(fault_key)
         if tally['DONE'] == 100 and all(row.get('status') == 'PASS' and
                 row.get('native_closed') is True and row.get('dll_restored') is True
                 for row in workers):
