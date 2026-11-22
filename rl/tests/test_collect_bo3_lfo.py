@@ -38,6 +38,17 @@ def test_full_match_archive_preserves_4f_history_beyond_lfo_projection_limit():
     assert data['episode_starts'].sum() == 1
 
 
+def test_two_frame_full_prefix_requires_explicit_grid():
+    rows = np.arange(5 * 1547, dtype=np.float32).reshape(5, 1547)
+    two = trajectory(rows, [0, 2, 4, 6, 8], full_match=True, interval=2)
+    assert two['frames'].tolist() == [0, 2, 4, 6, 8]
+    assert two['observations'].shape == (5, 1547)
+    with pytest.raises(ValueError, match='grid'):
+        trajectory(rows, [0, 2, 4, 6, 8], full_match=True)
+    with pytest.raises(ValueError, match='full-match'):
+        trajectory(rows, [0, 2, 4, 6, 8], interval=2)
+
+
 @pytest.mark.parametrize('column',[6,7])
 def test_actual_card_counter_transport_not_activation(column):
     keys = [0]*8; keys[column] = 1

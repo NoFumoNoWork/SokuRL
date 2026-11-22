@@ -29,13 +29,16 @@ def teacher_row(row):
     return value
 
 
-def trajectory(rows, frames, *, teacher=True, full_match=False, safety_horizon=BO3_SAFETY_FRAMES):
+def trajectory(rows, frames, *, teacher=True, full_match=False, safety_horizon=BO3_SAFETY_FRAMES,
+               interval=4):
     from soku_rl.rl.lfo_observation import project_observations
     data = dict(schema='factual1547_v1', observations=np.stack(
         [teacher_row(x) if teacher else x for x in rows]),
         frames=np.asarray(frames, np.int64), episode_starts=np.arange(len(rows)) == 0)
-    if data['frames'][0] != 0 or (np.diff(data['frames']) != 4).any():
-        raise ValueError('Frame-zero causal prefix on exact4F grid required')
+    if interval not in (2, 4) or data['frames'][0] != 0 or (np.diff(data['frames']) != interval).any():
+        raise ValueError('Frame-zero causal prefix on requested grid required')
+    if interval == 2 and not full_match:
+        raise ValueError('Two-frame prefix requires full-match archive; LFO projection is four-frame')
     if full_match:
         if not teacher or data['frames'][-1] > safety_horizon:
             raise ValueError('Invalid full-match teacher trajectory')
@@ -70,11 +73,14 @@ def record_unmodified_requests(audit, submitted, requests):
 
 class TeacherPrefix:
     """Same DangerBuilder/FactualHistoryRing, neutral executor, no input labels."""
-    def __init__(self):
+    def __init__(self, interval=4):
         from soku_rl.rl.danger_tokens import DangerBuilder, DangerLayout
         from soku_rl.rl.factual_history_ppo import FactualHistoryRing
         self.builder = DangerBuilder(DangerLayout(special_slots=0, combat_state=True, current_only=True))
         self.ring = FactualHistoryRing()
+        if interval not in (2, 4):
+            raise ValueError('Teacher prefix interval must be 2 or 4 native frames')
+        self.interval = interval
         self.rows, self.frames = [], []
 
     def observe(self, observation, segment):
@@ -83,7 +89,7 @@ class TeacherPrefix:
         native = decode_shared(observation, schema=SCHEMA)
         frame = int(native.world['frame'])
         self.ring.add(frame, FactualHistoryView.native_record(native))
-        if frame % 4 == 0:
+        if frame % self.interval == 0:
             current = self.builder.build(observation[:PUBLIC_FEATURES], native,
                                          segment=segment, control=(0., 0., 0., 0.))
             self.rows.append(teacher_row(np.concatenate((current, self.ring.vector()))))
@@ -91,7 +97,8 @@ class TeacherPrefix:
 
     def save(self, path, *, full_match=False, safety_horizon=BO3_SAFETY_FRAMES):
         from soku_rl.rl.lfo_observation import project_observations
-        data = trajectory(self.rows, self.frames, full_match=full_match, safety_horizon=safety_horizon)
+        data = trajectory(self.rows, self.frames, full_match=full_match,
+                          safety_horizon=safety_horizon, interval=self.interval)
         np.savez_compressed(path, **data)
         if not full_match:
             np.savez_compressed(path.with_name(path.stem+'-1541.npz'), **project_observations(data))

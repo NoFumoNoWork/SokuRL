@@ -98,6 +98,7 @@ def main():
     ap.add_argument('--config', type=Path, default=DEFAULT_ENV)
     ap.add_argument('--bridge', type=Path, required=True)
     ap.add_argument('--bridge-sha', required=True)
+    ap.add_argument('--observation-interval', type=int, choices=(2, 4), default=4)
     args = ap.parse_args()
     indices = list(args.indices)
     dynamic = args.queue_db is not None
@@ -122,6 +123,7 @@ def main():
                   tool_sha256=sha(Path(__file__)), indices=indices, teacher_seat=seat,
                   world_seeds=[seed_for(i) for i in indices], master_seed=MASTER_SEED,
                   round_limit=ROUND_LIMIT, safety_frames=SAFETY_FRAMES,
+                  observation_interval=args.observation_interval,
                   ppo_updates=0, cards_disabled=False, weather='clear',
                   bridge_sha256=args.bridge_sha, git_sha=subprocess.check_output(
                       ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), games=[])
@@ -161,6 +163,7 @@ def main():
         captured = {}
         trace = None
         prefixes = None
+        reference_prefixes = None
         def frame_hook(lane, raw, timestep, step):
             data = timestep.diagnostics
             public = data['shared_native_context'][0]
@@ -177,7 +180,7 @@ def main():
             if step.terminated:
                 ended_actors[world.context[lane]['match_ordinal']] = world.actors[lane].report()
         def on_frame(lane, previous, following, submitted, state):
-            nonlocal trace, prefixes
+            nonlocal trace, prefixes, reference_prefixes
             if not previous or not following:
                 raise RuntimeError('God/passive causal observations required')
             row = dict(captured[lane])
@@ -187,6 +190,8 @@ def main():
             trace.write(json.dumps(row, separators=(',', ':'))+'\n')
             for player, prefix in enumerate(prefixes):
                 prefix.observe(following[AGENTS[player]], row['segment'])
+                if reference_prefixes is not None:
+                    reference_prefixes[player].observe(following[AGENTS[player]], row['segment'])
             commands[0] += 1
             commands[1] += 1
         batch = native_batch(ROUND_LIMIT, frame_hook=frame_hook, lanes=lanes)
@@ -223,7 +228,7 @@ def main():
         wrapper = GodInterface(interface, world, slot, god, indices)
         world.interface = wrapper
         def start_capture(ordinal):
-            nonlocal trace, prefixes
+            nonlocal trace, prefixes, reference_prefixes
             folder = out/f'{indices[ordinal]:03d}'
             folder.mkdir()
             trace = gzip.open(folder/'native-frames.jsonl.gz', 'wt', encoding='utf8', compresslevel=1)
@@ -231,9 +236,14 @@ def main():
             if initial['frame'] != 0 or world.context[slot]['match_ordinal'] != ordinal:
                 raise RuntimeError('Fresh match frame zero required')
             trace.write(json.dumps(initial, separators=(',', ':'))+'\n')
-            prefixes = [TeacherPrefix(), TeacherPrefix()]
+            prefixes = [TeacherPrefix(args.observation_interval) for _ in range(2)]
+            reference_prefixes = ([TeacherPrefix(4) for _ in range(2)]
+                                  if args.observation_interval == 2 else None)
             for player, prefix in enumerate(prefixes):
                 prefix.observe(world.observations[slot][AGENTS[player]], initial['segment'])
+                if reference_prefixes is not None:
+                    reference_prefixes[player].observe(
+                        world.observations[slot][AGENTS[player]], initial['segment'])
             return folder
         folder = start_capture(0)
         report['status'] = 'RUNNING'
@@ -249,6 +259,10 @@ def main():
             for player, prefix in enumerate(prefixes):
                 prefix.save(folder/f'causal-seat{player}.npz', full_match=True,
                             safety_horizon=SAFETY_FRAMES)
+                if reference_prefixes is not None:
+                    reference_prefixes[player].save(
+                        folder/f'causal-seat{player}-4f.npz', full_match=True,
+                        safety_horizon=SAFETY_FRAMES)
             record = world.games[-1]
             if ordinal not in ended_actors or record['context']['world_seed'] != seed_for(indices[ordinal]):
                 raise RuntimeError('Missing terminal actor or seed mismatch')
