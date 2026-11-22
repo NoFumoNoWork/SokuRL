@@ -104,18 +104,20 @@ def test_core_isolated_paths_tk_and_retained_dll_handles(tmp_path, monkeypatch):
     assert Path(pack.os.environ['TK_LIBRARY']) == target/'Library/lib/tk8.6'
 
 
-def test_app_keeps_god_json_game_runtime_and_empty_models(tmp_path):
+def test_app_keeps_god_json_game_runtime_and_empty_models(tmp_path, monkeypatch):
     root, target = tmp_path/'repo', tmp_path/'MATCH'
     required = [*pack.APP_JSON,'rl/config/game_control.yaml','rl/run.py',
         'rl/tools/game_runtime/__init__.py','rl/tools/game_runtime/identity.py',
         'platform/src/example.py','platform/tools/example.py','MATCH/launch.py',
         'MATCH/start_match.cmd','MATCH/patch/d3d9.dll','MATCH/patch/SokuRLBridge.dll',
         'th123_jp/modules/MemoryPatch/MemoryPatch.dll',
+        'th123_jp/modules/WindowResizer/WindowResizer.dll',
         'third_party/th123_ai/package/th123ai/script/Marisa/main.ai',
         'third_party/th123_ai/source/th123_ai/api.ai',
         'third_party/th123_ai/package/th123ai/Readme.txt']
     for name in required:
         put(root, name)
+    monkeypatch.setattr(pack, 'WINDOW_RESIZER_SHA256', hashlib.sha256(b'fixture').hexdigest())
     put(root, 'rl/tools/private.json')
     put(root, 'rl/src/private.json')
     put(root, 'MATCH/config.toml', b'secret local paths')
@@ -127,6 +129,7 @@ def test_app_keeps_god_json_game_runtime_and_empty_models(tmp_path):
     assert not (target/'runtime/app/rl/src/private.json').exists()
     assert not (target/'config.toml').exists()
     assert list((target/'models').iterdir()) == []
+    assert (target/'patch/WindowResizer.dll').read_bytes() == b'fixture'
     assert (target/'licenses/th123_ai/package/th123ai/Readme.txt').is_file()
 
 

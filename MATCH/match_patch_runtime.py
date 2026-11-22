@@ -11,6 +11,7 @@ from match_panel_config import PACKAGE, PATCH
 
 TH123_SHA256 = 'f0db93660ceb8635a1921e0ba4686fcfbd5c492311dee6ef7061b7bada16731e'
 LOADER_SHA256 = '841c30caac21fe464b2648a6a72f65893352f5e210727e3e60f8ef5f03b9966a'
+WINDOW_RESIZER_SHA256 = 'd39f131deb6be70671efba4e31d98325da33021d9614f5c1df19efeed21efc4f'
 ARCHIVES = ('th123a.dat', 'th123b.dat', 'th123c.dat')
 
 
@@ -57,6 +58,16 @@ def install_patch(bridge, loader):
     shutil.copyfile(bridge, PATCH/'SokuRLBridge.dll')
 
 
+def window_resizer_binary(source):
+    bundled = PATCH/'WindowResizer.dll'
+    candidate = bundled if bundled.is_file() else source/'modules/WindowResizer/WindowResizer.dll'
+    if not candidate.is_file():
+        raise ValueError('WindowResizer is missing from MATCH/patch and the selected game installation.')
+    if sha256(candidate) != WINDOW_RESIZER_SHA256:
+        raise ValueError(f'WindowResizer failed SHA-256 validation: {candidate}')
+    return candidate
+
+
 def make_session(settings, config_directory, executable):
     loader, bridge = check_patch()
     if not settings.session_directory:
@@ -70,6 +81,7 @@ def make_session(settings, config_directory, executable):
     required = sum((source/name).stat().st_size for name in ARCHIVES)
     if shutil.disk_usage(destination).free < required + 128*1024**2:
         raise ValueError('Insufficient free space for an isolated game copy.')
+    resizer = window_resizer_binary(source)
     session = Path(tempfile.mkdtemp(prefix='match-', dir=destination))
     game = session/'game'
     game.mkdir()
@@ -100,11 +112,19 @@ def make_session(settings, config_directory, executable):
         modules = game/'modules/SokuRLBridge'
         modules.mkdir(parents=True)
         shutil.copyfile(bridge, modules/'SokuRLBridge.dll')
+        window_module = game/'modules/WindowResizer'
+        window_module.mkdir(parents=True)
+        shutil.copyfile(resizer, window_module/'WindowResizer.dll')
+        (window_module/'WindowResizer.ini').write_text(
+            '[Size]\nEnabled=1\nWidth=960\nHeight=720\n\n'
+            '[Position]\nEnabled=0\n\n[Bars]\nEnabled=1\n', encoding='ascii')
         shutil.copyfile(loader, game/'d3d9.dll')
         # These are x86 redistributables for the game process, not Python's x64 DLLs.
         for runtime in (PATCH/'x86').glob('*.dll'):
             shutil.copyfile(runtime, game/runtime.name)
-        module_list = '[Module]\nSokuRLBridge=modules/SokuRLBridge/SokuRLBridge.dll\n'
+        module_list = ('[Module]\n'
+                       'WindowResizer=modules/WindowResizer/WindowResizer.dll\n'
+                       'SokuRLBridge=modules/SokuRLBridge/SokuRLBridge.dll\n')
         if (PATCH/'MemoryPatch.dll').is_file():
             multi = game/'modules/MemoryPatch'
             multi.mkdir()

@@ -24,6 +24,7 @@ from packaging.markers import default_environment
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
+from match_patch_runtime import WINDOW_RESIZER_SHA256
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -280,6 +281,10 @@ def copy_app(root, package):
     copy_file(root/'MATCH/start_match.cmd', package/'start_match.cmd')
     for name in ('d3d9.dll','SokuRLBridge.dll'):
         copy_file(root/'MATCH/patch'/name, package/'patch'/name)
+    resizer = root/'th123_jp/modules/WindowResizer/WindowResizer.dll'
+    if sha256(resizer) != WINDOW_RESIZER_SHA256:
+        raise ValueError('WindowResizer build failed SHA-256 validation')
+    copy_file(resizer, package/'patch/WindowResizer.dll')
     copy_file(root/'th123_jp/modules/MemoryPatch/MemoryPatch.dll', package/'patch/MemoryPatch.dll')
     third = root/'third_party/th123_ai'
     copy_tree(third/'package/th123ai/script', app/'third_party/th123_ai/package/th123ai/script')
@@ -402,6 +407,7 @@ def build(args):
         '3. Run start_match.cmd. Choose your own original TH123 1.10a th123.exe.\n'
         '   Required game EXE/DAT assets are not included. No Python or network installation is needed.\n'
         '4. Select the model and AI seat. The AI-controlled character must be Marisa.\n'
+        '   The private game window can be resized by dragging its border in windowed mode.\n'
         '   Sessions/logs/replays use %LOCALAPPDATA%/SokuRL/MATCH/sessions by default.\n\n'
         'Do not move only the launcher; move the entire MATCH directory. Models ship separately.\n'
         'Python application sources are under runtime/app. Dependency licenses remain in\n'

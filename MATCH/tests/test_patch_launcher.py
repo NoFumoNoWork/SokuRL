@@ -63,3 +63,50 @@ def test_god_ai_is_selectable_without_a_checkpoint(tmp_path):
     choices, issues = policy_choices(tmp_path)
     assert choices == {GOD_AI: None}
     assert len(issues) == 1 and 'reserved' in issues[0]
+
+
+def test_private_match_game_can_resize_without_changing_original(tmp_path, monkeypatch):
+    import match_patch_runtime as runtime
+
+    source = tmp_path/'original'
+    source.mkdir()
+    executable = source/'th123.exe'
+    executable.write_bytes(b'original game')
+    for name in ARCHIVES:
+        (source/name).write_bytes(name.encode())
+    original_resizer = source/'modules/WindowResizer/WindowResizer.dll'
+    original_resizer.parent.mkdir(parents=True)
+    original_resizer.write_bytes(b'known window resizer')
+    original_hash = hashlib.sha256(original_resizer.read_bytes()).hexdigest()
+
+    patch = tmp_path/'patch'
+    patch.mkdir()
+    (patch/'d3d9.dll').write_bytes(b'loader')
+    (patch/'SokuRLBridge.dll').write_bytes(b'bridge')
+    monkeypatch.setattr(runtime, 'PATCH', patch)
+    monkeypatch.setattr(runtime, 'LOADER_SHA256', hashlib.sha256(b'loader').hexdigest())
+    monkeypatch.setattr(runtime, 'TH123_SHA256', hashlib.sha256(b'original game').hexdigest())
+    monkeypatch.setattr(runtime, 'WINDOW_RESIZER_SHA256', original_hash)
+
+    settings = Settings(session_directory=str(tmp_path/'sessions'))
+    session, _ = runtime.make_session(settings, tmp_path, executable)
+    game = session/'game'
+    assert hashlib.sha256((game/'modules/WindowResizer/WindowResizer.dll').read_bytes()).hexdigest() == original_hash
+    assert 'Enabled=1' in (game/'modules/WindowResizer/WindowResizer.ini').read_text()
+    assert (game/'SWRSToys.ini').read_text().splitlines()[1:3] == [
+        'WindowResizer=modules/WindowResizer/WindowResizer.dll',
+        'SokuRLBridge=modules/SokuRLBridge/SokuRLBridge.dll',
+    ]
+    assert hashlib.sha256(original_resizer.read_bytes()).hexdigest() == original_hash
+    assert not (source/'SWRSToys.ini').exists()
+
+
+def test_private_match_rejects_changed_window_resizer(tmp_path, monkeypatch):
+    import match_patch_runtime as runtime
+
+    patch = tmp_path/'patch'
+    patch.mkdir()
+    (patch/'WindowResizer.dll').write_bytes(b'unexpected build')
+    monkeypatch.setattr(runtime, 'PATCH', patch)
+    with pytest.raises(ValueError, match='SHA-256 validation'):
+        runtime.window_resizer_binary(tmp_path)
