@@ -12,7 +12,7 @@ from soku_rl.rl.style_opponents import StyleActor
 PASSIVE_PROFILES = {
     'evasive_keepaway': 'Retreat, source-backed guard/graze, zero attack keys',
     'evasive_peck': 'Same defense with isolated rare B inputs, no follow-up',
-    'responsive_keepaway': 'Retreat and defend under pressure; probe idle opponents with ranged B or close A',
+    'responsive_keepaway': 'Retreat until hit; defend until hit or crushed; guard incoming shots and probe idle opponents',
 }
 SOURCES = {
     '01_marisa_main.ai':'10f53fa1d1c53fc731d4d4862117617d0162c15d6986442dc7f13bea8bad27ae',

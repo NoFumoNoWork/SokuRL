@@ -5,14 +5,13 @@ require("god_guard_fragment.lua")
 
 local pending = nil
 local failed_escapes = 0
-local guard_losses = 0
 local old_hp = 10000
-local last_guard_loss = -1000
 local next_probe = 0
 local force_escape = false
-local previous_action = -1
+local reaction_latched = false
 local crush_escape_until = -1
 local crush_escape_budget = 0
+local near_projectile
 
 local function corner()
     return (x < 180 and ex > x) or (x > 1100 and ex < x)
@@ -47,18 +46,35 @@ local function mode(name, reason)
         passive_mode = name
         passive_mode_switches = passive_mode_switches + 1
         passive_mode_reason = reason
-        failed_escapes, guard_losses = 0, 0
+        failed_escapes = 0
+        if name == "guard" then
+            crush_escape_budget = 0
+            crush_escape_until = -1
+        end
     end
 end
 
 local function feedback()
-    if (my_act == 143 or my_act == 145) and previous_action ~= my_act and my_hp > 4000 then
-        mode("escape", "guard_crush_recovery")
-        crush_escape_until = frame + 120
-        crush_escape_budget = 3
-        passive_crush_entries = passive_crush_entries + 1
+    local crushed = my_act == 143 or my_act == 145
+    local hit_reaction = my_act >= 50 and my_act <= 89
+    local reacting = crushed or hit_reaction
+    if reacting and not reaction_latched and (crushed or my_hp < old_hp) then
+        reaction_latched = true
+        if crushed then passive_crush_entries = passive_crush_entries + 1 end
+        if passive_mode == "escape" then
+            mode("guard", crushed and "escape_crushed" or "escape_hit")
+        else
+            passive_guard_failures = passive_guard_failures + 1
+            if my_hp > 4000 then
+                mode("escape", crushed and "guard_crush_recovery" or "guard_hit")
+                if crushed then
+                    crush_escape_until = frame + 120
+                    crush_escape_budget = 3
+                end
+            end
+        end
     end
-    previous_action = my_act
+    if not reacting then reaction_latched = false end
     if pending ~= nil and (frame - pending.at >= 28 or my_hp < pending.hp) then
         local room_gain = math.min(x, 1280-x) - pending.room
         local gap_gain = dis - pending.gap
@@ -70,24 +86,31 @@ local function feedback()
             passive_escape_failures = passive_escape_failures + 1
         end
         pending = nil
-        if failed_escapes >= 2 then mode("guard", "two_failed_escape_attempts") end
-    end
-    if passive_mode == "guard" and my_hp < old_hp and frame-last_guard_loss >= 24 then
-        guard_losses = guard_losses + 1
-        passive_guard_failures = passive_guard_failures + 1
-        last_guard_loss = frame
-        if guard_losses >= 2 then mode("escape", "repeated_guard_damage") end
     end
     old_hp = my_hp
 end
 
-local function emit(axis, button, frames, label, reason)
+local function hold_guard_key(reason)
+    if passive_source_guard() then
+        phase("source_guard", reason)
+        passive_source_guards = passive_source_guards + 1
+    else
+        key_on(y > 0 and back or passive_rest_low and d_back or back)
+        phase("patient_guard", reason)
+    end
+end
+
+local function emit(axis, button, frames, label, reason, interruptible)
     phase(label, reason)
     for i = 1, frames do
         feedback()
         key_reset()
-        if axis ~= nil then key_on(axis) end
-        if button ~= nil then key_on(button) end
+        if interruptible and weather ~= 13 and near_projectile() then
+            hold_guard_key("projectile_interrupts_escape")
+        else
+            if axis ~= nil then key_on(axis) end
+            if button ~= nil then key_on(button) end
+        end
         yield()
     end
     key_reset()
@@ -101,13 +124,7 @@ local function guarded(frames, reason)
     for i = 1, frames do
         feedback()
         key_reset()
-        if passive_source_guard() then
-            phase("source_guard", reason)
-            passive_source_guards = passive_source_guards + 1
-        else
-            key_on(y > 0 and back or passive_rest_low and d_back or back)
-            phase("patient_guard", reason)
-        end
+        hold_guard_key(reason)
         yield()
     end
     key_reset()
@@ -123,44 +140,17 @@ local function attempt(axis, button, label)
         pending = {at=frame, hp=my_hp, room=math.min(x,1280-x), gap=dis}
         passive_escape_attempts = passive_escape_attempts + 1
     end
-    emit(axis, button, 5, label, "bounded_escape_attempt")
+    emit(axis, button, 5, label, "bounded_escape_attempt", true)
     -- Explicit release edge; do not keep re-requesting D without releasing it.
     guarded(2, "release_movement_edge")
 end
 
-local function near_projectile()
+near_projectile = function()
     if enemy_obj_n == 0 then return false end
     -- Original source prediction includes object identity, hitboxes, velocity,
     -- acceleration and own motion. This is its policy estimate, not a hit oracle.
     if enemy_char == 5 then return obj_coming_in(200) end
     return obj_range_in(50,10)
-end
-
-local function graze()
-    passive_graze_requests = passive_graze_requests + 1
-    phase("source_graze", "original_object_threat_predictor")
-    if y == 0 then
-        if corner() or dis < 500 then
-            attempt(corner() and ACT_UP or u_back, ACT_D, "graze_highjump")
-        else
-            -- Original far-distance graze, bounded before returning to retreat.
-            emit(front, ACT_D, 4, "source_graze", "far_projectile_crossing")
-            guarded(2, "graze_release")
-        end
-    elseif my_airEX >= 1 then
-        -- Original Marisa landing/graze height bands (01_marisa_main.ai1609-1622).
-        if y > 120 then
-            emit(ACT_DOWN, ACT_D, 5, "graze_land", "original_marisa_height_band")
-        elseif y > 84.9 then
-            emit(d_back, ACT_D, 5, "graze_land", "original_marisa_diagonal_height_band")
-        else
-            phase("graze_airdash", "original_lvr44")
-            lvr44()
-        end
-        guarded(2, "graze_release")
-    else
-        guarded(4, "air_resource_exhausted")
-    end
 end
 
 local function probe_cooldown()
@@ -214,7 +204,9 @@ function passive_run(name)
         elseif weather == 17 and y > 180 and my_airEX >= 1 and my_rei >= 400 then
             emit(d_back,ACT_D,5,"weather_land","scorching_sun")
             guarded(2,"landing_release")
-        elseif crush_escape_budget > 0 and frame <= crush_escape_until
+        elseif weather ~= 13 and near_projectile() then
+            guarded(2,"incoming_projectile_during_escape")
+        elseif passive_mode == "escape" and crush_escape_budget > 0 and frame <= crush_escape_until
                and my_hp > 4000 and pending == nil and mobile()
                and (enemy_act < 300 or dis >= 240) and not near_projectile() then
             crush_escape_budget = crush_escape_budget - 1
@@ -226,29 +218,15 @@ function passive_run(name)
             attempt(y == 0 and jump_escape_axis() or board_escape_axis(),
                     my_rei >= 400 and ACT_D or nil,"guard_failure_escape")
         elseif passive_mode == "guard" then
-            if name == "responsive_keepaway" and my_hp > 4000 and mobile()
-               and enemy_act < 300 and enemy_obj_n == 0 and dis > 240
-               and frame-style_phase_at >= 120 then
-                mode("escape", "quiet_window_after_guard")
-                force_escape = false
-                passive_quiet_resets = passive_quiet_resets + 1
-                guarded(2, "guard_release_before_movement")
-            elseif my_rei < 400 and enemy_act >= 300 and mobile() then
-                mode("escape","guard_resource_pressure")
-                attempt(jump_escape_axis(),ACT_D,"resource_escape")
-            else
-                guarded(4,"retain_successful_defense")
-            end
+            guarded(4,"retain_successful_defense")
         elseif not mobile() then
             guarded(4,"wait_for_mobility_window")
         elseif dis < 240 and dis_y < 180 and enemy_act >= 300 and weather ~= 13 then
             guarded(4,"source_melee_defense_before_movement")
-        elseif near_projectile() and my_rei >= 400 then
-            graze()
         elseif corner() and dis < 500 then
             if pending ~= nil then
                 if y > ey+150 and my_airEX >= 1 and my_rei >= 500 then
-                    emit(front,ACT_D,4,"corner_cross","vertical_separation_then_cross")
+                    emit(front,ACT_D,4,"corner_cross","vertical_separation_then_cross",true)
                     guarded(2,"cross_release")
                 else
                     guarded(4,"wait_for_escape_feedback")
@@ -271,16 +249,16 @@ function passive_run(name)
             probe_attack(ACT_A, "idle_close_melee")
         elseif y > 0 then
             if dis < 420 and my_airEX >= 1 and my_rei >= 600 then
-                emit(y > 270 and d_back or board_escape_axis(),ACT_D,5,"air_retreat","distance_and_air_resource")
+                emit(y > 270 and d_back or board_escape_axis(),ACT_D,5,"air_retreat","distance_and_air_resource",true)
                 guarded(2,"flight_release")
             else
-                emit(board_escape_axis(),nil,5,"air_guard_land","conserve_air_resources")
+                emit(board_escape_axis(),nil,5,"air_guard_land","conserve_air_resources",true)
             end
         elseif dis < 360 and my_rei >= 600 then
-            emit(jump_escape_axis(),ACT_D,4,"retreat_highjump","leave_pursuer_without_attacking")
+            emit(jump_escape_axis(),ACT_D,4,"retreat_highjump","leave_pursuer_without_attacking",true)
             guarded(2,"jump_release")
         else
-            emit(board_escape_axis(),nil,6,"retreat_walk","increase_distance_or_leave_near_wall")
+            emit(board_escape_axis(),nil,6,"retreat_walk","increase_distance_or_leave_near_wall",true)
         end
     end
 end
