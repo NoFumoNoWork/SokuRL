@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 GOALS = (1000, 3000, 6000, 10000)
@@ -49,13 +50,26 @@ def record_god_retention(manifest, checkpoint, result):
                                                      wins=result['wins'], total=30))
 
 
+def await_cleanup_receipt(folder, timeout_seconds=60):
+    """The independent private-runtime cleaner can finish after the child exits."""
+    path = folder / 'game' / 'private-archive-cleanup.json'
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            return read(path)
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'{folder.name}: private archive cleanup receipt missing or incomplete') from exc
+            time.sleep(.25)
+
+
 def verify_run(folder, *, role, matches, frozen, source, goal=None):
     report = read(folder / 'report.json')
     if report['status'] != 'COMPLETE' or len(report['games']) != matches:
         raise RuntimeError(f'{folder.name}: child did not complete exactly {matches} BO3')
     if not report.get('native_closed') or not report.get('bridge_verified'):
         raise RuntimeError(f'{folder.name}: native process/Bridge recovery unverified')
-    cleanup = read(folder / 'game' / 'private-archive-cleanup.json')
+    cleanup = await_cleanup_receipt(folder)
     if (cleanup['status'] != 'REMOVED_PRIVATE_ARCHIVES' or len(cleanup['removed']) != 6
             or cleanup['source_game_modified']):
         raise RuntimeError(f'{folder.name}: private game archive recovery differs')
