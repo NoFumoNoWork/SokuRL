@@ -6,7 +6,7 @@ import pytest
 
 from soku_rl.env.hisouten_env import EpisodeConfig
 from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
-from soku_rl.rl.bo3_training_env import BO3World
+from soku_rl.rl.bo3_training_env import BO3World, bo3_seeds
 from train_bo3_cards import DEFAULT_ENV
 from train_target_card_bo3 import phase_quotas, validate_curriculum, world_seed_overrides
 
@@ -36,3 +36,26 @@ def test_world_constructs_six_independent_lane_books():
     world = BO3World(None, episode, interface, {}, 7, [1] * 6, lanes=lanes)
     assert len(world.episodes) == len(world.transforms) == len(world.counts) == 6
     assert world.lanes == lanes
+
+
+def test_six_lanes_pair_both_world_and_opponent_rng_by_ordinal():
+    for ordinal in range(5):
+        for phase in (0, 2):
+            paired = [bo3_seeds(2026112310, lane, ordinal, phase, paired=True)
+                      for lane in range(6)]
+            assert paired[0] == paired[1]
+            assert paired[2] == paired[3]
+            assert paired[4] == paired[5]
+            assert len({paired[0], paired[2], paired[4]}) == 3
+    assert bo3_seeds(7, 0, 0) != bo3_seeds(7, 1, 0)
+
+
+def test_pairing_requires_adjacent_opposite_seats():
+    cfg = OmegaConf.to_container(OmegaConf.load(DEFAULT_ENV), resolve=True)
+    episode = replace(EpisodeConfig.from_dict(cfg['episode']), combat_reward=None)
+    interface = LearningInterface(episode, replace(LearningConfig(**cfg['wrappers']),
+                                                  health_potential_scale=0.))
+    lanes = (('MarisaGod', 0),) * 6
+    with pytest.raises(ValueError, match='adjacent two-seat'):
+        BO3World(None, episode, interface, {}, 7, [1] * 6,
+                 lanes=lanes, paired_seeds=True)

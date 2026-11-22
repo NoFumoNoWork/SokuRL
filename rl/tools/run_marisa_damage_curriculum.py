@@ -64,6 +64,15 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None):
     lanes = Counter(row['lane_id'] for row in report['games'])
     if lanes != Counter({i: matches // 6 for i in range(6)}):
         raise RuntimeError(f'{folder.name}: six-lane completion differs')
+    if report['inputs'].get('paired_seeds') is not True:
+        raise RuntimeError(f'{folder.name}: paired-seed contract missing')
+    seeds = {(row['lane_id'], row['context']['match_ordinal']):
+             (row['context']['world_seed'], row['context']['opponent_seed'])
+             for row in report['games']}
+    for ordinal in range(matches // 6):
+        for left in (0, 2, 4):
+            if seeds[left, ordinal] != seeds[left+1, ordinal]:
+                raise RuntimeError(f'{folder.name}: seat pair seeds differ')
     for row in report['games']:
         if (row['role'] != role or row['learner_seat'] != row['lane_id'] % 2
                 or not any(n == 2 for n in row['scores'])

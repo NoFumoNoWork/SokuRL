@@ -352,6 +352,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         opponents = {role: opponent}
         world = BO3World(batch, episode, interface, opponents, args.seed, quotas, lanes=lanes, phase=phase,
                          defer_animation_history=True, matchups=matchups,
+                         paired_seeds=lane_count == 6,
                          world_seed_overrides={(lane, ordinal): seed for idx, lane, ordinal, seed
                                                in report.get("world_seed_overrides", ()) if idx == phase})
         world.damage_goal_hp = damage_goal
@@ -549,6 +550,7 @@ def run(args):
         raise ValueError("Every phase must divide equally across active lanes")
     if getattr(args, "passive_god_two_cycle", False) or lane_count != 4 or damage_goal is not None:
         hashes.update(lane_count=lane_count, round_limit=args.round_limit,
+                      paired_seeds=lane_count == 6,
                       passive_profile=args.passive_profile,
                       phase_plan=[list(phase) for phase in phases],
                       pause_between_stages=getattr(args, 'pause_between_stages', False),

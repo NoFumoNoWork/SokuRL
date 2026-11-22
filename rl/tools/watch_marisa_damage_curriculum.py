@@ -47,10 +47,22 @@ def active_state(output, manifest):
     quota = report.get('quota', 0) // 6
     counts = Counter(row['lane_id'] for row in games)
     expected = sum(counts[lane] < quota for lane in range(6)) if quota else 6
+    by_lane = {(row['lane_id'], row['context']['match_ordinal']): row for row in games}
+    identity_errors = []
+    if report.get('inputs', {}).get('paired_seeds') is not True:
+        identity_errors.append('paired-seed contract absent')
+    for row in games:
+        lane = row['lane_id']
+        if row['learner_seat'] != lane % 2 or counts[lane] > quota:
+            identity_errors.append(f'lane {lane} seat/quota mismatch')
+        partner = by_lane.get((lane ^ 1, row['context']['match_ordinal']))
+        if partner and (row['context']['world_seed'], row['context']['opponent_seed']) != (
+                partner['context']['world_seed'], partner['context']['opponent_seed']):
+            identity_errors.append(f'lane pair {lane // 2} seed mismatch')
     return dict(name=name, status=report.get('status'), games=len(games),
                 wins=sum(row['scores'][row['learner_seat']] == 2 for row in games),
                 expected=expected, processes=game_processes(folder),
-                cycles=len(report.get('cycles', [])))
+                cycles=len(report.get('cycles', [])), identity_errors=sorted(set(identity_errors)))
 
 
 def queue(root, cli, thread, event_id, detail):
@@ -112,6 +124,10 @@ def main():
             manifest = read(args.output / 'manifest.json')
             current = active_state(args.output, manifest) if manifest else None
             if current and current['status'] == 'RUNNING':
+                if current['identity_errors']:
+                    queue(args.root, args.codex_exe, thread,
+                          f'identity-{current["name"]}',
+                          f'当前子运行身份异常：{", ".join(current["identity_errors"])}；立刻核账。')
                 if current['name'] != last_job:
                     last_job, last_cycles = current['name'], None
                     last_progress, gap_since, anomaly_sent = time.time(), None, False

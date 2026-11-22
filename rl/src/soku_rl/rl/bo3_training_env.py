@@ -22,6 +22,15 @@ LANES = (("MarisaGod", 0), ("MarisaGod", 1),
          ("MarisaPassive", 0), ("MarisaPassive", 1))
 
 
+def bo3_seeds(master, slot, ordinal, phase=0, *, paired=False):
+    """Same world and opponent RNG for adjacent seats of a six-lane pair."""
+    entropy = [master, slot // 2 if paired else slot, ordinal]
+    if phase:
+        entropy.append(phase)
+    world, actor = np.random.SeedSequence(entropy).generate_state(2)
+    return int(world % 0xFFFFFFFF), int(actor % 0xFFFFFFFF)
+
+
 def match_inventory(players):
     """Existing public frame-zero inventory, absolute seat order."""
     if len(players) != 2:
@@ -173,7 +182,7 @@ class BO3World:
     """Fixed slot identities and live games survive VecEnv lane retirement."""
     def __init__(self, batch, episode_config, interface, opponents, seed, quota,
                  *, on_frame=None, lanes=LANES, phase=0, game_offset=0, defer_animation_history=False,
-                 matchups=None, world_seed_overrides=None):
+                 matchups=None, world_seed_overrides=None, paired_seeds=False):
         lane_count = len(lanes)
         quotas = [quota]*lane_count if type(quota) is int else list(quota)
         if lane_count not in (4, 6) or len(quotas) != lane_count or any(
@@ -182,6 +191,10 @@ class BO3World:
         if any(role not in ('MarisaGod', 'MarisaPassive', 'YoumuGod', 'CirnoGod')
                                   or seat not in (0,1) for role,seat in lanes):
             raise ValueError('Known role/seat bindings required')
+        if paired_seeds and (lane_count != 6 or any(
+                lanes[i][0] != lanes[i+1][0] or (lanes[i][1], lanes[i+1][1]) != (0, 1)
+                for i in (0, 2, 4))):
+            raise ValueError('Paired seeds require three adjacent two-seat role pairs')
         if episode_config.combat_reward is not None or interface.config.health_potential_scale:
             raise ValueError('BO3 accounting owns HP/result reward; duplicate shaping forbidden')
         self.batch, self.interface, self.seed, self.quota = batch, interface, seed, quota
@@ -193,6 +206,7 @@ class BO3World:
         self.opponents = opponents
         self.matchups = matchups
         self.world_seed_overrides = world_seed_overrides or {}
+        self.paired_seeds = paired_seeds
         self.on_frame = on_frame
         self.actors, self.observations, self.infos, self.context = {}, {}, {}, {}
         self.counts = [0]*lane_count
@@ -206,11 +220,8 @@ class BO3World:
         for slot in slots:
             if self.counts[slot] >= self.quotas[slot]:
                 raise RuntimeError('Refusing reset beyond completed match quota')
-            entropy = [self.seed, slot, self.counts[slot]]
-            if self.phase:
-                entropy.append(self.phase)
-            world_seed, actor_seed = np.random.SeedSequence(entropy).generate_state(2)
-            world_seed, actor_seed = int(world_seed % 0xFFFFFFFF), int(actor_seed % 0xFFFFFFFF)
+            world_seed, actor_seed = bo3_seeds(self.seed, slot, self.counts[slot],
+                                               self.phase, paired=self.paired_seeds)
             original_world_seed = world_seed
             world_seed = self.world_seed_overrides.get((slot, self.counts[slot]), world_seed)
             role, seat = self.lanes[slot]
