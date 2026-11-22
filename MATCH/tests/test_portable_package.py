@@ -108,6 +108,8 @@ def test_app_keeps_god_json_game_runtime_and_empty_models(tmp_path, monkeypatch)
     root, target = tmp_path/'repo', tmp_path/'MATCH'
     required = [*pack.APP_JSON,'rl/config/game_control.yaml','rl/run.py',
         'rl/tools/game_runtime/__init__.py','rl/tools/game_runtime/identity.py',
+        'rl/tools/human_passive_worker.py','rl/config/opponents/passive/responsive_keepaway.ai',
+        'rl/config/opponents/passive/responsive_common.lua',
         'platform/src/example.py','platform/tools/example.py','MATCH/launch.py',
         'MATCH/model_catalog.json',
         'MATCH/start_match.cmd','MATCH/patch/d3d9.dll','MATCH/patch/SokuRLBridge.dll',
@@ -126,6 +128,8 @@ def test_app_keeps_god_json_game_runtime_and_empty_models(tmp_path, monkeypatch)
     for name in pack.APP_JSON:
         assert (target/'runtime/app'/name).read_bytes() == b'fixture'
     assert (target/'runtime/app/rl/tools/game_runtime/identity.py').is_file()
+    assert (target/'runtime/app/rl/tools/human_passive_worker.py').is_file()
+    assert (target/'runtime/app/rl/config/opponents/passive/responsive_common.lua').is_file()
     assert (target/'model_catalog.json').read_bytes() == b'fixture'
     assert not (target/'runtime/app/rl/tools/private.json').exists()
     assert not (target/'runtime/app/rl/src/private.json').exists()

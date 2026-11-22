@@ -12,19 +12,20 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from match_panel_config import CONFIG, GOD_AI, MODELS, PACKAGE, Settings, application_root, model_catalog, policy_choices, read_config, write_config
+from match_panel_config import CONFIG, GOD_AI, RESPONSIVE_PASSIVE, RULE_AI, MODELS, PACKAGE, Settings, application_root, model_catalog, policy_choices, read_config, write_config
 from match_patch_runtime import TH123_SHA256, check_game, check_patch, install_patch, make_session, release_archives
 
 
 APP_ROOT = application_root()
 GOD_WORKER = APP_ROOT/'rl/tools/human_god_worker.py'
+PASSIVE_WORKER = APP_ROOT/'rl/tools/human_passive_worker.py'
 WORKERS = {'factual63': 'rl/tools/human_policy_worker.py',
            'target_card': 'rl/tools/human_target_card_worker.py'}
 
 
 def worker_for(name):
     kind = model_catalog()[name]['worker']
-    return GOD_WORKER if kind == 'god' else APP_ROOT/WORKERS[kind]
+    return GOD_WORKER if kind == 'god' else PASSIVE_WORKER if kind == 'passive' else APP_ROOT/WORKERS[kind]
 
 
 def check_card_mode(settings):
@@ -50,21 +51,29 @@ def preflight(settings, config, *, verify_rule=True):
     executable = check_game(settings.executable, config.parent)
     choices, _ = policy_choices()
     if settings.model not in choices:
-        raise ValueError('Select God AI or a checkpoint ZIP with its matching environment in MATCH/models.')
+        raise ValueError('Select a Lua opponent or a checkpoint ZIP with its matching environment in MATCH/models.')
     check_card_mode(settings)
+    if settings.model in RULE_AI and settings.sample:
+        raise ValueError('Lua opponents use their own seeded decisions; disable model action sampling.')
     check_patch()
     for relative in ('platform/tools/human_vs_policy.py', 'rl/run.py'):
         if not (APP_ROOT/relative).is_file():
             raise ValueError('MATCH runtime is incomplete: ' + relative)
     if not worker_for(settings.model).is_file():
         raise ValueError('MATCH runtime is incomplete: ' + str(worker_for(settings.model)))
-    if settings.model == GOD_AI and verify_rule:
-        result = subprocess.run([str(python_console()), '-B', '-X', 'utf8', str(GOD_WORKER), '--check'],
+    if settings.model in RULE_AI and verify_rule:
+        result = subprocess.run([str(python_console()), '-B', '-X', 'utf8', str(worker_for(settings.model)), '--check'],
                                 cwd=APP_ROOT, capture_output=True, text=True, encoding='utf-8',
                                 errors='replace', creationflags=subprocess.CREATE_NO_WINDOW, timeout=60,
                                 env=runtime_environment())
-        if result.returncode:
-            raise ValueError(f'God AI could not load: {result.stderr.strip()}')
+        try:
+            identity = json.loads(result.stdout)
+        except ValueError:
+            identity = {}
+        expected = 'god_ai' if settings.model == GOD_AI else 'responsive_keepaway'
+        if (result.returncode or identity.get('policy') != expected
+                or identity.get('decision_frames') != 1 or not identity.get('policy_sha256')):
+            raise ValueError(f'{settings.model} could not load: {result.stderr.strip()}')
     elif verify_rule:
         model = choices[settings.model]
         with tempfile.TemporaryDirectory(prefix='sokurl-model-check-') as output:
@@ -94,7 +103,7 @@ def run_game(settings, config, report, max_frames=0):
                '--ai-seat', str(int(settings.seat == 'P2')),
                '--cards-disabled' if settings.disable_cards else '--no-cards-disabled']
     if model is None:
-        command += ['--rule-policy-worker', str(GOD_WORKER)]
+        command += ['--rule-policy-worker', str(worker_for(settings.model))]
     else:
         command += ['--checkpoint', str(model.checkpoint), '--environment', str(model.environment),
                     '--policy-worker', str(worker_for(settings.model))]
@@ -199,7 +208,7 @@ def panel(config):
         update_selection()
         for issue in issues:
             log_line(issue, True)
-        log_line(f'Found {len(found)-1} model bundle(s) in {MODELS}. God AI is a built-in option.')
+        log_line(f'Found {sum(value is not None for value in found.values())} model bundle(s) in {MODELS}. Lua opponents are built-in options.')
 
     def open_models():
         MODELS.mkdir(exist_ok=True)
@@ -215,7 +224,10 @@ def panel(config):
     sampling.grid(row=2, column=1, sticky='w')
 
     def update_selection(event=None):
-        sampling.state(['disabled'] if model.get() == GOD_AI else ['!disabled'])
+        sampling.state(['disabled'] if model.get() in RULE_AI else ['!disabled'])
+        if model.get() in RULE_AI:
+            sample.set(False)
+        window.title(f'SokuRL MATCH Launcher — {model.get()}')
         entry = model_catalog().get(model.get())
         if entry:
             modes = entry['card_modes']

@@ -6,6 +6,11 @@
       "card_modes": [0, 1],
       "worker": "god"
     },
+    "Responsive Passive (Marisa)": {
+      "description": "谨慎退避的魔理沙试验对手：安全时远距试射、近距抢体术，低血量更偏重防守；实战强度尚未合格。",
+      "card_modes": [0, 1],
+      "worker": "passive"
+    },
     "PPO5000_261110": {
       "description": "早期 63 动作循环策略；按原评测设置禁用符卡。",
       "card_modes": [0],

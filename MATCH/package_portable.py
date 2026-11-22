@@ -394,7 +394,7 @@ def build(args):
     own_licenses = copy_app(ROOT, package)
     crt = copy_x86_crt(args.x86_crt, package)
     catalog = model_catalog(ROOT/'MATCH/model_catalog.json')
-    if args.model_name not in catalog or catalog[args.model_name]['worker'] == 'god':
+    if args.model_name not in catalog or catalog[args.model_name]['worker'] in ('god', 'passive'):
         raise ValueError('Portable model must be listed in model_catalog.json')
     disabled = catalog[args.model_name]['card_modes'] == [0]
     config = ('[game]\nexecutable = ""\nsession_directory = "%LOCALAPPDATA%/SokuRL/MATCH/sessions"\n'

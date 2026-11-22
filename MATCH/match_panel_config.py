@@ -12,6 +12,8 @@ MODELS = PACKAGE / 'models'
 PATCH = PACKAGE / 'patch'
 CATALOG = PACKAGE / 'model_catalog.json'
 GOD_AI = 'God AI (Marisa)'
+RESPONSIVE_PASSIVE = 'Responsive Passive (Marisa)'
+RULE_AI = (GOD_AI, RESPONSIVE_PASSIVE)
 
 
 def model_catalog(path=CATALOG):
@@ -25,10 +27,12 @@ def model_catalog(path=CATALOG):
                 or not isinstance(entry['card_modes'], list) or not entry['card_modes']
                 or any(type(mode) is not int or mode not in (0, 1) for mode in entry['card_modes'])
                 or len(set(entry['card_modes'])) != len(entry['card_modes'])
-                or entry['worker'] not in ('god', 'factual63', 'target_card')):
+                or entry['worker'] not in ('god', 'passive', 'factual63', 'target_card')):
             raise ValueError(f'Invalid MATCH model catalog entry: {name}')
     if data['models'].get(GOD_AI, {}).get('worker') != 'god':
         raise ValueError('God AI must use the built-in worker')
+    if data['models'].get(RESPONSIVE_PASSIVE, {}).get('worker') != 'passive':
+        raise ValueError('Responsive passive AI must use its rule worker')
     return data['models']
 
 
@@ -81,7 +85,7 @@ def write_config(path, settings):
         f'session_directory = {json.dumps(settings.session_directory, ensure_ascii=False)}\n'
         f'disable_cards = {str(settings.disable_cards).lower()}\n\n'
         '# Place each model ZIP and its environment.yaml under MATCH/models/<name>/.\n'
-        f'# Use name = "{GOD_AI}" for the built-in Lua opponent.\n'
+        f'# Use name = "{GOD_AI}" or "{RESPONSIVE_PASSIVE}" for a Lua opponent.\n'
         '# The AI seat must select Marisa in VS PLAYER.\n'
         '[model]\n'
         f'name = {json.dumps(settings.model, ensure_ascii=False)}\n'
@@ -103,14 +107,15 @@ class Model:
 def policy_choices(root=MODELS):
     models, issues = discover_models(root)
     catalog = model_catalog()
-    if GOD_AI in models:
-        del models[GOD_AI]
-        issues.append(f'{GOD_AI}: this name is reserved. Rename the model bundle.')
+    for name in RULE_AI:
+        if name in models:
+            del models[name]
+            issues.append(f'{name}: this name is reserved. Rename the model bundle.')
     for name in tuple(models):
-        if name not in catalog or catalog[name]['worker'] == 'god':
+        if name not in catalog or catalog[name]['worker'] in ('god', 'passive'):
             del models[name]
             issues.append(f'{name}: no usable entry in model_catalog.json.')
-    return {**models, GOD_AI: None}, issues
+    return {**models, **dict.fromkeys(RULE_AI)}, issues
 
 
 def discover_models(root=MODELS):

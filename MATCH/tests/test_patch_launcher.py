@@ -5,7 +5,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from match_panel_config import GOD_AI, Settings, discover_models, model_catalog, policy_choices, read_config, write_config
+from match_panel_config import GOD_AI, RESPONSIVE_PASSIVE, Settings, discover_models, model_catalog, policy_choices, read_config, write_config
 from match_patch_runtime import ARCHIVES, check_game
 
 
@@ -57,11 +57,12 @@ def test_rejects_wrong_hash_and_missing_game_data(tmp_path, monkeypatch):
 
 
 def test_god_ai_is_selectable_without_a_checkpoint(tmp_path):
-    assert policy_choices(tmp_path / 'missing') == ({GOD_AI: None}, [])
+    rules = {GOD_AI: None, RESPONSIVE_PASSIVE: None}
+    assert policy_choices(tmp_path / 'missing') == (rules, [])
     (tmp_path / f'{GOD_AI}.zip').touch()
     (tmp_path / f'{GOD_AI}.yaml').touch()
     choices, issues = policy_choices(tmp_path)
-    assert choices == {GOD_AI: None}
+    assert choices == rules
     assert len(issues) == 1 and 'reserved' in issues[0]
 
 
@@ -69,12 +70,15 @@ def test_catalog_card_permissions_and_worker_selection():
     from launch import check_card_mode, worker_for
     catalog = model_catalog()
     assert catalog[GOD_AI]['card_modes'] == [0, 1]
+    assert catalog[RESPONSIVE_PASSIVE]['card_modes'] == [0, 1]
     assert catalog['PPO5000_261110']['card_modes'] == [0]
     assert catalog['aBC20800']['card_modes'] == [1]
     assert catalog['aPPO800']['card_modes'] == [1]
     assert worker_for('aPPO800').name == 'human_target_card_worker.py'
     assert worker_for('aBC20800').name == 'human_target_card_worker.py'
+    assert worker_for(RESPONSIVE_PASSIVE).name == 'human_passive_worker.py'
     for name, disable in ((GOD_AI, False), (GOD_AI, True),
+                          (RESPONSIVE_PASSIVE, False), (RESPONSIVE_PASSIVE, True),
                           ('PPO5000_261110', True), ('aBC20800', False), ('aPPO800', False)):
         check_card_mode(Settings(model=name, disable_cards=disable))
     for name, disable in (('PPO5000_261110', False), ('aBC20800', True), ('aPPO800', True)):
