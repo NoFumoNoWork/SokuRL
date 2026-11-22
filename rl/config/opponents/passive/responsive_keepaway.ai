@@ -1,0 +1,4 @@
+require("responsive_common.lua")
+function main()
+    passive_run("responsive_keepaway")
+end

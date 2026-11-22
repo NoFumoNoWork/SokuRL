@@ -42,6 +42,10 @@ def test_original_five_population_is_unchanged_and_source_helpers_are_exact():
         assert package.files[name]==(root/name).read_bytes()
     assert b'function passive_source_guard' in package.files['god_guard_fragment.lua']
     assert set(PASSIVE_PROFILES).isdisjoint(PROFILES)
+    assert package.fingerprint=='3da321511bed8d5e90d3f890526e3c8515d0d9aea6d297e264132f0f0775e7ec'
+    assert PassiveOpponent('evasive_keepaway').fingerprint=='9d56e830737268a62e71545bf55d4a12f3f0a3c7420badb103b763d685f82b35'
+    assert 'responsive_common.lua' not in package.files
+    assert 'responsive_common.lua' in passive_package(True).files
 
 
 @pytest.mark.parametrize('profile',PASSIVE_PROFILES)
@@ -62,8 +66,9 @@ def test_keepaway_never_attacks_in_long_idle_state():
     assert actor.report()['attack_presses']==0
 
 
-def test_fails_two_corner_escapes_then_stays_in_guard():
-    actor=PassiveOpponent('evasive_keepaway').spawn(2)
+@pytest.mark.parametrize('profile',['evasive_keepaway','responsive_keepaway'])
+def test_fails_two_corner_escapes_then_stays_in_guard(profile):
+    actor=PassiveOpponent(profile).spawn(2)
     for frame in range(500):
         key=inputs(actor,sample(frame,own_x=80,distance=160))
         if frame>100:assert not key[5]
@@ -72,8 +77,9 @@ def test_fails_two_corner_escapes_then_stays_in_guard():
     assert report['mode']=='guard' and report['mode_switches']==1
 
 
-def test_persistent_guard_damage_causes_a_different_escape_attempt():
-    actor=PassiveOpponent('evasive_keepaway').spawn(2)
+@pytest.mark.parametrize('profile',['evasive_keepaway','responsive_keepaway'])
+def test_persistent_guard_damage_causes_a_different_escape_attempt(profile):
+    actor=PassiveOpponent(profile).spawn(2)
     for frame in range(200):
         hp=10000 if frame<100 else 9500 if frame<150 else 9000
         inputs(actor,sample(frame,own_x=80,distance=160,hp=hp))
@@ -89,8 +95,9 @@ def test_original_low_high_guard_clauses_control_keys(flag,vertical):
     assert key[0]<0 and key[1]==vertical and not any(key[2:5])
 
 
-def test_projectile_predictor_selects_graze_without_attack():
-    actor=PassiveOpponent('evasive_keepaway').spawn(8)
+@pytest.mark.parametrize('profile',['evasive_keepaway','responsive_keepaway'])
+def test_projectile_predictor_selects_graze_without_attack(profile):
+    actor=PassiveOpponent(profile).spawn(8)
     for frame in range(64):
         key=inputs(actor,sample(frame,distance=600,projectile=frame>=10))
         assert not any(key[2:5])
@@ -98,8 +105,9 @@ def test_projectile_predictor_selects_graze_without_attack():
     assert actor.report()['d_key_frames']>0
 
 
-def test_close_melee_defense_precedes_projectile_graze():
-    actor=PassiveOpponent('evasive_keepaway').spawn(8)
+@pytest.mark.parametrize('profile',['evasive_keepaway','responsive_keepaway'])
+def test_close_melee_defense_precedes_projectile_graze(profile):
+    actor=PassiveOpponent(profile).spawn(8)
     for frame in range(24):
         key=inputs(actor,sample(frame,distance=100,enemy_action=303,flags=32768,projectile=True))
         assert not key[5]
@@ -113,6 +121,50 @@ def test_sparse_peck_is_rare_and_never_has_followup_attack():
     report=actor.report()
     assert 1<=report['attack_presses']<=4
     assert report['attack_key_frames']<=8
+
+
+def test_responsive_profile_probes_idle_far_and_close_without_overriding_threats():
+    far=PassiveOpponent('responsive_keepaway').spawn(12)
+    close=PassiveOpponent('responsive_keepaway').spawn(12)
+    threatened=PassiveOpponent('responsive_keepaway').spawn(12)
+    for frame in range(600):
+        inputs(far,sample(frame,distance=600))
+        inputs(close,sample(frame,distance=120))
+        inputs(threatened,sample(frame,distance=120,enemy_action=303,flags=32768))
+    assert far.report()['shot_attempts']>0 and far.report()['melee_attempts']==0
+    assert close.report()['melee_attempts']>0 and close.report()['shot_attempts']==0
+    assert threatened.report()['shot_attempts']==threatened.report()['melee_attempts']==0
+    assert threatened.report()['source_guards']>0
+
+
+def test_responsive_profile_defers_shots_to_projectile_defense_and_low_hp_guard():
+    no_projectile=PassiveOpponent('responsive_keepaway').spawn(19)
+    projectile=PassiveOpponent('responsive_keepaway').spawn(19)
+    low_hp=PassiveOpponent('responsive_keepaway').spawn(19)
+    for frame in range(1600):
+        inputs(no_projectile,sample(frame,distance=600))
+        inputs(projectile,sample(frame,distance=600,projectile=True))
+        inputs(low_hp,sample(frame,distance=600,hp=1000))
+    assert no_projectile.report()['shot_attempts']>0
+    assert projectile.report()['shot_attempts']==0
+    assert projectile.report()['graze_requests']>0
+    assert low_hp.report()['shot_attempts']<no_projectile.report()['shot_attempts']
+    assert low_hp.report()['low_hp_guard_choices']>0
+
+
+def test_responsive_profile_can_leave_stale_guard_when_opponent_stays_quiet():
+    actor=PassiveOpponent('responsive_keepaway').spawn(2)
+    low_hp=PassiveOpponent('responsive_keepaway').spawn(2)
+    for frame in range(850):
+        if frame<140:
+            inputs(actor,sample(frame,own_x=80,distance=160))
+            inputs(low_hp,sample(frame,own_x=80,distance=160,hp=1000))
+        else:
+            inputs(actor,sample(frame,own_x=80,distance=600))
+            inputs(low_hp,sample(frame,own_x=80,distance=600,hp=1000))
+    assert actor.report()['quiet_resets']>0
+    assert actor.report()['shot_attempts']>0
+    assert low_hp.report()['mode']=='guard' and low_hp.report()['quiet_resets']==0
 
 
 def test_low_resource_airborne_falls_back_to_guard():

@@ -12,16 +12,19 @@ from soku_rl.rl.style_opponents import StyleActor
 PASSIVE_PROFILES = {
     'evasive_keepaway': 'Retreat, source-backed guard/graze, zero attack keys',
     'evasive_peck': 'Same defense with isolated rare B inputs, no follow-up',
+    'responsive_keepaway': 'Retreat and defend under pressure; probe idle opponents with ranged B or close A',
 }
 SOURCES = {
     '01_marisa_main.ai':'10f53fa1d1c53fc731d4d4862117617d0162c15d6986442dc7f13bea8bad27ae',
     'def_clc.lua':'732029a309f5b348ef04228f3f19f48c8dac4b47e2f4b5a6c7cbfd9b2ad3fc76',
     'function_command.txt':'e4f0ed14af9a3b49c78a02a2a1b65852590503336835f9c6d20afee18a87dd8b',
 }
+LEGACY_FILES = frozenset(('evasive_keepaway.ai','evasive_peck.ai','passive_common.lua'))
+RESPONSIVE_FILES = frozenset(('responsive_keepaway.ai','responsive_common.lua'))
 
 
-@lru_cache(maxsize=1)
-def passive_package():
+@lru_cache(maxsize=2)
+def passive_package(responsive=False):
     root = Path(__file__).resolve().parents[4]
     original = root/'third_party/th123_ai/package/th123ai/script'
     assets = {name:(original/name).read_bytes() for name in SOURCES}
@@ -30,7 +33,13 @@ def passive_package():
             raise ValueError('Reviewed defensive source identity changed: '+name)
     package = ScriptPackage(root/'rl/config/opponents/passive',
                             root/'third_party/th123_ai/source/th123_ai/api.ai')
-    # Keep old opponent packages untouched. Helpers are composed in memory only.
+    # Additional profiles cannot change the archived package identity.
+    selected = RESPONSIVE_FILES if responsive else LEGACY_FILES
+    package.files = {name:data for name,data in package.files.items() if name in selected}
+    if set(package.files) != selected:
+        raise ValueError('Passive package is missing selected profile files')
+    package.aliases = {alias:name for alias,name in package.aliases.items() if name in selected}
+    # Reviewed defensive helpers are composed in memory only.
     injected = {name:assets[name] for name in ('def_clc.lua','function_command.txt')}
     body = b'\n'.join(assets['01_marisa_main.ai'].splitlines()[1439:1515])
     if not body.startswith(b'\telseif dis<=500') or not body.rstrip().endswith(b'key_on(back);'):
@@ -57,7 +66,7 @@ class PassiveOpponent(OriginalGodPolicy):
     def __init__(self,profile):
         if profile not in PASSIVE_PROFILES: raise ValueError('Unknown passive profile: '+str(profile))
         self.profile = profile
-        super().__init__(passive_package(),profile+'.ai')
+        super().__init__(passive_package(profile=='responsive_keepaway'),profile+'.ai')
         self.name = 'passive:'+profile
 
     def spawn(self,seed):
@@ -68,7 +77,9 @@ class PassiveOpponent(OriginalGodPolicy):
             script=self.profile+'.ai',fingerprint=self.fingerprint,
             package_fingerprint=self.policy.package.fingerprint,
             sources=SOURCES,guard_source_lines=[1440,1515],decision_frames=1,
-            key_delay=0,data_delay=0,attack='disabled' if self.profile=='evasive_keepaway' else 'rare isolated B',
+            key_delay=0,data_delay=0,attack={'evasive_keepaway':'disabled',
+                'evasive_peck':'rare isolated B',
+                'responsive_keepaway':'HP-gated ranged B and close A probes'}[self.profile],
             role='opponent control only; no student training or BC labels')
 
 
@@ -107,4 +118,6 @@ class PassiveActor(StyleActor):
         for key in ('escape_attempts','escape_failures','escape_successes','guard_failures',
                     'mode_switches','source_guards','graze_requests'):
             result[key] = int(g[('passive_'+key).encode()])
+        for key in ('shot_attempts','melee_attempts','low_hp_guard_choices','quiet_resets'):
+            result[key] = int(g[('passive_'+key).encode()] or 0)
         return result
