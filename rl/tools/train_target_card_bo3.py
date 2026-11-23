@@ -37,7 +37,7 @@ from soku_rl.rl.factual_no_attention import NoAttentionPPO
 from soku_rl.rl.fast_rollout import fast_runtime
 from soku_rl.rl.frame_decisions import NativeDurationCallback
 from soku_rl.rl.passive_opponents import PassiveOpponent
-from soku_rl.rl.pressure_curriculum import HoldBackPolicy
+from soku_rl.rl.pressure_curriculum import HoldBackPolicy, CornerPunishPolicy
 from soku_rl.rl.corner_guard_audit import CornerGuardAudit
 from soku_rl.rl.source_stream import atomic_json
 from soku_rl.rl.target_card_ppo import (OBSERVATION_WIDTH, TargetCardPPO, TargetCardPolicy,
@@ -363,13 +363,16 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          allow_terminal_double_ko=True, damage_goal_hp=damage_goal, frame_hook=account,
                          opponent_start_hp=getattr(args, 'opponent_start_hp', 10000),
                          opponent_start_edge=getattr(args, 'opponent_start_edge', False),
-                         corner_opening_distance=getattr(args, 'corner_opening_distance', 0))
+                         corner_opening_distance=getattr(args, 'corner_opening_distance', 0),
+                         opponent_start_spirit_cap=getattr(args, 'opponent_start_spirit_cap', None),
+                         spirit_cap_recovery_loss=getattr(args, 'spirit_cap_recovery_loss', False))
     batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
     batch.configure_observation(slot_observation_config(episode))
     try:
         profile = getattr(args, 'passive_profile', 'evasive_keepaway')
-        opponent = (HoldBackPolicy(adaptive_guard=profile == 'corner_reactive_guard')
+        opponent = (CornerPunishPolicy() if profile == 'corner_punish_guard' else
+                    HoldBackPolicy(adaptive_guard=profile == 'corner_reactive_guard')
                     if profile in ('corner_hold_back', 'corner_reactive_guard')
                     else PassiveOpponent(profile)) if role == 'MarisaPassive' else OriginalGodPolicy(scripts, GOD_OPPONENTS[role][1])
         matchups = slot_matchups(episode, lanes) if role in ("YoumuGod", "CirnoGod") else None
@@ -572,7 +575,7 @@ def run(args):
     damage_goal = getattr(args, 'damage_goal_hp', None)
     if damage_goal is not None and (getattr(args, 'single_role', None) != 'MarisaPassive'
                                     or getattr(args, 'round_limit', None) != 7200
-                                    or getattr(args, 'passive_profile', None) not in ('responsive_keepaway', 'corner_hold_back', 'corner_reactive_guard')):
+                                    or getattr(args, 'passive_profile', None) not in ('responsive_keepaway', 'corner_hold_back', 'corner_reactive_guard', 'corner_punish_guard')):
         raise ValueError('Damage goal requires 7200F single-role supported passive')
     opponent_start_hp = getattr(args, 'opponent_start_hp', 10000)
     opponent_start_edge = getattr(args, 'opponent_start_edge', False)
@@ -582,7 +585,7 @@ def run(args):
                 or getattr(args, 'round_limit', None) != 7200
                 or damage_goal != 10000))):
         raise ValueError('Reduced opponent start HP requires full-KO MarisaPassive BO3')
-    edge_profile = args.passive_profile in ('corner_hold_back', 'corner_reactive_guard')
+    edge_profile = args.passive_profile in ('corner_hold_back', 'corner_reactive_guard', 'corner_punish_guard')
     frozen_responsive_corner = (args.passive_profile == 'responsive_keepaway'
                                 and getattr(args, 'frozen', False) and opponent_start_edge)
     if (opponent_start_edge != (edge_profile or frozen_responsive_corner)
@@ -592,6 +595,14 @@ def run(args):
     if (corner_opening_distance not in (0, 600)
             or (corner_opening_distance and not opponent_start_edge)):
         raise ValueError('Corner opening distance must be 600 with the 500 HP edge scene')
+    spirit_cap = getattr(args, 'opponent_start_spirit_cap', None)
+    cap_loss = getattr(args, 'spirit_cap_recovery_loss', False)
+    if (spirit_cap is not None or cap_loss) and not (
+            spirit_cap == 800 and cap_loss and opponent_start_edge and
+            args.passive_profile == 'corner_punish_guard' and
+            getattr(args, 'single_role', None) == 'MarisaPassive' and
+            damage_goal == 10000 and corner_opening_distance == 600):
+        raise ValueError('800-cap recovery course requires the 500-HP reactive corner setup')
     total_matches = sum(budget for _, budget in phases)
     if any(budget % lane_count for _, budget in phases):
         raise ValueError("Every phase must divide equally across active lanes")
@@ -607,6 +618,9 @@ def run(args):
     if opponent_start_edge:
         hashes['opponent_start_edge'] = True
         hashes['corner_opening_distance'] = corner_opening_distance
+    if spirit_cap is not None:
+        hashes['opponent_start_spirit_cap'] = spirit_cap
+        hashes['spirit_cap_recovery_loss'] = cap_loss
     initial = getattr(args, 'initial_checkpoint', None)
     artifact = getattr(args, 'oge_artifact', None)
     if initial:
@@ -739,6 +753,10 @@ def main():
                         help='Place the low-HP hold-back opponent at its board edge every native round')
     parser.add_argument('--corner-opening-distance', type=int, default=0,
                         help='Opt-in 600-unit learner-to-corner-opponent opening separation')
+    parser.add_argument('--opponent-start-spirit-cap', type=int, choices=(800,),
+                        help='Opt-in verified 800-cap opening for the corner opponent')
+    parser.add_argument('--spirit-cap-recovery-loss', action='store_true',
+                        help='Forfeit learner on confirmed return of opponent cap to 1000')
     parser.add_argument('--guard-audit', action='store_true',
                         help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--matches', type=int, default=200)
@@ -750,7 +768,8 @@ def main():
     parser.add_argument('--lane-count', type=int, choices=(4, 6), default=4)
     parser.add_argument('--round-limit', type=int, choices=(7200,))
     parser.add_argument('--passive-profile', choices=('evasive_keepaway', 'responsive_keepaway',
-                                                     'corner_hold_back', 'corner_reactive_guard'),
+                                                     'corner_hold_back', 'corner_reactive_guard',
+                                                     'corner_punish_guard'),
                         default='evasive_keepaway')
     parser.add_argument('--damage-goal-hp', type=int, choices=(1000, 3000, 6000, 10000),
                         help='Native opponent forfeit after this much real damage in a passive round')

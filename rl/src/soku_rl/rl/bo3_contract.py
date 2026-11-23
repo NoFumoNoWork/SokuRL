@@ -25,6 +25,7 @@ class BO3Config:
     wins_required: int = 2
     allow_terminal_double_ko: bool = False
     damage_goal_hp: int | None = None
+    spirit_cap_recovery_loss: bool = False
 
     def __post_init__(self):
         limit = self.round_limit_frames
@@ -37,6 +38,8 @@ class BO3Config:
         if self.damage_goal_hp is not None and (type(self.damage_goal_hp) is not int
                                                  or not 1 <= self.damage_goal_hp <= 10000):
             raise ValueError('Damage goal must be 1..10000 HP or None')
+        if type(self.spirit_cap_recovery_loss) is not bool:
+            raise ValueError('Spirit-cap recovery loss requires an explicit boolean')
 
 
 @dataclass(frozen=True)
@@ -100,22 +103,26 @@ class BO3Accounting:
         self.phase = 'interrupted'
         return BO3Step(self.phase, self.scores, ('match_interrupted',), reason=reason, truncated=True)
 
-    def observe(self, snapshot, *, synthetic_hp_zero=False, require_terminal=False):
+    def observe(self, snapshot, *, synthetic_hp_zero=False, require_terminal=False,
+                spirit_cap_recovered=False):
         if not isinstance(snapshot, MatchState):
             raise TypeError('Existing native MatchState required')
         if type(synthetic_hp_zero) is not bool:
             raise TypeError('Explicit boolean synthetic HP provenance required')
+        if type(spirit_cap_recovered) is not bool or (spirit_cap_recovered and
+                                                      not self.config.spirit_cap_recovery_loss):
+            raise ValueError('Unconfigured spirit-cap recovery signal')
         # Rejected observations cannot partially commit a score or damage.
         # Published receipts and the pending settlement are read-only during
         # observation. Only a newly completed round replaces the receipt list.
         proposed = copy(self)
-        result = proposed._observe(snapshot, synthetic_hp_zero)
+        result = proposed._observe(snapshot, synthetic_hp_zero, spirit_cap_recovered)
         if require_terminal and not result.terminated:
             raise ContinuityError('Native postmatch did not confirm the observed match result')
         self.__dict__.update(proposed.__dict__)
         return result
 
-    def _observe(self, state, synthetic):
+    def _observe(self, state, synthetic, spirit_cap_recovered):
         if self.phase == 'interrupted':
             raise ContinuityError('Interrupted match cannot be implicitly resumed')
         if any(n < 0 or n > 2 for n in state.scores):
@@ -153,9 +160,11 @@ class BO3Accounting:
         if deltas not in ((0,0), (1,0), (0,1)) and not terminal_double_ko:
             raise ContinuityError('Non-single native score change; no fabricated tie resolution')
         if synthetic:
-            if self.pending is None or self.pending['reason'] not in ('timeout', 'damage_goal'):
-                raise ContinuityError('Forced HP zero requires a pending timeout or damage goal')
-            loser = self.student_seat if self.pending['reason'] == 'timeout' else 1-self.student_seat
+            if self.pending is None or self.pending['reason'] not in (
+                    'timeout', 'damage_goal', 'spirit_cap_recovered'):
+                raise ContinuityError('Forced HP zero requires a pending curriculum forfeit')
+            loser = (self.student_seat if self.pending['reason'] in
+                     ('timeout', 'spirit_cap_recovered') else 1-self.student_seat)
             if state.hp[loser] > 0:
                 raise ContinuityError('Forced HP zero must affect the expected losing seat')
         events, request = [], False
@@ -183,6 +192,11 @@ class BO3Accounting:
                     self.pending = self._settlement(state, old.round, self.student_seat, 'damage_goal')
                     request = True
                     events.append('damage_goal_forfeit_requested')
+                elif spirit_cap_recovered:
+                    self.pending = self._settlement(state, old.round, 1-self.student_seat,
+                                                    'spirit_cap_recovered')
+                    request = True
+                    events.append('spirit_cap_recovery_forfeit_requested')
                 elif limit is not None and elapsed == limit:
                     self.pending = self._settlement(state, old.round, 1-self.student_seat, 'timeout')
                     request = True

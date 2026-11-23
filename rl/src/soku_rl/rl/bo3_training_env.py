@@ -61,11 +61,12 @@ def validate_new_match_inventory(players, cold):
 
 class BO3FrameAccounting:
     def __init__(self, seat, round_limit=7200, *, allow_terminal_double_ko=False,
-                 damage_goal_hp=None):
+                 damage_goal_hp=None, spirit_cap_recovery_loss=False):
         self.seat = seat
         self.adapter = NativeBO3Adapter(seat, BO3Config(round_limit_frames=round_limit,
                                                         allow_terminal_double_ko=allow_terminal_double_ko,
-                                                        damage_goal_hp=damage_goal_hp))
+                                                        damage_goal_hp=damage_goal_hp,
+                                                        spirit_cap_recovery_loss=spirit_cap_recovery_loss))
         self.results = BO3ResultReward(seat, RESULT_REWARD)
         self.net_hp = 0.
         self.total = 0.
@@ -74,11 +75,12 @@ class BO3FrameAccounting:
         self.round_net_hp = 0.
         self.round_rewards = []
 
-    def observe(self, status, raw, *, synthetic=False):
+    def observe(self, status, raw, *, synthetic=False, spirit_cap_recovered=False):
         book = self.adapter.accounting
         previous = book.last
         active = previous is not None and book.phase == 'battle' and book.pending is None
-        step = self.adapter.observe(status, raw, synthetic_hp_zero=synthetic)
+        step = self.adapter.observe(status, raw, synthetic_hp_zero=synthetic,
+                                    spirit_cap_recovered=spirit_cap_recovered)
         hp = (int(raw.p1.hp), int(raw.p2.hp))
         # Signed HP includes genuine healing. Exclude the intervention, native
         # refill and the whole settled-round interval, not just negative deltas.
@@ -107,7 +109,8 @@ class BO3FrameAccounting:
 
 def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, compact_observations=False,
                  allow_terminal_double_ko=False, damage_goal_hp=None, opponent_start_hp=10000,
-                 opponent_start_edge=False, corner_opening_distance=0):
+                 opponent_start_edge=False, corner_opening_distance=0,
+                 opponent_start_spirit_cap=None, spirit_cap_recovery_loss=False):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -120,6 +123,11 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
 
     if type(opponent_start_hp) is not int or not 1 <= opponent_start_hp <= 10000:
         raise ValueError('Opponent start HP must be an integer in 1..10000')
+    if opponent_start_spirit_cap not in (None, 800):
+        raise ValueError('This opt-in curriculum supports only the verified 800 spirit cap')
+    if type(spirit_cap_recovery_loss) is not bool or (spirit_cap_recovery_loss and
+                                                     opponent_start_spirit_cap != 800):
+        raise ValueError('Cap recovery loss requires the 800-cap opening')
     if type(opponent_start_edge) is not bool or (opponent_start_edge and opponent_start_hp == 10000):
         raise ValueError('Edge placement requires explicitly reduced opponent HP')
     if (type(corner_opening_distance) is not int
@@ -167,6 +175,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                         learner = patched.p1 if seat == 0 else patched.p2
                         learner_before_x = float(learner.x)
                         target.hp = opponent_start_hp
+                        if opponent_start_spirit_cap is not None:
+                            target.spirit = target.maxSpirit = opponent_start_spirit_cap
                         if opponent_start_edge:
                             target.x = 1240. if seat == 0 else 40.
                             target.y = target.speedX = target.speedY = 0.
@@ -184,7 +194,11 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                 or updated.segmentId != raw.segmentId or updated.roundId != raw.roundId
                                 or updated.stateHash != calculate_state_hash(updated)
                                 or (int(updated.p1.hp), int(updated.p2.hp))
-                                != ((10000, opponent_start_hp) if seat == 0 else (opponent_start_hp, 10000))):
+                                != ((10000, opponent_start_hp) if seat == 0 else (opponent_start_hp, 10000))
+                                or (opponent_start_spirit_cap is not None and
+                                    (int((updated.p2 if seat == 0 else updated.p1).spirit),
+                                     int((updated.p2 if seat == 0 else updated.p1).maxSpirit))
+                                    != (opponent_start_spirit_cap, opponent_start_spirit_cap))):
                             raise RuntimeError('Native opponent start-HP patch failed verification')
                         placed = updated.p2 if seat == 0 else updated.p1
                         placed_learner = updated.p1 if seat == 0 else updated.p2
@@ -209,7 +223,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                        learner_after_x=float(placed_learner.x),
                                        opening_placed_frame=int(raw.frameId) if place_learner else None,
                                        opening_placement_frames=[int(raw.frameId)] if place_learner else [],
-                                       opening_distance=corner_opening_distance)
+                                       opening_distance=corner_opening_distance,
+                                       start_spirit_cap=opponent_start_spirit_cap)
                         self.hp_patches.append(receipt)
                         self.hp_patch_receipts[slot] = receipt
                         raw = updated
@@ -250,6 +265,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                             target = patched.p2 if seat == 0 else patched.p1
                             learner = patched.p1 if seat == 0 else patched.p2
                             target.hp = opponent_start_hp
+                            if opponent_start_spirit_cap is not None:
+                                target.spirit = target.maxSpirit = opponent_start_spirit_cap
                             if opponent_start_edge:
                                 target.x = expected_x
                                 target.y = target.speedX = target.speedY = 0.
@@ -272,6 +289,9 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                     or updated.segmentId != raw.segmentId or updated.roundId != raw.roundId
                                     or updated.stateHash != calculate_state_hash(updated)
                                     or int(placed.hp) != opponent_start_hp
+                                    or (opponent_start_spirit_cap is not None and
+                                        (int(placed.spirit), int(placed.maxSpirit)) !=
+                                        (opponent_start_spirit_cap, opponent_start_spirit_cap))
                                     or (opponent_start_edge and
                                         (float(placed.x) != expected_x or float(placed.y) != 0.
                                          or int(placed.facing) != expected_facing))
@@ -295,6 +315,9 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                 (raw.p2 if seat == 0 else raw.p1).x)
                             receipt['confirmed_facing'] = int(
                                 (raw.p2 if seat == 0 else raw.p1).facing)
+                            if opponent_start_spirit_cap is not None:
+                                receipt['confirmed_spirit_cap'] = int(
+                                    (raw.p2 if seat == 0 else raw.p1).maxSpirit)
             result = super()._observe(slot, raw, dropped, snapshot_validated=snapshot_validated)
             if patched_at_start and opponent_start_edge:
                 # ApplySimpleState publishes a new native snapshot at this paused
@@ -319,9 +342,16 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
             if int(raw.frameId) == 0:
                 self.books[slot] = BO3FrameAccounting(lanes[slot][1], round_limit,
                                                        allow_terminal_double_ko=allow_terminal_double_ko,
-                                                       damage_goal_hp=damage_goal_hp)
+                                                       damage_goal_hp=damage_goal_hp,
+                                                       spirit_cap_recovery_loss=spirit_cap_recovery_loss)
             book = self.books[slot]
-            step, reward, parts = book.observe(status, raw)
+            receipt = self.hp_patch_receipts.get(slot)
+            recovered = bool(spirit_cap_recovery_loss and receipt is not None and
+                             int(raw.frameId) > receipt['frame']+120 and
+                             int((raw.p2 if lanes[slot][1] == 0 else raw.p1).maxSpirit) >= 1000)
+            step, reward, parts = book.observe(status, raw, spirit_cap_recovered=recovered)
+            if recovered and step.request_forfeit:
+                receipt['spirit_cap_recovered_frame'] = int(raw.frameId)
             if step.truncated:
                 raise RuntimeError('Native BO3 interrupted; no match loss may be inferred')
             # A dead fighter is not a terminal match. Only native two-win score
@@ -339,7 +369,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
             if step.request_forfeit:
                 client = self.clients[slot]
                 reason = book.adapter.accounting.pending['reason']
-                loser = book.seat if reason == 'timeout' else 1-book.seat
+                loser = book.seat if reason in ('timeout', 'spirit_cap_recovered') else 1-book.seat
                 ack = client.wait_for_ack(client.forfeit_round(loser), timeout=5.)
                 if ack.result_name != 'COMPLETE' or ack.game_frame != int(raw.frameId):
                     raise RuntimeError('Native forfeit rejected or advanced unexpectedly')
@@ -547,6 +577,9 @@ class BO3Vec(VecEnv):
                     reward_parts=dict(info['bo3_damage']),
                     teacher_card_uses=None, student_card_uses=None,
                     card_use_status='pending_verified_counter', source_truncated=False)
+                actor = self.world.actors[slot]
+                if hasattr(actor, 'audit'):
+                    record['opponent_punish_audit'] = actor.audit()
                 record.update(self.world.card_counts.get(slot, {}))
                 if record['student_card_uses'] is None:
                     record['card_use_status'] = 'incomplete_evidence'

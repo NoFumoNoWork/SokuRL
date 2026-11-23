@@ -27,7 +27,7 @@ class NativeBO3Adapter:
         self.accounting = BO3Accounting(student_seat, config)
         self.last_diagnostic = None
 
-    def observe(self, status, raw, *, synthetic_hp_zero=False):
+    def observe(self, status, raw, *, synthetic_hp_zero=False, spirit_cap_recovered=False):
         if not isinstance(status, HumanMatchSnapshot) or not isinstance(raw, RawFrameState):
             raise TypeError('Existing HumanMatchSnapshot and RawFrameState required')
         if type(synthetic_hp_zero) is not bool:
@@ -47,7 +47,9 @@ class NativeBO3Adapter:
                            'battle' if postmatch else status.phase)
         if self.accounting.last is None and status.round != 0:
             raise ContinuityError('Fresh native round zero required')
-        step = self.accounting.observe(state, synthetic_hp_zero=synthetic_hp_zero, require_terminal=postmatch)
+        step = self.accounting.observe(state, synthetic_hp_zero=synthetic_hp_zero,
+                                       spirit_cap_recovered=spirit_cap_recovered,
+                                       require_terminal=postmatch)
         self.last_diagnostic = dict(match=status.match, frame=status.frame,
             native_round=status.round, lifecycle_phase=status.phase)
         return step
