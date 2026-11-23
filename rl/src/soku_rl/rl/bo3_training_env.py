@@ -99,7 +99,7 @@ class BO3FrameAccounting:
 
 def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, compact_observations=False,
                  allow_terminal_double_ko=False, damage_goal_hp=None, opponent_start_hp=10000,
-                 opponent_start_edge=False):
+                 opponent_start_edge=False, corner_opening_distance=0):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -114,6 +114,10 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
         raise ValueError('Opponent start HP must be an integer in 1..10000')
     if type(opponent_start_edge) is not bool or (opponent_start_edge and opponent_start_hp == 10000):
         raise ValueError('Edge placement requires explicitly reduced opponent HP')
+    if (type(corner_opening_distance) is not int
+            or corner_opening_distance not in (0, 600)
+            or (corner_opening_distance and not opponent_start_edge)):
+        raise ValueError('Corner opening distance requires a 600-unit edge scene')
 
     class Batch(SokuGameBatch):
         def __init__(self):
@@ -129,6 +133,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
         def _observe(self, slot, raw, dropped, *, snapshot_validated=False):
             pid = self.processes[slot].pid
             patched_at_start = False
+            learner_repositioned = False
             if slot not in self.lifecycle:
                 self.lifecycle[slot] = HumanMatchClient(pid)
             status = self.lifecycle[slot].snapshot()
@@ -151,11 +156,18 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                         patched = copy_state(raw)
                         target = patched.p2 if seat == 0 else patched.p1
                         source = raw.p2 if seat == 0 else raw.p1
+                        learner = patched.p1 if seat == 0 else patched.p2
+                        learner_before_x = float(learner.x)
                         target.hp = opponent_start_hp
                         if opponent_start_edge:
                             target.x = 1240. if seat == 0 else 40.
                             target.y = target.speedX = target.speedY = 0.
                             target.facing = -1 if seat == 0 else 1
+                        place_learner = bool(corner_opening_distance and int(raw.frameId) != 0)
+                        if place_learner:
+                            learner.x = 640.
+                            learner.y = learner.speedX = learner.speedY = 0.
+                            learner.facing = 1 if seat == 0 else -1
                         sequence = client.apply_simple_state(patched)
                         ack = client.wait_for_ack(sequence, timeout=3.)
                         updated = ack.latest
@@ -167,17 +179,29 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                 != ((10000, opponent_start_hp) if seat == 0 else (opponent_start_hp, 10000))):
                             raise RuntimeError('Native opponent start-HP patch failed verification')
                         placed = updated.p2 if seat == 0 else updated.p1
+                        placed_learner = updated.p1 if seat == 0 else updated.p2
                         if opponent_start_edge and (float(placed.x) != float(target.x)
                                 or float(placed.y) != 0. or float(placed.speedX) != 0.
                                 or float(placed.speedY) != 0. or int(placed.facing) != int(target.facing)):
                             raise RuntimeError('Native board-edge placement failed verification')
+                        if place_learner and (
+                                float(placed_learner.x) != 640. or float(placed_learner.y) != 0.
+                                or int(placed_learner.facing) != int(learner.facing)
+                                or abs(float(placed_learner.x)-float(placed.x)) != 600.):
+                            raise RuntimeError('Native opening separation failed verification')
                         self.hp_patched_round[slot] = round_id
                         patched_at_start = True
+                        learner_repositioned = place_learner
                         receipt = dict(slot=slot, pid=pid, segment=int(raw.segmentId),
                                        round=round_id, frame=int(raw.frameId),
                                        seat=1-seat, before=10000, after=opponent_start_hp,
                                        before_x=float(source.x), after_x=float(placed.x),
-                                       after_y=float(placed.y), facing=int(placed.facing))
+                                       after_y=float(placed.y), facing=int(placed.facing),
+                                       learner_before_x=learner_before_x,
+                                       learner_after_x=float(placed_learner.x),
+                                       opening_placed_frame=int(raw.frameId) if place_learner else None,
+                                       opening_placement_frames=[int(raw.frameId)] if place_learner else [],
+                                       opening_distance=corner_opening_distance)
                         self.hp_patches.append(receipt)
                         self.hp_patch_receipts[slot] = receipt
                         raw = updated
@@ -192,6 +216,9 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                         own = raw.p1 if seat == 0 else raw.p2
                         expected_x = 1240. if seat == 0 else 40.
                         expected_facing = -1 if seat == 0 else 1
+                        if (corner_opening_distance and receipt['opening_placed_frame'] is None
+                                and frame >= receipt['frame']+61 and int(observed.hp) != 10000):
+                            raise RuntimeError('Native intro did not reset before opening placement')
                         unstable = (int(observed.hp) > opponent_start_hp or
                                     (frame <= receipt['frame']+2 and opponent_start_edge and
                                      (float(observed.x) != expected_x or float(observed.y) != 0.
@@ -207,15 +234,25 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                 raise RuntimeError('Start-state stabilization requires exact paused native frame')
                             patched = copy_state(raw)
                             target = patched.p2 if seat == 0 else patched.p1
+                            learner = patched.p1 if seat == 0 else patched.p2
                             target.hp = opponent_start_hp
                             if opponent_start_edge:
                                 target.x = expected_x
                                 target.y = target.speedX = target.speedY = 0.
                                 target.facing = expected_facing
+                            # Reposition the learner only when the native round intro
+                            # resets both fighters, never while it moves naturally.
+                            place_learner = bool(corner_opening_distance and
+                                                 int(observed.hp) == 10000)
+                            if place_learner:
+                                learner.x = 640.
+                                learner.y = learner.speedX = learner.speedY = 0.
+                                learner.facing = 1 if seat == 0 else -1
                             sequence = client.apply_simple_state(patched)
                             ack = client.wait_for_ack(sequence, timeout=3.)
                             updated = ack.latest
                             placed = updated.p2 if seat == 0 else updated.p1
+                            placed_learner = updated.p1 if seat == 0 else updated.p2
                             if (ack.ack_seq != sequence or ack.result_name != 'COMPLETE'
                                     or ack.game_frame != frame
                                     or updated.segmentId != raw.segmentId or updated.roundId != raw.roundId
@@ -223,9 +260,17 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                     or int(placed.hp) != opponent_start_hp
                                     or (opponent_start_edge and
                                         (float(placed.x) != expected_x or float(placed.y) != 0.
-                                         or int(placed.facing) != expected_facing))):
+                                         or int(placed.facing) != expected_facing))
+                                    or (place_learner and
+                                        (float(placed_learner.x) != 640.
+                                         or abs(float(placed_learner.x)-float(placed.x)) != 600.))):
                                 raise RuntimeError('Native start-state stabilization failed verification')
                             receipt.setdefault('reapplied_frames', []).append(frame)
+                            if place_learner:
+                                receipt['opening_placed_frame'] = frame
+                                receipt['learner_after_x'] = float(placed_learner.x)
+                                receipt['opening_placement_frames'].append(frame)
+                                learner_repositioned = True
                             raw = updated
                             patched_at_start = True
                         if frame == receipt['frame']+2:
@@ -246,11 +291,12 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                 from soku_rl.env.observation.animation import observe_animation
                 reader = self.readers[slot]
                 render = reader.image.read_state(int(raw.frameId), 10.)
-                player_index = 1-lanes[slot][1]
-                actual = raw.p1 if player_index == 0 else raw.p2
                 entities = list(render.players)
-                entities[player_index] = replace(entities[player_index],
-                    x=float(actual.x), y=float(actual.y), facing=int(actual.facing))
+                indexes = (0, 1) if learner_repositioned else (1-lanes[slot][1],)
+                for player_index in indexes:
+                    actual = raw.p1 if player_index == 0 else raw.p2
+                    entities[player_index] = replace(entities[player_index],
+                        x=float(actual.x), y=float(actual.y), facing=int(actual.facing))
                 render = replace(render, players=tuple(entities))
                 result = replace(result, observations=observe_animation(
                     raw, render, reader.visibility, reader.animation_slots,
@@ -368,6 +414,8 @@ class BO3World:
                 self.context[slot]['opponent_start_hp'] = self.opponent_start_hp
                 if getattr(self, 'opponent_start_edge', False):
                     self.context[slot]['opponent_start_edge'] = True
+                    self.context[slot]['corner_opening_distance'] = getattr(
+                        self, 'corner_opening_distance', 0)
             self.context[slot]['phase'] = self.phase
             if world_seed != original_world_seed:
                 self.context[slot]['original_world_seed'] = original_world_seed

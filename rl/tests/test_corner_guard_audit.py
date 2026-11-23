@@ -64,3 +64,20 @@ def test_guarded_chip_before_crush_can_still_confirm_guard_ko():
     row = run_case(chip=True)
     assert row['precrush_hp_events'][0]['classification'] == 'BLOCK_CHIP'
     assert row['break_before_hit'] and row['corner_guard_ko']
+
+
+def test_sustained_back_guard_precedes_first_contact_and_tracks_one_hp():
+    audit = CornerGuardAudit(0)
+    audit.observe(frame(0), (), NS(events=('round_started',)), [])
+    for n in range(1, 131):
+        audit.observe(frame(n, action=2, horizontal=-n), (), NS(events=()), [])
+    audit.observe(frame(131, hp=1, action=2, horizontal=-131),
+                  (sample(131, 'BLOCK_HIGH_RESOLUTION', contact='BLOCK'),), NS(events=()), [])
+    audit.observe(frame(132, hp=1, action=2, horizontal=-132),
+                  (), NS(events=('round_finished',)), [dict(reason='timeout', winner=1)])
+    row = audit.summary()['rounds'][0]
+    assert row['guard_ready_frame'] == 121
+    assert row['first_contact_frame'] == 131
+    assert row['guard_ready_before_contact']
+    assert row['first_hp_one_frame'] == 131
+    assert row['hp_one_guard_max_streak'] == 2

@@ -91,7 +91,15 @@ local function feedback()
 end
 
 local function hold_guard_key(reason)
-    if passive_source_guard() then
+    if style_profile == "responsive_keepaway" and my_hp <= 500
+       and (x < 180 or x > 1100) then
+        -- Same reviewed attack-flag choice as the validated corner guard:
+        -- guard relative to actual facing, including after a cross-under.
+        key_on(y > 0 and backEX() or
+               (get_aflags(1,16384) and not get_aflags(1,32768))
+               and backEX() or d_backEX())
+        phase("critical_corner_guard", reason)
+    elseif passive_source_guard() then
         phase("source_guard", reason)
         passive_source_guards = passive_source_guards + 1
     else
@@ -194,6 +202,10 @@ function passive_run(name)
     old_hp = my_hp
     while true do
         feedback()
+        if name == "responsive_keepaway" and my_hp <= 500
+           and (x < 180 or x > 1100) then
+            mode("guard", "critical_hp_corner")
+        end
         if my_hp <= 0 or enemy_hp <= 0 then
             emit(nil,nil,1,"round_finished","hp_zero")
         elseif my_act == 97 or my_act == 98 then

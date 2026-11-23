@@ -117,6 +117,25 @@ def test_responsive_guard_stays_put_without_confirmed_hit_or_crush():
     assert report['quiet_resets']==report['shot_attempts']==0
 
 
+@pytest.mark.parametrize('own_x,distance,facing,expected_back',[
+    (40,600,1,-1),(1240,-600,-1,1),
+    (40,-20,1,-1),(1240,20,-1,1)])
+def test_responsive_critical_corner_uses_continuous_adaptive_back_guard(
+        own_x,distance,facing,expected_back):
+    actor=PassiveOpponent('responsive_keepaway').spawn(23)
+    for frame in range(180):
+        flags=16384 if 60 <= frame < 90 else 32768 if 90 <= frame < 120 else 0
+        key=inputs(actor,sample(frame,own_x=own_x,distance=distance,
+                                facing=facing,hp=500,flags=flags))
+        assert key[0] == expected_back
+        assert key[1] == (0 if 60 <= frame < 90 else 1)
+        assert not any(key[2:])
+    report=actor.report()
+    assert report['mode']=='guard'
+    assert report['phase_frames']['critical_corner_guard'] >= 180
+    assert report['shot_attempts']==report['melee_attempts']==0
+
+
 @pytest.mark.parametrize('profile',['evasive_keepaway'])
 def test_projectile_predictor_selects_graze_without_attack(profile):
     actor=PassiveOpponent(profile).spawn(8)

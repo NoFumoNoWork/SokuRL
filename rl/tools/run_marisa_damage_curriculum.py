@@ -64,7 +64,8 @@ def await_cleanup_receipt(folder, timeout_seconds=60):
 
 
 def verify_run(folder, *, role, matches, frozen, source, goal=None,
-               opponent_start_hp=10000, opponent_start_edge=False):
+               opponent_start_hp=10000, opponent_start_edge=False,
+               corner_opening_distance=0, passive_profile=None):
     report = read(folder / 'report.json')
     if report['status'] != 'COMPLETE' or len(report['games']) != matches:
         raise RuntimeError(f'{folder.name}: child did not complete exactly {matches} BO3')
@@ -83,9 +84,11 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None,
         raise RuntimeError(f'{folder.name}: paired-seed contract missing')
     if report['inputs'].get('opponent_start_hp', 10000) != opponent_start_hp:
         raise RuntimeError(f'{folder.name}: opponent start HP differs')
+    expected_profile = passive_profile or (
+        'corner_reactive_guard' if opponent_start_edge else 'responsive_keepaway')
     if (report['inputs'].get('opponent_start_edge', False) != opponent_start_edge
-            or report['inputs'].get('passive_profile') !=
-            ('corner_reactive_guard' if opponent_start_edge else 'responsive_keepaway')):
+            or report['inputs'].get('corner_opening_distance', 0) != corner_opening_distance
+            or report['inputs'].get('passive_profile') != expected_profile):
         raise RuntimeError(f'{folder.name}: opponent profile or edge placement differs')
     seeds = {(row['lane_id'], row['context']['match_ordinal']):
              (row['context']['world_seed'], row['context']['opponent_seed'])
@@ -99,7 +102,8 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None,
                 or not any(n == 2 for n in row['scores'])
                 or row['context'].get('damage_goal_hp') != goal
                 or row['context'].get('opponent_start_hp', 10000) != opponent_start_hp
-                or row['context'].get('opponent_start_edge', False) != opponent_start_edge):
+                or row['context'].get('opponent_start_edge', False) != opponent_start_edge
+                or row['context'].get('corner_opening_distance', 0) != corner_opening_distance):
             raise RuntimeError(f'{folder.name}: role, seat, score or goal differs')
         if any(r['reason'] == 'timeout' and r['duration_frames'] != 7200 for r in row['rounds']):
             raise RuntimeError(f'{folder.name}: timeout did not occur at 7200F')
@@ -130,6 +134,13 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None,
                 or p.get('confirmed_frame') != p['frame']+2
                 or p.get('confirmed_hp') != opponent_start_hp
                 or p.get('confirmed_x') != p['after_x']
+                or p.get('opening_distance', 0) != corner_opening_distance
+                or (corner_opening_distance and
+                    (p.get('learner_after_x') != 640.
+                     or not p.get('opening_placement_frames')
+                     or p.get('opening_placed_frame') != p['opening_placement_frames'][-1]
+                     or p['opening_placed_frame'] > p['frame']+61
+                     or (p['frame'] == 0 and p['opening_placement_frames'] != [61])))
                 for p in patches):
             raise RuntimeError(f'{folder.name}: board-edge receipts differ')
         if opponent_start_edge and any(
@@ -166,13 +177,15 @@ def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=N
     opponent_start_hp = start_hp_for(args, name, role)
     opponent_start_edge = bool(getattr(args, 'opponent_start_edge', False)
                                and opponent_start_hp != 10000)
+    corner_opening_distance = 600 if opponent_start_edge else 0
     prior = next((row for row in manifest['jobs'] if row['name'] == name), None)
     if prior is not None:
         if (prior['role'], prior['matches'], prior['frozen'], prior['goal']) != (role, matches, frozen, goal):
             raise RuntimeError(f'{name}: recorded job inputs differ')
         checked = verify_run(args.output / name, role=role, matches=matches, frozen=frozen,
                              source=source, goal=goal, opponent_start_hp=opponent_start_hp,
-                             opponent_start_edge=opponent_start_edge)
+                             opponent_start_edge=opponent_start_edge,
+                             corner_opening_distance=corner_opening_distance)
         if checked != prior:
             raise RuntimeError(f'{name}: completed job differs from its manifest receipt')
         return prior
@@ -191,6 +204,7 @@ def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=N
         command += ['--opponent-start-hp', str(opponent_start_hp)]
     if opponent_start_edge:
         command.append('--opponent-start-edge')
+        command += ['--corner-opening-distance', str(corner_opening_distance)]
     if folder.exists():
         state = read(folder / 'report.json')
         if state['status'] == 'COMPLETE':
@@ -208,7 +222,8 @@ def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=N
             raise RuntimeError(f'{name}: child exited {result.returncode}; inspect its report')
     row = verify_run(folder, role=role, matches=matches, frozen=frozen, source=source,
                      goal=goal, opponent_start_hp=opponent_start_hp,
-                     opponent_start_edge=opponent_start_edge)
+                     opponent_start_edge=opponent_start_edge,
+                     corner_opening_distance=corner_opening_distance)
     manifest['jobs'].append(row)
     manifest['active_job'] = None
     write(args.output / 'manifest.json', manifest)
@@ -224,7 +239,8 @@ def execute(args):
                 or manifest['bridge_sha256'] != args.bridge_sha):
             raise RuntimeError('Resume source or Bridge differs')
         requested = dict(after_block=args.opponent_start_hp_after_block,
-                         start_hp=args.opponent_start_hp, edge=args.opponent_start_edge)
+                         start_hp=args.opponent_start_hp, edge=args.opponent_start_edge,
+                         opening_distance=600 if args.opponent_start_edge else 0)
         recorded = manifest.get('opponent_hp_change')
         if recorded is not None and recorded != requested:
             raise RuntimeError('Resume opponent HP transition differs')
@@ -246,7 +262,8 @@ def execute(args):
                         milestone_checkpoints={}, god_retention_alerts=[],
                         opponent_hp_change=dict(after_block=args.opponent_start_hp_after_block,
                                                 start_hp=args.opponent_start_hp,
-                                                edge=args.opponent_start_edge))
+                                                edge=args.opponent_start_edge,
+                                                opening_distance=600 if args.opponent_start_edge else 0))
         write(path, manifest)
     source = args.source
     for cycle in range(2):

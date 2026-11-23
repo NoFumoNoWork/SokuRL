@@ -15,13 +15,35 @@ class CornerGuardAudit:
                                 block_frames=[], crush_frames=[], hit_frames=[],
                                 precrush_hp_events=[], min_spirit=1000,
                                 min_max_spirit=1000, last_hp=500,
-                                initial_native=[])
+                                initial_native=[], guard_streak=0,
+                                guard_ready_frame=None, first_contact_frame=None,
+                                first_hp_one_frame=None, hp_one_guard_streak=0,
+                                hp_one_guard_max_streak=0)
         row = self.current
         if row is None:
             return
         own = raw.p1 if self.opponent_seat == 0 else raw.p2
         other = raw.p2 if self.opponent_seat == 0 else raw.p1
         row['frames'] += 1
+        back_held = ((int(own.input.horizontalAxis) > 0)
+                     - (int(own.input.horizontalAxis) < 0)) == -int(own.facing)
+        if int(own.hp) == 1:
+            if row['first_hp_one_frame'] is None:
+                row['first_hp_one_frame'] = frame
+            row['hp_one_guard_streak'] = row['hp_one_guard_streak']+1 if back_held else 0
+            row['hp_one_guard_max_streak'] = max(
+                row['hp_one_guard_max_streak'], row['hp_one_guard_streak'])
+        elif row['first_hp_one_frame'] is not None:
+            row['hp_one_guard_streak'] = 0
+        if (frame >= row['start_frame']+62 and row['first_contact_frame'] is None
+                and int(own.hp) == 500 and back_held
+                and int(own.actionId) in (1, 2)):
+            row['guard_streak'] += 1
+            if row['guard_streak'] >= 60 and row['guard_ready_frame'] is None:
+                row['guard_ready_frame'] = frame
+                row['guard_ready_distance'] = abs(float(own.x)-float(other.x))
+        elif row['first_contact_frame'] is None:
+            row['guard_streak'] = 0
         recent = row.setdefault('recent_frames', [])
         recent.append(dict(frame=frame, hp=int(own.hp), spirit=int(own.spirit),
                            max_spirit=int(own.maxSpirit), action=int(own.actionId),
@@ -41,7 +63,9 @@ class CornerGuardAudit:
             row['initial_native'].append(dict(frame=frame, hp=int(own.hp),
                                               x=float(own.x), facing=int(own.facing),
                                               action=int(own.actionId),
-                                              back_counter=int(own.input.horizontalAxis)))
+                                               back_counter=int(own.input.horizontalAxis),
+                                               opponent_x=float(other.x),
+                                               distance=abs(float(own.x)-float(other.x))))
         row['min_spirit'] = min(row['min_spirit'], int(own.spirit))
         row['min_max_spirit'] = min(row['min_max_spirit'], int(own.maxSpirit))
         if frame > row['start_frame'] and 'round_finished' not in step.events:
@@ -64,6 +88,9 @@ class CornerGuardAudit:
             if event.get('defender_seat') != self.opponent_seat:
                 continue
             kind = event.get('kind')
+            if (row['first_contact_frame'] is None
+                    and event.get('hit_or_block') in ('HIT', 'BLOCK')):
+                row['first_contact_frame'] = frame
             if kind in ('BLOCK_HIGH_RESOLUTION', 'BLOCK_LOW_RESOLUTION') and event.get('hit_or_block') == 'BLOCK':
                 row['block_frames'].append(frame)
             elif kind == 'HIT_RESOLUTION' and event.get('hit_or_block') == 'HIT':
@@ -86,6 +113,10 @@ class CornerGuardAudit:
             row['reason'] = settled['reason']
             row['winner'] = settled['winner']
             row['end_frame'] = frame
+            row['guard_ready_before_contact'] = bool(
+                row['guard_ready_frame'] is not None
+                and (row['first_contact_frame'] is None
+                     or row['guard_ready_frame'] < row['first_contact_frame']))
             row['guard_break_confirmed'] = bool(
                 row['crush_frames'] and row['min_max_spirit'] <= 800 and
                 any(block <= row['crush_frames'][0] for block in row['block_frames']))

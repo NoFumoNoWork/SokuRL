@@ -361,7 +361,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
     batch = native_batch(getattr(args, "round_limit", None), lanes=lanes,
                          allow_terminal_double_ko=True, damage_goal_hp=damage_goal, frame_hook=account,
                          opponent_start_hp=getattr(args, 'opponent_start_hp', 10000),
-                         opponent_start_edge=getattr(args, 'opponent_start_edge', False))
+                         opponent_start_edge=getattr(args, 'opponent_start_edge', False),
+                         corner_opening_distance=getattr(args, 'corner_opening_distance', 0))
     batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
     batch.configure_observation(slot_observation_config(episode))
@@ -380,6 +381,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         world.damage_goal_hp = damage_goal
         world.opponent_start_hp = getattr(args, 'opponent_start_hp', 10000)
         world.opponent_start_edge = getattr(args, 'opponent_start_edge', False)
+        world.corner_opening_distance = getattr(args, 'corner_opening_distance', 0)
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(lane_count)]
         raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)
@@ -579,9 +581,16 @@ def run(args):
                 or getattr(args, 'round_limit', None) != 7200
                 or damage_goal != 10000))):
         raise ValueError('Reduced opponent start HP requires full-KO MarisaPassive BO3')
-    if (opponent_start_edge != (args.passive_profile in ('corner_hold_back', 'corner_reactive_guard'))
+    edge_profile = args.passive_profile in ('corner_hold_back', 'corner_reactive_guard')
+    frozen_responsive_corner = (args.passive_profile == 'responsive_keepaway'
+                                and getattr(args, 'frozen', False) and opponent_start_edge)
+    if (opponent_start_edge != (edge_profile or frozen_responsive_corner)
             or (opponent_start_edge and opponent_start_hp != 500)):
         raise ValueError('Corner hold-back requires 500 HP and native board-edge placement')
+    corner_opening_distance = getattr(args, 'corner_opening_distance', 0)
+    if (corner_opening_distance not in (0, 600)
+            or (corner_opening_distance and not opponent_start_edge)):
+        raise ValueError('Corner opening distance must be 600 with the 500 HP edge scene')
     total_matches = sum(budget for _, budget in phases)
     if any(budget % lane_count for _, budget in phases):
         raise ValueError("Every phase must divide equally across active lanes")
@@ -596,6 +605,7 @@ def run(args):
         hashes['opponent_start_hp'] = opponent_start_hp
     if opponent_start_edge:
         hashes['opponent_start_edge'] = True
+        hashes['corner_opening_distance'] = corner_opening_distance
     initial = getattr(args, 'initial_checkpoint', None)
     artifact = getattr(args, 'oge_artifact', None)
     if initial:
@@ -726,6 +736,8 @@ def main():
                         help='Set passive opponent HP at the beginning of each native small round')
     parser.add_argument('--opponent-start-edge', action='store_true',
                         help='Place the low-HP hold-back opponent at its board edge every native round')
+    parser.add_argument('--corner-opening-distance', type=int, default=0,
+                        help='Opt-in 600-unit learner-to-corner-opponent opening separation')
     parser.add_argument('--guard-audit', action='store_true',
                         help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--matches', type=int, default=200)
