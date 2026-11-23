@@ -63,7 +63,8 @@ def await_cleanup_receipt(folder, timeout_seconds=60):
             time.sleep(.25)
 
 
-def verify_run(folder, *, role, matches, frozen, source, goal=None):
+def verify_run(folder, *, role, matches, frozen, source, goal=None,
+               opponent_start_hp=10000, opponent_start_edge=False):
     report = read(folder / 'report.json')
     if report['status'] != 'COMPLETE' or len(report['games']) != matches:
         raise RuntimeError(f'{folder.name}: child did not complete exactly {matches} BO3')
@@ -80,6 +81,12 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None):
         raise RuntimeError(f'{folder.name}: six-lane completion differs')
     if report['inputs'].get('paired_seeds') is not True:
         raise RuntimeError(f'{folder.name}: paired-seed contract missing')
+    if report['inputs'].get('opponent_start_hp', 10000) != opponent_start_hp:
+        raise RuntimeError(f'{folder.name}: opponent start HP differs')
+    if (report['inputs'].get('opponent_start_edge', False) != opponent_start_edge
+            or report['inputs'].get('passive_profile') !=
+            ('corner_reactive_guard' if opponent_start_edge else 'responsive_keepaway')):
+        raise RuntimeError(f'{folder.name}: opponent profile or edge placement differs')
     seeds = {(row['lane_id'], row['context']['match_ordinal']):
              (row['context']['world_seed'], row['context']['opponent_seed'])
              for row in report['games']}
@@ -90,7 +97,9 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None):
     for row in report['games']:
         if (row['role'] != role or row['learner_seat'] != row['lane_id'] % 2
                 or not any(n == 2 for n in row['scores'])
-                or row['context'].get('damage_goal_hp') != goal):
+                or row['context'].get('damage_goal_hp') != goal
+                or row['context'].get('opponent_start_hp', 10000) != opponent_start_hp
+                or row['context'].get('opponent_start_edge', False) != opponent_start_edge):
             raise RuntimeError(f'{folder.name}: role, seat, score or goal differs')
         if any(r['reason'] == 'timeout' and r['duration_frames'] != 7200 for r in row['rounds']):
             raise RuntimeError(f'{folder.name}: timeout did not occur at 7200F')
@@ -102,6 +111,31 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None):
             raise RuntimeError(f'{folder.name}: premature damage-goal settlement')
         if goal == 10000 and any(r['reason'] == 'damage_goal' for r in row['rounds']):
             raise RuntimeError(f'{folder.name}: full-HP goal must require native KO')
+    if opponent_start_hp != 10000:
+        patches = report.get('opponent_hp_patches', [])
+        if (len(patches) != sum(len(row['rounds']) for row in report['games'])
+                or len({(p['slot'], p['pid'], p['segment'], p['round']) for p in patches}) != len(patches)
+                or any(p['before'] != 10000 or p['after'] != opponent_start_hp
+                       or p['seat'] != 1-p['slot'] % 2 for p in patches)):
+            raise RuntimeError(f'{folder.name}: native round-start HP patch receipts differ')
+        expected = {(row['lane_id'], row['context']['native_pid'], row['context']['native_segment'],
+                     part['round'], part['start_frame']) for row in report['games'] for part in row['rounds']}
+        actual = {(p['slot'], p['pid'], p['segment'], p['round'], p['frame']) for p in patches}
+        if actual != expected:
+            raise RuntimeError(f'{folder.name}: native HP patch and settled rounds differ')
+        if opponent_start_edge and any(
+                p['after_x'] != (1240. if p['seat'] == 1 else 40.)
+                or p['after_y'] != 0.
+                or p['facing'] != (-1 if p['seat'] == 1 else 1)
+                or p.get('confirmed_frame') != p['frame']+2
+                or p.get('confirmed_hp') != opponent_start_hp
+                or p.get('confirmed_x') != p['after_x']
+                for p in patches):
+            raise RuntimeError(f'{folder.name}: board-edge receipts differ')
+        if opponent_start_edge and any(
+                part['damage_dealt'] > opponent_start_hp
+                for row in report['games'] for part in row['rounds']):
+            raise RuntimeError(f'{folder.name}: round damage includes a start-HP reset or patch')
     receipt = report['checkpoint']
     if receipt['completed'] != matches or sha(Path(receipt['path'])) != receipt['sha256']:
         raise RuntimeError(f'{folder.name}: checkpoint receipt invalid')
@@ -119,13 +153,26 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None):
                 checkpoint_sha256=receipt['sha256'], updates=saved['updates'])
 
 
+def start_hp_for(args, name, role):
+    start_hp = getattr(args, 'opponent_start_hp', 10000)
+    if role != 'MarisaPassive' or start_hp == 10000:
+        return 10000
+    cycle, block = int(name[5]), int(name.split('passive')[1][:2])
+    ordinal = (cycle-1)*PASSIVE_BLOCKS_PER_CYCLE+block
+    return start_hp if ordinal > args.opponent_start_hp_after_block else 10000
+
+
 def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=None):
+    opponent_start_hp = start_hp_for(args, name, role)
+    opponent_start_edge = bool(getattr(args, 'opponent_start_edge', False)
+                               and opponent_start_hp != 10000)
     prior = next((row for row in manifest['jobs'] if row['name'] == name), None)
     if prior is not None:
         if (prior['role'], prior['matches'], prior['frozen'], prior['goal']) != (role, matches, frozen, goal):
             raise RuntimeError(f'{name}: recorded job inputs differ')
         checked = verify_run(args.output / name, role=role, matches=matches, frozen=frozen,
-                             source=source, goal=goal)
+                             source=source, goal=goal, opponent_start_hp=opponent_start_hp,
+                             opponent_start_edge=opponent_start_edge)
         if checked != prior:
             raise RuntimeError(f'{name}: completed job differs from its manifest receipt')
         return prior
@@ -134,11 +181,16 @@ def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=N
                str(args.named_model), str(args.bridge), str(folder), '--bridge-sha', args.bridge_sha,
                '--initial-checkpoint', str(source), '--single-role', role, '--matches', str(matches),
                '--lane-count', '6', '--round-limit', '7200', '--passive-profile',
-               'responsive_keepaway', '--safety-frames', '50000', '--seed', str(seed)]
+               ('corner_reactive_guard' if opponent_start_edge else 'responsive_keepaway'),
+               '--safety-frames', '50000', '--seed', str(seed)]
     if frozen:
         command.append('--frozen')
     if goal is not None:
         command += ['--damage-goal-hp', str(goal)]
+    if opponent_start_hp != 10000:
+        command += ['--opponent-start-hp', str(opponent_start_hp)]
+    if opponent_start_edge:
+        command.append('--opponent-start-edge')
     if folder.exists():
         state = read(folder / 'report.json')
         if state['status'] == 'COMPLETE':
@@ -154,7 +206,9 @@ def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=N
         result = subprocess.run(command, cwd=args.workspace, check=False)
         if result.returncode:
             raise RuntimeError(f'{name}: child exited {result.returncode}; inspect its report')
-    row = verify_run(folder, role=role, matches=matches, frozen=frozen, source=source, goal=goal)
+    row = verify_run(folder, role=role, matches=matches, frozen=frozen, source=source,
+                     goal=goal, opponent_start_hp=opponent_start_hp,
+                     opponent_start_edge=opponent_start_edge)
     manifest['jobs'].append(row)
     manifest['active_job'] = None
     write(args.output / 'manifest.json', manifest)
@@ -169,6 +223,17 @@ def execute(args):
         if (manifest['source_sha256'] != sha(args.source)
                 or manifest['bridge_sha256'] != args.bridge_sha):
             raise RuntimeError('Resume source or Bridge differs')
+        requested = dict(after_block=args.opponent_start_hp_after_block,
+                         start_hp=args.opponent_start_hp, edge=args.opponent_start_edge)
+        recorded = manifest.get('opponent_hp_change')
+        if recorded is not None and recorded != requested:
+            raise RuntimeError('Resume opponent HP transition differs')
+        if recorded is None and args.opponent_start_hp != 10000:
+            if (args.opponent_start_hp_after_block != 8
+                    or manifest['train_matches'] not in (210, 240)
+                    or (args.output / 'cycle1-passive09').exists()):
+                raise RuntimeError('Opponent HP transition must begin after completed block 08')
+            manifest['opponent_hp_change'] = requested
         if manifest['status'] == 'COMPLETE':
             return
         manifest['status'] = 'RUNNING'
@@ -178,7 +243,10 @@ def execute(args):
         manifest = dict(status='RUNNING', source=str(args.source),
                         source_sha256=sha(args.source), bridge_sha256=args.bridge_sha,
                         jobs=[], active_job=None, train_matches=0, goal_index=0,
-                        milestone_checkpoints={}, god_retention_alerts=[])
+                        milestone_checkpoints={}, god_retention_alerts=[],
+                        opponent_hp_change=dict(after_block=args.opponent_start_hp_after_block,
+                                                start_hp=args.opponent_start_hp,
+                                                edge=args.opponent_start_edge))
         write(path, manifest)
     source = args.source
     for cycle in range(2):
@@ -203,11 +271,14 @@ def execute(args):
                                  seed=2026112350 + GOALS.index(goal), goal=goal)
                 if frozen['wins'] >= 10 and manifest['goal_index'] <= GOALS.index(goal):
                     if goal in (6000, 10000):
-                        if str(goal) not in manifest['milestone_checkpoints']:
+                        milestone = ('corner500KO' if goal == 10000
+                                     and start_hp_for(args, prefix, 'MarisaPassive') == 500
+                                     and args.opponent_start_edge else str(goal))
+                        if milestone not in manifest['milestone_checkpoints']:
                             retained = run_job(args, manifest, prefix+'-frozen-god', role='MarisaGod',
                                                matches=FROZEN_GOD, frozen=True, source=source,
                                                seed=2026112301)
-                            manifest['milestone_checkpoints'][str(goal)] = str(source)
+                            manifest['milestone_checkpoints'][milestone] = str(source)
                             record_god_retention(manifest, source, retained)
                     manifest['goal_index'] = min(len(GOALS)-1, GOALS.index(goal)+1)
                 write(path, manifest)
@@ -236,8 +307,15 @@ def main():
     parser.add_argument('--workspace', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--python', type=Path, default=Path(sys.executable))
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--opponent-start-hp', type=int, default=10000)
+    parser.add_argument('--opponent-start-hp-after-block', type=int, default=0)
+    parser.add_argument('--opponent-start-edge', action='store_true')
     args = parser.parse_args()
-    if args.output.exists() != args.resume or sha(args.bridge) != args.bridge_sha:
+    if (args.output.exists() != args.resume or sha(args.bridge) != args.bridge_sha
+            or not 1 <= args.opponent_start_hp <= 10000
+            or not 0 <= args.opponent_start_hp_after_block < 20
+            or (args.opponent_start_hp == 10000 and args.opponent_start_hp_after_block != 0)
+            or (args.opponent_start_edge and args.opponent_start_hp != 500)):
         parser.error('Output existence or Bridge SHA differs')
     try:
         execute(args)

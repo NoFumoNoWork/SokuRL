@@ -148,8 +148,9 @@ def main():
                 gap_since = None
             for goal in manifest.get('milestone_checkpoints', {}):
                 if goal not in seen_milestones:
+                    label = '500HP板边KO' if goal == 'corner500KO' else f'{goal}HP'
                     queue(args.root, args.codex_exe, thread, f'goal-{goal}',
-                          f'{goal}HP冻结里程碑已落盘；核胜率、神AI保留和模型SHA。')
+                          f'{label}冻结里程碑已落盘；核胜率、神AI保留和模型SHA。')
                     seen_milestones.add(goal)
             if time.time() - last_hour >= 3600:
                 status = (f'{current["name"]} {current["games"]}局、'

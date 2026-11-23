@@ -74,6 +74,14 @@ def test_defender_relative_logical_input(monkeypatch,direction,crouch):
     assert decode_action(command).inputs==(-direction,int(crouch),0,0,0,0,0,0)
 
 
+@pytest.mark.parametrize('flags,vertical',[(0,1),(32768,1),(16384,0),(32768|16384,1)])
+def test_corner_reactive_guard_keeps_back_and_uses_reviewed_attack_flags(monkeypatch,flags,vertical):
+    monkeypatch.setattr(p,'decode_shared',lambda obs,schema:SimpleNamespace(
+        players=[dict(dir=-1),dict(aflags=flags)]))
+    command=p.HoldBackPolicy(adaptive_guard=True).act(None).command
+    assert decode_action(command).inputs==(1,vertical,0,0,0,0,0,0)
+
+
 def test_frame_adapter_preserves_history_and_uses_terminal_not_reset(monkeypatch):
     def observation(rei,act=0):return SimpleNamespace(players=[{},dict(rei=rei,rmax=1000,act=act)])
     monkeypatch.setattr(p,'decode_shared',lambda obs,schema:obs)

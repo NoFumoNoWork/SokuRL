@@ -98,7 +98,8 @@ class BO3FrameAccounting:
 
 
 def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, compact_observations=False,
-                 allow_terminal_double_ko=False, damage_goal_hp=None):
+                 allow_terminal_double_ko=False, damage_goal_hp=None, opponent_start_hp=10000,
+                 opponent_start_edge=False):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -106,6 +107,13 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
     """
     from game_runtime.batch import SokuGameBatch
     from sokurl_platform.human_session import HumanMatchClient
+    from sokurl_platform.bridge_shared import calculate_state_hash
+    from sokurl_platform.stepping import copy_state
+
+    if type(opponent_start_hp) is not int or not 1 <= opponent_start_hp <= 10000:
+        raise ValueError('Opponent start HP must be an integer in 1..10000')
+    if type(opponent_start_edge) is not bool or (opponent_start_edge and opponent_start_hp == 10000):
+        raise ValueError('Edge placement requires explicitly reduced opponent HP')
 
     class Batch(SokuGameBatch):
         def __init__(self):
@@ -114,15 +122,140 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
             self.lifecycle = {}
             self.books = {}
             self.forfeits = []
+            self.hp_patches = []
+            self.hp_patched_round = {}
+            self.hp_patch_receipts = {}
 
         def _observe(self, slot, raw, dropped, *, snapshot_validated=False):
-            result = super()._observe(slot, raw, dropped, snapshot_validated=snapshot_validated)
             pid = self.processes[slot].pid
+            patched_at_start = False
             if slot not in self.lifecycle:
                 self.lifecycle[slot] = HumanMatchClient(pid)
             status = self.lifecycle[slot].snapshot()
             if status.cards_disabled:
                 raise RuntimeError('BO3 card training requires native cards enabled')
+            if int(raw.frameId) == 0:
+                self.hp_patched_round.pop(slot, None)
+                self.hp_patch_receipts.pop(slot, None)
+            if opponent_start_hp != 10000 and status.phase == 'battle':
+                round_id = int(raw.roundId)
+                if self.hp_patched_round.get(slot) != round_id:
+                    hp = (int(raw.p1.hp), int(raw.p2.hp))
+                    if hp == (10000, 10000):
+                        client = self.clients[slot]
+                        before = client.snapshot()
+                        if (before.run_state_name != 'PAUSED' or before.game_frame != int(raw.frameId)
+                                or before.latest.stateHash != raw.stateHash):
+                            raise RuntimeError('Start-HP patch requires the exact paused native frame')
+                        seat = lanes[slot][1]
+                        patched = copy_state(raw)
+                        target = patched.p2 if seat == 0 else patched.p1
+                        source = raw.p2 if seat == 0 else raw.p1
+                        target.hp = opponent_start_hp
+                        if opponent_start_edge:
+                            target.x = 1240. if seat == 0 else 40.
+                            target.y = target.speedX = target.speedY = 0.
+                            target.facing = -1 if seat == 0 else 1
+                        sequence = client.apply_simple_state(patched)
+                        ack = client.wait_for_ack(sequence, timeout=3.)
+                        updated = ack.latest
+                        if (ack.ack_seq != sequence or ack.result_name != 'COMPLETE'
+                                or ack.game_frame != int(raw.frameId)
+                                or updated.segmentId != raw.segmentId or updated.roundId != raw.roundId
+                                or updated.stateHash != calculate_state_hash(updated)
+                                or (int(updated.p1.hp), int(updated.p2.hp))
+                                != ((10000, opponent_start_hp) if seat == 0 else (opponent_start_hp, 10000))):
+                            raise RuntimeError('Native opponent start-HP patch failed verification')
+                        placed = updated.p2 if seat == 0 else updated.p1
+                        if opponent_start_edge and (float(placed.x) != float(target.x)
+                                or float(placed.y) != 0. or float(placed.speedX) != 0.
+                                or float(placed.speedY) != 0. or int(placed.facing) != int(target.facing)):
+                            raise RuntimeError('Native board-edge placement failed verification')
+                        self.hp_patched_round[slot] = round_id
+                        patched_at_start = True
+                        receipt = dict(slot=slot, pid=pid, segment=int(raw.segmentId),
+                                       round=round_id, frame=int(raw.frameId),
+                                       seat=1-seat, before=10000, after=opponent_start_hp,
+                                       before_x=float(source.x), after_x=float(placed.x),
+                                       after_y=float(placed.y), facing=int(placed.facing))
+                        self.hp_patches.append(receipt)
+                        self.hp_patch_receipts[slot] = receipt
+                        raw = updated
+                    elif min(hp) > 0:
+                        raise RuntimeError('New round became active before opponent start HP was patched')
+                else:
+                    receipt = self.hp_patch_receipts[slot]
+                    frame = int(raw.frameId)
+                    if receipt['frame'] < frame:
+                        seat = lanes[slot][1]
+                        observed = raw.p2 if seat == 0 else raw.p1
+                        own = raw.p1 if seat == 0 else raw.p2
+                        expected_x = 1240. if seat == 0 else 40.
+                        expected_facing = -1 if seat == 0 else 1
+                        unstable = (int(observed.hp) > opponent_start_hp or
+                                    (frame <= receipt['frame']+2 and opponent_start_edge and
+                                     (float(observed.x) != expected_x or float(observed.y) != 0.
+                                      or int(observed.facing) != expected_facing)))
+                        if unstable:
+                            if (frame > receipt['frame']+120 or int(own.hp) != 10000
+                                    or int(observed.hp) not in (opponent_start_hp, 10000)):
+                                raise RuntimeError('Opponent start state changed after native patch')
+                            client = self.clients[slot]
+                            before = client.snapshot()
+                            if (before.run_state_name != 'PAUSED' or before.game_frame != frame
+                                    or before.latest.stateHash != raw.stateHash):
+                                raise RuntimeError('Start-state stabilization requires exact paused native frame')
+                            patched = copy_state(raw)
+                            target = patched.p2 if seat == 0 else patched.p1
+                            target.hp = opponent_start_hp
+                            if opponent_start_edge:
+                                target.x = expected_x
+                                target.y = target.speedX = target.speedY = 0.
+                                target.facing = expected_facing
+                            sequence = client.apply_simple_state(patched)
+                            ack = client.wait_for_ack(sequence, timeout=3.)
+                            updated = ack.latest
+                            placed = updated.p2 if seat == 0 else updated.p1
+                            if (ack.ack_seq != sequence or ack.result_name != 'COMPLETE'
+                                    or ack.game_frame != frame
+                                    or updated.segmentId != raw.segmentId or updated.roundId != raw.roundId
+                                    or updated.stateHash != calculate_state_hash(updated)
+                                    or int(placed.hp) != opponent_start_hp
+                                    or (opponent_start_edge and
+                                        (float(placed.x) != expected_x or float(placed.y) != 0.
+                                         or int(placed.facing) != expected_facing))):
+                                raise RuntimeError('Native start-state stabilization failed verification')
+                            receipt.setdefault('reapplied_frames', []).append(frame)
+                            raw = updated
+                            patched_at_start = True
+                        if frame == receipt['frame']+2:
+                            receipt['confirmed_frame'] = frame
+                            receipt['confirmed_hp'] = int(
+                                (raw.p2 if seat == 0 else raw.p1).hp)
+                            receipt['confirmed_x'] = float(
+                                (raw.p2 if seat == 0 else raw.p1).x)
+                            receipt['confirmed_facing'] = int(
+                                (raw.p2 if seat == 0 else raw.p1).facing)
+            result = super()._observe(slot, raw, dropped, snapshot_validated=snapshot_validated)
+            if patched_at_start and opponent_start_edge:
+                # ApplySimpleState publishes a new native snapshot at this paused
+                # frame; the already captured render metadata still has the old
+                # player position. Reproject only that public fighter from the
+                # existing render and patched native position, then let the
+                # ordinary public/native alignment gate verify the pair.
+                from soku_rl.env.observation.animation import observe_animation
+                reader = self.readers[slot]
+                render = reader.image.read_state(int(raw.frameId), 10.)
+                player_index = 1-lanes[slot][1]
+                actual = raw.p1 if player_index == 0 else raw.p2
+                entities = list(render.players)
+                entities[player_index] = replace(entities[player_index],
+                    x=float(actual.x), y=float(actual.y), facing=int(actual.facing))
+                render = replace(render, players=tuple(entities))
+                result = replace(result, observations=observe_animation(
+                    raw, render, reader.visibility, reader.animation_slots,
+                    reader.horizon, include_objects=not reader.animation_players_only))
+                reader.last_time_step = result
             if int(raw.frameId) == 0:
                 self.books[slot] = BO3FrameAccounting(lanes[slot][1], round_limit,
                                                        allow_terminal_double_ko=allow_terminal_double_ko,
@@ -164,6 +297,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                 life = self.lifecycle.pop(slot, None)
                 if life is not None:
                     life.close()
+                self.hp_patched_round.pop(slot, None)
+                self.hp_patch_receipts.pop(slot, None)
             return super()._close_slots(slots)
 
     return Batch()
@@ -229,6 +364,10 @@ class BO3World:
                 match_ordinal=self.counts[slot], world_seed=world_seed, opponent_seed=actor_seed)
             if getattr(self, 'damage_goal_hp', None) is not None:
                 self.context[slot]['damage_goal_hp'] = self.damage_goal_hp
+            if getattr(self, 'opponent_start_hp', 10000) != 10000:
+                self.context[slot]['opponent_start_hp'] = self.opponent_start_hp
+                if getattr(self, 'opponent_start_edge', False):
+                    self.context[slot]['opponent_start_edge'] = True
             self.context[slot]['phase'] = self.phase
             if world_seed != original_world_seed:
                 self.context[slot]['original_world_seed'] = original_world_seed
@@ -242,6 +381,10 @@ class BO3World:
         elapsed = time.perf_counter()-start
         for slot in slots:
             players = states[slot].diagnostics['shared_native_context'][0].players
+            if getattr(self, 'opponent_start_hp', 10000) != 10000:
+                self.context[slot]['native_pid'] = self.batch.processes[slot].pid
+                self.context[slot]['native_segment'] = int(
+                    self.batch.clients[slot].snapshot().latest.segmentId)
             if self.matchups is not None:
                 expected = [self.matchups[slot][f'player_{seat}']['character'] for seat in range(2)]
                 if [int(player['char']) for player in players] != expected:

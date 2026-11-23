@@ -37,6 +37,8 @@ from soku_rl.rl.factual_no_attention import NoAttentionPPO
 from soku_rl.rl.fast_rollout import fast_runtime
 from soku_rl.rl.frame_decisions import NativeDurationCallback
 from soku_rl.rl.passive_opponents import PassiveOpponent
+from soku_rl.rl.pressure_curriculum import HoldBackPolicy
+from soku_rl.rl.corner_guard_audit import CornerGuardAudit
 from soku_rl.rl.source_stream import atomic_json
 from soku_rl.rl.target_card_ppo import (OBSERVATION_WIDTH, TargetCardPPO, TargetCardPolicy,
                                       initialize_target_ppo)
@@ -256,6 +258,13 @@ class SlotAudit(Action63Audit):
         return keep_running
 
 
+def completed_start_hp_patches(games, patches):
+    completed = {(row['lane_id'], row['context']['native_pid'], row['context']['native_segment'])
+                 for row in games if row['context'].get('opponent_start_hp', 10000) != 10000}
+    return [patch for patch in patches
+            if (patch['slot'], patch['pid'], patch['segment']) in completed]
+
+
 def save(model, out, report):
     # Unique update+match checkpoints let prior verified attempts survive a crash.
     suffix = f"{len(report['games']):04d}-{model.num_timesteps:09d}"
@@ -305,6 +314,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
     if not slots:
         return model, stop_control.target is not None and len(report["games"]) >= stop_control.target
     books, terminals = {}, {}
+    guard_audits = {}
     round_profiles = {}
 
     def account(slot, native, timestep, step):
@@ -312,15 +322,22 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         frame = int(native.frameId)
         if frame == 0:
             books[slot] = CardUseAccounting(seat, int(native.segmentId))
+            if getattr(args, 'guard_audit', False):
+                guard_audits[slot] = CornerGuardAudit(1-seat)
             if args.stop_at is not None:
                 round_profiles[slot] = []
         details = timestep.diagnostics
         book = books[slot]
         book.observe(frame, details["shared_native_context"][0].players, details.get("native_combat_events"),
                      complete="native_combat_events" in details)
+        if getattr(args, 'guard_audit', False):
+            guard_audits[slot].observe(native, details.get('native_combat_events'), step,
+                                       batch.books[slot].adapter.accounting.rounds)
         if step.terminated:
             terminals[slot] = book
             world.card_counts[slot] = book.summary()
+            if getattr(args, 'guard_audit', False):
+                world.card_counts[slot]['guard_audit'] = guard_audits[slot].summary()
         if args.stop_at is not None:
             now = time.perf_counter()
             rows = round_profiles[slot]
@@ -342,12 +359,17 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
 
     damage_goal = getattr(args, 'damage_goal_hp', None) if role == 'MarisaPassive' else None
     batch = native_batch(getattr(args, "round_limit", None), lanes=lanes,
-                         allow_terminal_double_ko=True, damage_goal_hp=damage_goal, frame_hook=account)
+                         allow_terminal_double_ko=True, damage_goal_hp=damage_goal, frame_hook=account,
+                         opponent_start_hp=getattr(args, 'opponent_start_hp', 10000),
+                         opponent_start_edge=getattr(args, 'opponent_start_edge', False))
+    batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
     batch.configure_observation(slot_observation_config(episode))
     try:
-        opponent = (PassiveOpponent(getattr(args, "passive_profile", "evasive_keepaway")) if role == "MarisaPassive" else
-                    OriginalGodPolicy(scripts, GOD_OPPONENTS[role][1]))
+        profile = getattr(args, 'passive_profile', 'evasive_keepaway')
+        opponent = (HoldBackPolicy(adaptive_guard=profile == 'corner_reactive_guard')
+                    if profile in ('corner_hold_back', 'corner_reactive_guard')
+                    else PassiveOpponent(profile)) if role == 'MarisaPassive' else OriginalGodPolicy(scripts, GOD_OPPONENTS[role][1])
         matchups = slot_matchups(episode, lanes) if role in ("YoumuGod", "CirnoGod") else None
         opponents = {role: opponent}
         world = BO3World(batch, episode, interface, opponents, args.seed, quotas, lanes=lanes, phase=phase,
@@ -356,6 +378,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          world_seed_overrides={(lane, ordinal): seed for idx, lane, ordinal, seed
                                                in report.get("world_seed_overrides", ()) if idx == phase})
         world.damage_goal_hp = damage_goal
+        world.opponent_start_hp = getattr(args, 'opponent_start_hp', 10000)
+        world.opponent_start_edge = getattr(args, 'opponent_start_edge', False)
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(lane_count)]
         raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)
@@ -459,6 +483,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 history.refresh(model)
             elif full:
                 history.refresh(model)
+            report['opponent_hp_patches'] = completed_start_hp_patches(world.games, batch.hp_patches)
             report["cycles"].append(dict(phase=phase + 1, matches=len(world.games), time=wall,
                                          sample_seconds=wall - timing["seconds"], update_seconds=timing["seconds"],
                                          refresh_seconds=time.perf_counter() - refreshed,
@@ -479,6 +504,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                      or (args.stop_at is None and not getattr(args, 'frozen', False)
                                          and model._n_updates <= starting_updates)))):
             raise RuntimeError("Phase did not produce its verified match quota and real PPO updates")
+        report['opponent_hp_patches'] = completed_start_hp_patches(world.games, batch.hp_patches)
         report["reset_receipts"].extend(dict(stage=phase + 1, **row) for row in world.resets)
         atomic_json(args.output / "report.json", report)
         validate_reset_receipts(world.resets)
@@ -543,8 +569,19 @@ def run(args):
     damage_goal = getattr(args, 'damage_goal_hp', None)
     if damage_goal is not None and (getattr(args, 'single_role', None) != 'MarisaPassive'
                                     or getattr(args, 'round_limit', None) != 7200
-                                    or getattr(args, 'passive_profile', None) != 'responsive_keepaway'):
-        raise ValueError('Damage goal requires 7200F single-role responsive passive')
+                                    or getattr(args, 'passive_profile', None) not in ('responsive_keepaway', 'corner_hold_back', 'corner_reactive_guard')):
+        raise ValueError('Damage goal requires 7200F single-role supported passive')
+    opponent_start_hp = getattr(args, 'opponent_start_hp', 10000)
+    opponent_start_edge = getattr(args, 'opponent_start_edge', False)
+    if (type(opponent_start_hp) is not int or not 1 <= opponent_start_hp <= 10000
+            or (opponent_start_hp != 10000 and (
+                getattr(args, 'single_role', None) != 'MarisaPassive'
+                or getattr(args, 'round_limit', None) != 7200
+                or damage_goal != 10000))):
+        raise ValueError('Reduced opponent start HP requires full-KO MarisaPassive BO3')
+    if (opponent_start_edge != (args.passive_profile in ('corner_hold_back', 'corner_reactive_guard'))
+            or (opponent_start_edge and opponent_start_hp != 500)):
+        raise ValueError('Corner hold-back requires 500 HP and native board-edge placement')
     total_matches = sum(budget for _, budget in phases)
     if any(budget % lane_count for _, budget in phases):
         raise ValueError("Every phase must divide equally across active lanes")
@@ -555,6 +592,10 @@ def run(args):
                       phase_plan=[list(phase) for phase in phases],
                       pause_between_stages=getattr(args, 'pause_between_stages', False),
                       damage_goal_hp=damage_goal)
+    if opponent_start_hp != 10000:
+        hashes['opponent_start_hp'] = opponent_start_hp
+    if opponent_start_edge:
+        hashes['opponent_start_edge'] = True
     initial = getattr(args, 'initial_checkpoint', None)
     artifact = getattr(args, 'oge_artifact', None)
     if initial:
@@ -605,6 +646,7 @@ def run(args):
                 raise ValueError("Model or RNG checkpoint changed")
         report.update(games=prior["games"] if checkpoint is None else saved["games"],
                       cycles=prior["cycles"], reset_receipts=prior["reset_receipts"],
+                      opponent_hp_patches=prior.get('opponent_hp_patches', []),
                       prior_errors=prior.get("prior_errors", []) + ([prior["error"]] if "error" in prior else []))
         if checkpoint is not None:
             report["checkpoint"] = checkpoint
@@ -680,6 +722,12 @@ def main():
     parser.add_argument("--expanded-roster", action="store_true", help="Use Youmu and Cirno blocks after the first 200 matches")
     parser.add_argument('--initial-checkpoint', type=Path, help='Verified packed checkpoint JSON for an independent trial')
     parser.add_argument('--single-role', choices=(*GOD_OPPONENTS, 'MarisaPassive'))
+    parser.add_argument('--opponent-start-hp', type=int, default=10000,
+                        help='Set passive opponent HP at the beginning of each native small round')
+    parser.add_argument('--opponent-start-edge', action='store_true',
+                        help='Place the low-HP hold-back opponent at its board edge every native round')
+    parser.add_argument('--guard-audit', action='store_true',
+                        help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--matches', type=int, default=200)
     parser.add_argument('--oge-artifact', type=Path)
     parser.add_argument('--gradient-audit', action='store_true')
@@ -688,7 +736,8 @@ def main():
     parser.add_argument('--frozen', action='store_true', help='No optimizer updates and all hints disabled')
     parser.add_argument('--lane-count', type=int, choices=(4, 6), default=4)
     parser.add_argument('--round-limit', type=int, choices=(7200,))
-    parser.add_argument('--passive-profile', choices=('evasive_keepaway', 'responsive_keepaway'),
+    parser.add_argument('--passive-profile', choices=('evasive_keepaway', 'responsive_keepaway',
+                                                     'corner_hold_back', 'corner_reactive_guard'),
                         default='evasive_keepaway')
     parser.add_argument('--damage-goal-hp', type=int, choices=(1000, 3000, 6000, 10000),
                         help='Native opponent forfeit after this much real damage in a passive round')

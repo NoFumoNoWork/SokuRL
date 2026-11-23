@@ -37,9 +37,12 @@ def potential_delta(before, after, terminal, coefficient, before_max=1000, after
 @dataclass(frozen=True)
 class HoldBackPolicy:
     crouch: bool = False
+    adaptive_guard: bool = False
 
     @property
     def name(self):
+        if self.adaptive_guard:
+            return "continuous-reactive-back-guard"
         return "continuous-crouch-back" if self.crouch else "continuous-standing-back"
 
     @property
@@ -50,11 +53,19 @@ class HoldBackPolicy:
         return self
 
     def act(self, observation):
-        own = decode_shared(observation, schema=SCHEMA).players[0]
+        players = decode_shared(observation, schema=SCHEMA).players
+        own = players[0]
         facing = int(own['dir'])
         if facing not in (-1, 1):
             raise ValueError("Invalid existing facing")
-        return NativeTeacherInput(encode_action((-facing, int(self.crouch), 0, 0, 0, 0, 0, 0)))
+        crouch = self.crouch
+        if self.adaptive_guard:
+            # The reviewed God guard fragment chooses down-back on native
+            # attack flag 32768 and standing back on 16384. Keep the back key
+            # throughout; crouch by default to cover low threats at rest.
+            flags = int(players[1]['aflags'])
+            crouch = not (bool(flags & 16384) and not bool(flags & 32768))
+        return NativeTeacherInput(encode_action((-facing, int(crouch), 0, 0, 0, 0, 0, 0)))
 
 
 class PressureLedger:
