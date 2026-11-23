@@ -583,22 +583,35 @@ def run(args):
             phases = tuple(tuple(row) for row in prior["phase_plan"])
         if safety_frames is None:
             safety_frames = prior.get("safety_frames")
-        checkpoint = prior["checkpoint"]
         can_resume = prior["status"] in ("FAILED", "STOPPED")
-        if (not can_resume or not prior["native_closed"] or prior["inputs"] != hashes
-                or sha256(checkpoint["path"]) != checkpoint["sha256"]):
+        if not can_resume or not prior.get("native_closed") or prior["inputs"] != hashes:
             raise ValueError("Resume requires a matching stopped or failed run")
-        saved = read(Path(checkpoint["path"]))
-        validate_curriculum(saved["games"], phases, lane_count)
-        if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
-            raise ValueError("Model or RNG checkpoint changed")
-        report.update(games=saved["games"], checkpoint=checkpoint, cycles=prior["cycles"],
-                      reset_receipts=prior["reset_receipts"],
+        checkpoint = prior.get("checkpoint")
+        if checkpoint is None:
+            if prior["games"] or not initial or "initial_checkpoint" not in prior:
+                raise ValueError("Zero-game resume requires an unchanged initial checkpoint")
+            source = prior["initial_checkpoint"]
+            if source["path"] != str(initial.resolve()) or sha256(source["path"]) != source["sha256"]:
+                raise ValueError("Initial checkpoint changed")
+            saved = read(initial)
+            if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
+                raise ValueError("Initial model or RNG changed")
+        else:
+            if sha256(checkpoint["path"]) != checkpoint["sha256"]:
+                raise ValueError("Checkpoint changed")
+            saved = read(Path(checkpoint["path"]))
+            validate_curriculum(saved["games"], phases, lane_count)
+            if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
+                raise ValueError("Model or RNG checkpoint changed")
+        report.update(games=prior["games"] if checkpoint is None else saved["games"],
+                      cycles=prior["cycles"], reset_receipts=prior["reset_receipts"],
                       prior_errors=prior.get("prior_errors", []) + ([prior["error"]] if "error" in prior else []))
+        if checkpoint is not None:
+            report["checkpoint"] = checkpoint
         if 'initial_checkpoint' in prior:
             report['initial_checkpoint'] = prior['initial_checkpoint']
         target = stop_control.read()
-        if target is not None and target <= len(saved["games"]) and prior["status"] == "STOPPED":
+        if target is not None and target <= len(report["games"]) and prior["status"] == "STOPPED":
             return
         model = Path(saved["model"])
     else:
