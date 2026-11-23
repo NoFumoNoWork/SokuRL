@@ -7,7 +7,7 @@ import pytest
 
 from sokurl_platform.bridge_shared import RawFrameState
 from sokurl_platform.human_session import HumanMatchSnapshot
-from soku_rl.rl.bo3_training_env import (BO3FrameAccounting, BO3World, retire_lanes,
+from soku_rl.rl.bo3_training_env import (_start_patch_overwritten, BO3FrameAccounting, BO3World, retire_lanes,
     match_inventory, native_batch, validate_new_match_inventory)
 from train_bo3_cards import budget, SETTINGS
 
@@ -17,6 +17,17 @@ def facts(frame=0, hp=(10000,10000), scores=(0,0), round=0, final=False):
     raw.segmentId=1; raw.frameId=frame;raw.sceneId=5;raw.roundId=round;raw.battleMode=3
     raw.p1.hp,raw.p2.hp=hp
     return HumanMatchSnapshot(5,'postmatch' if final else 'battle',1,round,scores,0,0,frame,False),raw
+
+
+def test_start_patch_allows_small_hp_gain_but_catches_native_intro_reset():
+    observed = SimpleNamespace(hp=508, x=40., y=0., facing=1)
+    args = dict(frame=7441, patched_frame=7433, edge=True, expected_x=40., expected_facing=1)
+    assert not _start_patch_overwritten(observed, **args)
+    observed.hp = 10000
+    assert _start_patch_overwritten(observed, **args)
+    observed.hp = 500
+    observed.x = 480.
+    assert _start_patch_overwritten(observed, **dict(args, frame=7435))
 
 
 @pytest.mark.parametrize('seat',[0,1])

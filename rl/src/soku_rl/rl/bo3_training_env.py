@@ -22,6 +22,14 @@ LANES = (("MarisaGod", 0), ("MarisaGod", 1),
          ("MarisaPassive", 0), ("MarisaPassive", 1))
 
 
+def _start_patch_overwritten(observed, *, frame, patched_frame, edge, expected_x, expected_facing):
+    """Detect the native intro refill without treating ordinary HP gains as a reset."""
+    return (int(observed.hp) == 10000 or
+            (frame <= patched_frame+2 and edge and
+             (float(observed.x) != expected_x or float(observed.y) != 0.
+              or int(observed.facing) != expected_facing)))
+
+
 def bo3_seeds(master, slot, ordinal, phase=0, *, paired=False):
     """Same world and opponent RNG for adjacent seats of a six-lane pair."""
     entropy = [master, slot // 2 if paired else slot, ordinal]
@@ -219,10 +227,10 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                         if (corner_opening_distance and receipt['opening_placed_frame'] is None
                                 and frame >= receipt['frame']+61 and int(observed.hp) != 10000):
                             raise RuntimeError('Native intro did not reset before opening placement')
-                        unstable = (int(observed.hp) > opponent_start_hp or
-                                    (frame <= receipt['frame']+2 and opponent_start_edge and
-                                     (float(observed.x) != expected_x or float(observed.y) != 0.
-                                      or int(observed.facing) != expected_facing)))
+                        unstable = _start_patch_overwritten(
+                            observed, frame=frame, patched_frame=receipt['frame'],
+                            edge=opponent_start_edge, expected_x=expected_x,
+                            expected_facing=expected_facing)
                         if unstable:
                             if (frame > receipt['frame']+120 or int(own.hp) != 10000
                                     or int(observed.hp) not in (opponent_start_hp, 10000)):
