@@ -118,7 +118,8 @@ def main():
         last_job = None
         last_progress = time.time()
         gap_since = None
-        seen_milestones = set()
+        # Resumed schedulers already have receipts for earlier milestones.
+        seen_milestones = set(read(args.output / 'manifest.json').get('milestone_checkpoints', {}))
         anomaly_sent = False
         while worker.poll() is None:
             manifest = read(args.output / 'manifest.json')
