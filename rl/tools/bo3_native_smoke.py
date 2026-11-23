@@ -41,6 +41,18 @@ def reopen_private_game(game, evidence):
         elif file_hash(target)!=digest: raise RuntimeError('Private archive hash differs')
     bind_private_th105(game)
     (evidence/'previous-runtime-owner.json').write_text(json.dumps(spec,indent=2))
+    receipt = game/'private-archive-cleanup.json'
+    if receipt.exists():
+        prior_receipt = json.loads(receipt.read_text(encoding='utf-8'))
+        if (prior_receipt.get('status') != 'REMOVED_PRIVATE_ARCHIVES'
+                or prior_receipt.get('source_game_modified') is not False):
+            raise RuntimeError('Prior private cleanup receipt is invalid')
+        data = receipt.read_bytes()
+        previous = evidence/f'previous-private-archive-cleanup-{hashlib.sha256(data).hexdigest()[:12]}.json'
+        if previous.exists() and previous.read_bytes() != data:
+            raise RuntimeError('Prior private cleanup evidence differs')
+        previous.write_bytes(data)
+        receipt.unlink()
     marker.unlink()
     register_cleanup(game)
 

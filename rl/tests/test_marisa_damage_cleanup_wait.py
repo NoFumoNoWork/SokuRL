@@ -1,10 +1,14 @@
 """A finished BO3 child may precede its independent archive-cleanup receipt."""
 import json
+import hashlib
 import threading
 import time
 
 import pytest
+import psutil
 
+import bo3_native_smoke
+import runtime_storage
 from run_marisa_damage_curriculum import await_cleanup_receipt
 
 
@@ -30,3 +34,34 @@ def test_missing_cleanup_receipt_fails_with_child_identity(tmp_path):
     child.mkdir()
     with pytest.raises(RuntimeError, match='child: private archive cleanup receipt'):
         await_cleanup_receipt(child, timeout_seconds=0)
+
+
+def test_reopen_archives_prior_receipt_before_new_owner(tmp_path, monkeypatch):
+    game = tmp_path/'game'
+    evidence = tmp_path/'evidence'
+    (game/'modules/SokuRLBridge').mkdir(parents=True)
+    evidence.mkdir()
+    bridge = game/'modules/SokuRLBridge/SokuRLBridge.dll'
+    archive = game/'th123a.dat'
+    bridge.write_bytes(b'bridge')
+    archive.write_bytes(b'archive')
+    digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    marker = game/'private-runtime-owner.json'
+    marker.write_text(json.dumps(dict(game=str(game), bridge_sha256=digest(bridge),
+                                      owner={'pid': 1, 'created': 1},
+                                      archives={'th123a.dat': digest(archive)})))
+    receipt = game/'private-archive-cleanup.json'
+    receipt.write_text(json.dumps(dict(status='REMOVED_PRIVATE_ARCHIVES',
+                                       source_game_modified=False)))
+    monkeypatch.setattr(runtime_storage, 'owner_alive', lambda _: False)
+    monkeypatch.setattr(runtime_storage, 'ARCHIVES', ('th123a.dat',))
+    monkeypatch.setattr(runtime_storage, 'bind_private_th105', lambda _: None)
+    monkeypatch.setattr(runtime_storage, 'register_cleanup',
+                        lambda _: marker.write_text('new owner'))
+    monkeypatch.setattr(psutil, 'process_iter', lambda _: [])
+
+    bo3_native_smoke.reopen_private_game(game, evidence)
+
+    assert not receipt.exists()
+    assert marker.read_text() == 'new owner'
+    assert len(list(evidence.glob('previous-private-archive-cleanup-*.json'))) == 1
