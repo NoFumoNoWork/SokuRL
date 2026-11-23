@@ -226,7 +226,13 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                         if unstable:
                             if (frame > receipt['frame']+120 or int(own.hp) != 10000
                                     or int(observed.hp) not in (opponent_start_hp, 10000)):
-                                raise RuntimeError('Opponent start state changed after native patch')
+                                raise RuntimeError(
+                                    'Opponent start state changed after native patch: '
+                                    f'slot={slot} segment={int(raw.segmentId)} round={round_id} '
+                                    f'frame={frame} patched_frame={receipt["frame"]} '
+                                    f'own_hp={int(own.hp)} opponent_hp={int(observed.hp)} '
+                                    f'opponent_x={float(observed.x)} opponent_y={float(observed.y)} '
+                                    f'opponent_facing={int(observed.facing)}')
                             client = self.clients[slot]
                             before = client.snapshot()
                             if (before.run_state_name != 'PAUSED' or before.game_frame != frame
