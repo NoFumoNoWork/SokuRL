@@ -359,6 +359,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
 
     damage_goal = getattr(args, 'damage_goal_hp', None) if role == 'MarisaPassive' else None
     batch = native_batch(getattr(args, "round_limit", None), lanes=lanes,
+                         timeout=120. if len(lanes) == 6 else 45.,
                          allow_terminal_double_ko=True, damage_goal_hp=damage_goal, frame_hook=account,
                          opponent_start_hp=getattr(args, 'opponent_start_hp', 10000),
                          opponent_start_edge=getattr(args, 'opponent_start_edge', False),
