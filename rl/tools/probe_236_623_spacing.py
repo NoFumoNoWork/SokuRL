@@ -37,15 +37,23 @@ def schedules(phase):
 def run_case(probe, compiler, name, decisions, horizon=120, repeat_period=None,
              single_delay=None, repeat_filter='all', neutral_prefix=0,
              composite_back_down=False, long6_button_offset=None,
-             hold_button6=False):
+             hold_button6=False, preamble_motion=None, preamble_hold=None):
     probe.reset()
     probe.place('whiff', '5B')
     states = probe.snapshot()
     controllers = [Action63Controller(compiler) for _ in states]
-    if neutral_prefix or composite_back_down or long6_button_offset is not None or hold_button6:
+    if (neutral_prefix or composite_back_down or long6_button_offset is not None
+            or hold_button6 or preamble_motion):
         for controller in controllers:
             original = controller.compiler.program
             controller.compiler.program = lambda command, original=original: (
+                (*((Keys(d, '', 2, 1) for d in (4, 1, 2, 3)) if preamble_motion == '236B'
+                    else (Keys(d, '', 2, 1) for d in (6, 3, 2, 1))),
+                 *((Keys(6 if preamble_motion == '236B' else 4, '', preamble_hold, 1),)
+                   if preamble_hold else ()),
+                 Keys(6 if preamble_motion == '236B' else 4, 'B', 2, 1),
+                 Keys(5, '', 1, 1))
+                if command == preamble_motion else
                 (Keys(5, '', neutral_prefix, 1), *original(command))
                 if command == '236B' and neutral_prefix else
                 (Keys(2, '', 1, 1), Keys(3, '', 1, 1),
@@ -114,7 +122,8 @@ def main():
                                              'forwardbuffer', 'between236back',
                                              'between236neutral', 'composite41',
                                              'long6', 'long6_after',
-                                             'long6_edge', 'long6_holdb'), default='pilot')
+                                             'long6_edge', 'long6_holdb',
+                                             'preamble'), default='pilot')
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists() or not output.is_relative_to(ROOT/'rl/runs'):
@@ -167,6 +176,13 @@ def main():
                   for start, decisions in (('cold236', ('236B',)),
                                            ('forward236', ('6move', '236B')))]
                   if args.phase == 'long6_holdb' else
+                 [(f'{start}_{suffix}', decisions, None, None, 'all')
+                  for start, decisions in (('cold236', ('236B',)),
+                                           ('forward236', ('6move', '236B')),
+                                           ('cold214', ('214B',)),
+                                           ('back214', ('4move', '214B')))
+                  for suffix in ('baseline', 'prep0', 'prep2', 'prep4')]
+                  if args.phase == 'preamble' else
                  [(name, decisions, None, None, 'all') for name, decisions in (
                      ('forward_back4_236', ('6move', '4move', '236B')),
                      ('forward_back2_down2_236', ('6move', '4move', '236B')),
@@ -204,6 +220,8 @@ def main():
             neutral_prefix = int(name.rsplit('neutral', 1)[1]) if args.phase in ('buffered', 'forwardbuffer') else 0
             composite_back_down = 'back2_down2' in name
             hold_button6 = name.endswith('holdB6')
+            preamble_motion = ('236B' if '236' in name else '214B') if '_prep' in name else None
+            preamble_hold = int(name.rsplit('prep', 1)[1]) if preamble_motion else None
             long6_button_offset = ({'early': 0, 'middle': 2, 'late': 4,
                                     'delay6': 6, 'delay8': 8, 'delay10': 10,
                                     'delay11': 11,
@@ -216,7 +234,9 @@ def main():
                             neutral_prefix=neutral_prefix,
                             composite_back_down=composite_back_down,
                             long6_button_offset=long6_button_offset,
-                            hold_button6=hold_button6)
+                            hold_button6=hold_button6,
+                            preamble_motion=preamble_motion,
+                            preamble_hold=preamble_hold)
             file = output/f'{index:02d}-{name}.json.gz'
             with gzip.open(file, 'wt', encoding='utf-8') as stream:
                 json.dump(rows, stream)
@@ -226,6 +246,8 @@ def main():
                 composite_back_down=composite_back_down,
                 long6_button_offset=long6_button_offset,
                 hold_button6=hold_button6,
+                preamble_motion=preamble_motion,
+                preamble_hold_frames=preamble_hold,
                 file=file.name,
                 sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
                 characters=[dict(character=row['character'], accepted=row['accepted'],
