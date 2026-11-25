@@ -16,9 +16,7 @@ from soku_rl.rl.source_stream import atomic_json
 
 ROOT = Path(__file__).resolve().parents[2]
 SHANGHAI = timezone(timedelta(hours=8))
-FIRST_READ = ('先读 AGENTS.md、EXPERIENCE.md（EXP）和 PLAN.md，对照已记录错误，避免重犯。'
-              '先查全局与任务唤醒日志和实际账本。把所有积压事项一次处理完，逐条写回处理回执；'
-              '后续排队送达的已处理事件按 ID 跳过。')
+FIRST_READ = '核实际账本、进程和未处理事件；按 PLAN 推进，已处理 ID 跳过。'
 
 
 def read(path):
@@ -45,8 +43,7 @@ def emit(folder, number, kind, detail):
     if path.exists():
         return
     timestamp = datetime.now(SHANGHAI).isoformat(timespec='seconds')
-    message = (f'【自动唤醒】{timestamp} 第 {number} 次，{event_id}。{FIRST_READ}'
-               f' 全局与任务日志目录 {folder.parent}，本条 {path}。{detail}')
+    message = f'【自动唤醒】{event_id}。{detail} {FIRST_READ}'
     atomic_json(path, dict(id=event_id, number=number, timestamp=timestamp, kind=kind,
                            message=message, queued=False, deliveries=[]))
 
@@ -70,7 +67,7 @@ def task(folder, command, ledger):
             code = process.wait()
             reason = ('正常退出' if code == 0 else '报错或被终止')
     finally:
-        emit(folder, 1, 'terminal', f'长任务{reason}，退出码 {code}。核对账本 {ledger}、日志和回收回执后执行 PLAN 下一步。')
+        emit(folder, 1, 'terminal', f'长任务{reason}，退出码 {code}。核对最终账本、各路和私有回收；按 PLAN 接续。')
     return code
 
 
@@ -80,7 +77,7 @@ def poll(root, cli, thread):
         if owner_path.is_file() and not (folder/'000001.json').exists():
             state = read(owner_path)
             if time.time() - state['written'] >= 15 and not any(alive(state[key]) for key in ('worker', 'supervisor')):
-                emit(folder, 1, 'terminal', f'长任务及其监督进程已退出，账本 {state["ledger"]}。先核对终态和回收。')
+                emit(folder, 1, 'terminal', '长任务及监督进程已退出。核对最终账本、各路和私有回收；按 PLAN 接续。')
         for path in sorted(folder.glob('[0-9]*.json')):
             event = read(path)
             if event['queued'] or (folder/f'{event["id"]}.handled').exists():
@@ -95,6 +92,7 @@ def poll(root, cli, thread):
                                         cwd=ROOT, capture_output=True, encoding='utf-8', errors='replace', timeout=30)
                 receipt.update(code=result.returncode, stdout=result.stdout, stderr=result.stderr)
                 event['queued'] = result.returncode == 0 and 'Queued message' in result.stdout
+                event['resume_requested'] = event['queued'] and 'could not resume thread' not in result.stderr
             except (OSError, subprocess.TimeoutExpired) as error:
                 receipt['error'] = str(error)
             attempts.append(receipt)
@@ -118,8 +116,7 @@ def watch(root, cli, thread, first_delay):
                  if previous else time.time() + first_delay)
     while not (root/'STOP').exists():
         if time.time() >= next_tick:
-            plan = (ROOT/'PLAN.md').read_text(encoding='utf-8-sig').split('\n## ', 2)[1]
-            emit(folder, number, 'hourly', f'总体计划和现阶段要求如下。按实际进度继续。\n\n{plan}')
+            emit(folder, number, 'hourly', '全局巡检：核当前任务、各路有效进度与异常；到门槛后验账并接续。')
             number += 1
             next_tick = time.time() + 3600
         poll(root, cli, thread)

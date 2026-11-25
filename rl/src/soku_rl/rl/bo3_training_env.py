@@ -16,6 +16,8 @@ from soku_rl.pomg import Outcome
 from .bo3_contract import BO3Config
 from .bo3_native_adapter import NativeBO3Adapter
 from .bo3_result_reward import BO3ResultReward, BO3ResultRewardConfig
+from .pressure_curriculum import spirit_potential
+from .pressure_signed import signed_spirit
 
 RESULT_REWARD = BO3ResultRewardConfig(-10000., 10000., -10000., 10000.)
 LANES = (("MarisaGod", 0), ("MarisaGod", 1),
@@ -61,21 +63,30 @@ def validate_new_match_inventory(players, cold):
 
 class BO3FrameAccounting:
     def __init__(self, seat, round_limit=7200, *, allow_terminal_double_ko=False,
-                 damage_goal_hp=None, spirit_cap_recovery_loss=False):
+                 damage_goal_hp=None, spirit_cap_recovery_loss=False, wins_required=2,
+                 opponent_spirit_coefficient=0.):
+        spirit_potential(800, opponent_spirit_coefficient, 800)
         self.seat = seat
         self.adapter = NativeBO3Adapter(seat, BO3Config(round_limit_frames=round_limit,
+                                                        wins_required=wins_required,
                                                         allow_terminal_double_ko=allow_terminal_double_ko,
                                                         damage_goal_hp=damage_goal_hp,
                                                         spirit_cap_recovery_loss=spirit_cap_recovery_loss))
-        self.results = BO3ResultReward(seat, RESULT_REWARD)
+        self.results = BO3ResultReward(seat, RESULT_REWARD, wins_required=wins_required)
         self.net_hp = 0.
         self.total = 0.
         self.damage_dealt = self.damage_taken = 0
         self.round_reward = 0.
         self.round_net_hp = 0.
         self.round_rewards = []
+        self.opponent_spirit_coefficient = opponent_spirit_coefficient
+        self.opponent_spirit_potential = None
+        self.opponent_spirit_initial = None
+        self.opponent_spirit_total = 0.
+        self.round_opponent_spirit_total = 0.
 
-    def observe(self, status, raw, *, synthetic=False, spirit_cap_recovered=False):
+    def observe(self, status, raw, *, synthetic=False, spirit_cap_recovered=False,
+                opponent_spirit_ready=False):
         book = self.adapter.accounting
         previous = book.last
         active = previous is not None and book.phase == 'battle' and book.pending is None
@@ -89,7 +100,25 @@ class BO3FrameAccounting:
             delta = tuple(max(0, hp[i])-max(0, previous.hp[i]) for i in (0, 1))
             net = float(delta[self.seat]-delta[1-self.seat])
         result = self.results.step(step)
-        reward = net/RESULT_REWARD.scale_hp + result.reward
+        pressure = 0.
+        if self.opponent_spirit_coefficient and 'round_finished' in step.events:
+            if self.opponent_spirit_potential is not None:
+                pressure = -self.opponent_spirit_potential
+            self.opponent_spirit_potential = None
+        elif self.opponent_spirit_coefficient and opponent_spirit_ready and not synthetic:
+            opponent = raw.p2 if self.seat == 0 else raw.p1
+            current = spirit_potential(max(0, signed_spirit(opponent.spirit)),
+                                       self.opponent_spirit_coefficient,
+                                       int(opponent.maxSpirit))
+            if self.opponent_spirit_potential is None and active:
+                self.opponent_spirit_initial = current
+                self.opponent_spirit_potential = current
+            elif active and 'round_started' not in step.events:
+                pressure = current - self.opponent_spirit_potential
+                self.opponent_spirit_potential = current
+        reward = net/RESULT_REWARD.scale_hp + result.reward + pressure
+        self.opponent_spirit_total += pressure
+        self.round_opponent_spirit_total += pressure
         self.net_hp += net
         self.total += reward
         self.damage_dealt += step.damage_dealt
@@ -99,18 +128,24 @@ class BO3FrameAccounting:
         if 'round_finished' in step.events:
             settled = self.adapter.accounting.rounds[-1]
             settled.update(reward=self.round_reward, signed_net_hp=self.round_net_hp,
-                           match_terminal_reward=result.match_terminal_hp/RESULT_REWARD.scale_hp)
+                           match_terminal_reward=result.match_terminal_hp/RESULT_REWARD.scale_hp,
+                           opponent_spirit_shaping=self.round_opponent_spirit_total)
             self.round_rewards.append(self.round_reward)
             self.round_reward = self.round_net_hp = 0.
+            self.round_opponent_spirit_total = 0.
         if step.terminated and not np.isclose(sum(self.round_rewards), self.total, rtol=0, atol=1e-9):
             raise RuntimeError('Settled round rewards do not sum to match reward')
-        return step, reward, dict(signed_net_hp=net, **asdict(result))
+        return step, reward, dict(signed_net_hp=net, opponent_spirit_shaping=pressure,
+                                  opponent_spirit_shaping_total=self.opponent_spirit_total,
+                                  opponent_spirit_initial=self.opponent_spirit_initial,
+                                  **asdict(result))
 
 
 def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, compact_observations=False,
                  allow_terminal_double_ko=False, damage_goal_hp=None, opponent_start_hp=10000,
-                 opponent_start_edge=False, corner_opening_distance=0,
-                 opponent_start_spirit_cap=None, spirit_cap_recovery_loss=False):
+                 opponent_start_edge=False, corner_opening_distance=0, wins_required=2,
+                 opponent_start_spirit_cap=None, spirit_cap_recovery_loss=False,
+                 opponent_spirit_coefficient=0.):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -128,6 +163,9 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
     if type(spirit_cap_recovery_loss) is not bool or (spirit_cap_recovery_loss and
                                                      opponent_start_spirit_cap != 800):
         raise ValueError('Cap recovery loss requires the 800-cap opening')
+    spirit_potential(800, opponent_spirit_coefficient, 800)
+    if opponent_spirit_coefficient and not spirit_cap_recovery_loss:
+        raise ValueError('Opponent spirit shaping requires the bounded 800-cap opening')
     if type(opponent_start_edge) is not bool or (opponent_start_edge and opponent_start_hp == 10000):
         raise ValueError('Edge placement requires explicitly reduced opponent HP')
     if (type(corner_opening_distance) is not int
@@ -341,15 +379,21 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                 reader.last_time_step = result
             if int(raw.frameId) == 0:
                 self.books[slot] = BO3FrameAccounting(lanes[slot][1], round_limit,
+                                                       wins_required=wins_required,
                                                        allow_terminal_double_ko=allow_terminal_double_ko,
                                                        damage_goal_hp=damage_goal_hp,
-                                                       spirit_cap_recovery_loss=spirit_cap_recovery_loss)
+                                                       spirit_cap_recovery_loss=spirit_cap_recovery_loss,
+                                                       opponent_spirit_coefficient=opponent_spirit_coefficient)
             book = self.books[slot]
             receipt = self.hp_patch_receipts.get(slot)
             recovered = bool(spirit_cap_recovery_loss and receipt is not None and
                              int(raw.frameId) > receipt['frame']+120 and
                              int((raw.p2 if lanes[slot][1] == 0 else raw.p1).maxSpirit) >= 1000)
-            step, reward, parts = book.observe(status, raw, spirit_cap_recovered=recovered)
+            pressure_ready = bool(opponent_spirit_coefficient and receipt is not None and
+                                  receipt['opening_placed_frame'] is not None and
+                                  int(raw.frameId) >= receipt['opening_placed_frame'])
+            step, reward, parts = book.observe(status, raw, spirit_cap_recovered=recovered,
+                                               opponent_spirit_ready=pressure_ready)
             if recovered and step.request_forfeit:
                 receipt['spirit_cap_recovered_frame'] = int(raw.frameId)
             if step.truncated:

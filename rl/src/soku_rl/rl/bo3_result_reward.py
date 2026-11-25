@@ -48,12 +48,15 @@ class BO3ResultReward:
     Zero coefficients explicitly disable their terms. To penalize a forfeit
     numerically, choose a strictly negative round_forfeit_hp, not merely zero.
     """
-    def __init__(self, student_seat, config):
+    def __init__(self, student_seat, config, *, wins_required=2):
         if type(student_seat) is not int or student_seat not in (0, 1):
             raise ValueError('Explicit student seat required')
         if not isinstance(config, BO3ResultRewardConfig):
             raise TypeError('Explicit BO3ResultRewardConfig required')
+        if type(wins_required) is not int or wins_required not in (1, 2):
+            raise ValueError('Round episode requires one or two native wins')
         self.student_seat, self.config = student_seat, config
+        self.wins_required = wins_required
         self.scores = (0, 0)
         self.seen = {}
 
@@ -87,10 +90,10 @@ class BO3ResultReward:
             return zero
         delta = tuple(n-o for n, o in zip(scores, self.scores))
         expected = (1, 1) if terminal_double_ko else tuple(int(seat == step.round_winner) for seat in (0, 1))
-        if max(self.scores) == 2 or delta != expected:
+        if max(self.scores) == self.wins_required or delta != expected:
             raise ValueError('Exactly one chronological native score increment required')
         winner = scores.index(2) if terminal_double_ko else step.round_winner
-        final = scores[winner] == 2
+        final = scores[winner] == self.wins_required
         if (match_end != final or step.terminated != final
                 or (final and (step.truncated or step.match_winner != winner))
                 or (not final and step.match_winner is not None)):

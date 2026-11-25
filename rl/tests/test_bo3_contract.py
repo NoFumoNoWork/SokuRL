@@ -24,6 +24,18 @@ def test_terminal_requirement_rolls_back_proposed_round_and_can_retry():
     assert len(book.rounds) == 1
 
 
+def test_one_native_score_ends_opt_in_round_episode_before_bo3_postmatch():
+    book = BO3Accounting(0, BO3Config(round_limit_frames=900, wins_required=1))
+    book.observe(fact())
+    assert book.observe(fact(900)).request_forfeit
+    book.observe(fact(900, hp=(0, 10000)), synthetic_hp_zero=True)
+    step = book.observe(fact(901, round=1, scores=(0, 1), hp=(0, 10000)),
+                        synthetic_hp_zero=True)
+    assert step.terminated and step.match_winner == 1
+    assert step.events[-2:] == ('round_finished', 'match_finished')
+    assert len(book.rounds) == 1 and book.rounds[0]['reason'] == 'timeout'
+
+
 @pytest.mark.parametrize('seat', [0,1])
 @pytest.mark.parametrize('hp', [(10000,1),(1,10000),(5000,5000)])
 def test_timeout_always_forfeits_student_and_never_fabricates_score(seat,hp):

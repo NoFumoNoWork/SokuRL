@@ -20,7 +20,11 @@ from soku_rl.env.hisouten_env import EpisodeConfig
 from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
 from soku_rl.rl.action63 import Action63View
 from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, native_batch, retire_lanes
+from soku_rl.rl.card_hand_residual import FrozenAction63WithRecurrentCards, RecurrentCardResidual, confirmed_card_history
+from soku_rl.rl.card_use_accounting import CardUseAccounting
 from soku_rl.rl.cross_teaching import OriginalGodPolicy
+from soku_rl.rl.danger_contract import FIGHTER_WIDTH
+from soku_rl.rl.factual65_policy import Action65View
 from soku_rl.rl.factual_history_ppo import FactualHistoryPPO, FactualHistoryView
 from soku_rl.rl.factual_no_attention import NoAttentionPPO
 from soku_rl.rl.fast_rollout import fast_runtime
@@ -38,6 +42,19 @@ def sha(path):
 
 
 def evaluation_arms(args, original, migrated):
+    if args.card_bc_report is not None:
+        if args.reference is None or args.training_report is not None or args.holdout_export is not None:
+            raise ValueError('Card BC needs the fixed native reference without unrelated PPO evaluation options')
+        training = json.loads(args.card_bc_report.read_bytes())
+        reference = json.loads(args.reference.read_bytes())
+        checkpoint = training['checkpoint']
+        path = Path(checkpoint['path'])
+        if (training['status'] != 'COMPLETE' or training['inputs'].get(str(original.resolve())) != sha(original)
+                or sha(path) != checkpoint['sha256'] or reference['status'] != 'COMPLETE'
+                or not reference['native_closed'] or not reference['bridge_verified']
+                or len(reference['arms']['original']['games']) != 8):
+            raise ValueError('Card BC weights or native reference differ from the completed receipts')
+        return reference['seed'], {'original': reference['arms']['original']}, [('card_bc', FactualHistoryPPO, path)]
     if args.training_report is None and args.reference is None:
         return args.seed, {}, [('original', FactualHistoryPPO, original), ('pooled', NoAttentionPPO, migrated)]
     if args.training_report is None or args.reference is None:
@@ -106,6 +123,8 @@ def run(args):
     for key in ('SOKURL_FAST_RESET_PROVIDER', 'SOKURL_FIXED_WEATHER', 'SOKURL_ISOLATED_GAME_ROOT',
                 'SOKURL_COMBAT_EVENTS', 'SOKURL_COMBAT_PROVENANCE_V10'):
         os.environ.pop(key, None)
+    if args.card_bc_report is not None:
+        os.environ.update(SOKURL_COMBAT_EVENTS='1', SOKURL_COMBAT_PROVENANCE_V10='1', SOKURL_WEATHER_HP_AUDIT='1')
     path = out/'report.json'
     report = dict(status='PREPARING', seed=seed, arms=prior_arms, optimizer_steps=0, matches_per_lane=2)
     if args.reference:
@@ -123,25 +142,49 @@ def run(args):
         with fast_runtime(), torch.inference_mode():
             for name, cls, model_path in arms:
                 model_digest = sha(model_path)
-                model = cls.load(model_path, device='cpu')
+                use_cards = name == 'card_bc'
+                model = cls.load(original if use_cards else model_path, device='cpu')
                 policy = model.policy
                 policy.set_training_mode(False)
                 counters = model.num_timesteps, model._n_updates
-                batch = native_batch(None, lanes=LANES, allow_terminal_double_ko=True)
+                books = {}
+
+                def account(slot, native, timestep, step):
+                    seat = LANES[slot][1]
+                    frame = int(native.frameId)
+                    if frame == 0:
+                        books[slot] = CardUseAccounting(seat, int(native.segmentId))
+                    details = timestep.diagnostics
+                    books[slot].observe(frame, details['shared_native_context'][0].players,
+                                        details.get('native_combat_events'), complete='native_combat_events' in details)
+                    if step.terminated:
+                        world.card_counts[slot] = books[slot].summary()
+
+                if use_cards:
+                    head = RecurrentCardResidual(policy)
+                    head.load_state_dict(torch.load(model_path, map_location='cpu', weights_only=True)['head'])
+                    policy = FrozenAction63WithRecurrentCards(policy, head.eval())
+                batch = native_batch(None, lanes=LANES, allow_terminal_double_ko=True,
+                                     frame_hook=account if use_cards else None)
                 batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
                 batch.configure_observation(episode.backend_observation())
                 world = BO3World(batch, episode, interface, {'MarisaGod': OriginalGodPolicy(scripts, '01_marisa_main.ai')},
                                  seed, 2, lanes=LANES)
                 raw = BO3Vec(world)
-                view = FactualHistoryView(Action63View(raw, interface, scripts))
+                view_type = Action65View if use_cards else Action63View
+                view = FactualHistoryView(view_type(raw, interface, scripts))
                 obs = view.reset()
                 starts = np.ones(4, dtype=bool)
-                states = {i: tuple(torch.zeros(policy.lstm_hidden_state_shape) for _ in range(2)) for i in range(4)}
+                states = {i: tuple(torch.zeros(model.policy.lstm_hidden_state_shape) for _ in range(2)) for i in range(4)}
+                if use_cards:
+                    states = {slot: (state, None) for slot, state in states.items()}
                 rngs = {i: np.random.default_rng(np.random.SeedSequence([seed, i, 167])) for i in range(4)}
                 history = type('RetirementHistory', (), {})()
                 history.histories = [None]*4
                 arm = dict(games=world.games, resets=world.resets, policy_seconds=0.,
                            checkpoint=str(model_path), checkpoint_sha256=model_digest)
+                if use_cards:
+                    arm['card_attempts'] = dict(change=0, use=0)
                 report['arms'][name] = arm
                 atomic_json(path, report)
                 wall = time.perf_counter()
@@ -150,11 +193,21 @@ def run(args):
                     actions = []
                     before = time.perf_counter()
                     for i, slot in enumerate(raw.slots):
-                        dist, states[slot] = policy.get_distribution(torch.from_numpy(obs[i:i+1]), states[slot],
-                                                                    torch.tensor([float(starts[i])]))
+                        arguments = (torch.from_numpy(obs[i:i+1]), states[slot], torch.tensor([float(starts[i])]))
+                        if use_cards:
+                            book = books[slot]
+                            frame = int(obs[i, 8 + 2 * FIGHTER_WIDTH])
+                            if book.frame != frame or not book.available[book.student_seat]:
+                                raise RuntimeError('Card history is incomplete at the learner decision')
+                            used = confirmed_card_history(book.records, seat=book.student_seat, frames=[frame])
+                            arguments += (torch.from_numpy(used),)
+                        dist, states[slot] = policy.get_distribution(*arguments)
                         probabilities = dist.distribution.probs[0].numpy().astype(np.float64)
                         action = np.searchsorted(np.cumsum(probabilities/probabilities.sum()), rngs[slot].random(), side='right')
-                        actions.append(min(int(action), 62))
+                        action = min(int(action), len(probabilities)-1)
+                        actions.append(action)
+                        if use_cards and action >= 63:
+                            arm['card_attempts']['change' if action == 63 else 'use'] += 1
                     arm['policy_seconds'] += time.perf_counter()-before
                     completed = len(world.games)
                     obs, _, starts, _ = view.step(np.asarray(actions))
@@ -200,6 +253,7 @@ def main():
     parser.add_argument('--seed', type=int, default=2026111717)
     parser.add_argument('--training-report', type=Path)
     parser.add_argument('--reference', type=Path)
+    parser.add_argument('--card-bc-report', type=Path, help='Evaluate the completed E/F head on original PPO5000')
     parser.add_argument('--holdout-export', type=Path, help='Also compare on the original migration holdout')
     run(parser.parse_args())
 

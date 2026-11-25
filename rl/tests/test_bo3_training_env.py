@@ -58,6 +58,56 @@ def test_two_timeouts_charge_minus_three_and_no_hp_loss(seat):
     assert book.net_hp==book.damage_dealt==book.damage_taken==0
 
 
+def test_one_round_native_forfeit_charges_once_and_terminates():
+    book = BO3FrameAccounting(0, 900, wins_required=1)
+    book.observe(*facts(hp=(10000, 500)))
+    assert book.observe(*facts(900, hp=(10000, 500)))[0].request_forfeit
+    book.observe(*facts(900, hp=(0, 500)), synthetic=True)
+    step, reward, _ = book.observe(*facts(901, hp=(0, 500), scores=(0, 1), round=1),
+                                   synthetic=True)
+    assert step.terminated and reward == -2 and book.total == -2
+    assert len(book.adapter.accounting.rounds) == 1
+
+
+@pytest.mark.parametrize('seat', [0, 1])
+def test_800_cap_opponent_only_credit_starts_after_patch_and_repays_on_settlement(seat):
+    book = BO3FrameAccounting(seat, 7200, wins_required=1,
+                              spirit_cap_recovery_loss=True,
+                              opponent_spirit_coefficient=.2)
+
+    def observed(frame, spirit, cap, *, own_spirit=1000, score=False, synthetic=False,
+                 recovered=False, ready=True):
+        hp = (10000, 500) if seat == 0 else (500, 10000)
+        scores = (0, 0)
+        round_id = 0
+        if synthetic:
+            hp = (0, 500) if seat == 0 else (500, 0)
+        if score:
+            scores = (0, 1) if seat == 0 else (1, 0)
+            round_id = 1
+        status, raw = facts(frame, hp=hp, scores=scores, round=round_id)
+        opponent = raw.p2 if seat == 0 else raw.p1
+        learner = raw.p1 if seat == 0 else raw.p2
+        opponent.spirit, opponent.maxSpirit = spirit, cap
+        learner.spirit, learner.maxSpirit = own_spirit, 1000
+        return book.observe(status, raw, synthetic=synthetic,
+                            spirit_cap_recovered=recovered, opponent_spirit_ready=ready)
+
+    observed(0, 1000, 1000, ready=False)
+    assert observed(60, 800, 800, ready=False)[1] == 0
+    assert observed(61, 800, 800, own_spirit=0)[1] == 0
+    assert book.opponent_spirit_initial == pytest.approx(.2)
+    assert observed(62, 700, 800, own_spirit=1000)[1] == pytest.approx(.02)
+    assert observed(63, 650, 800, own_spirit=0)[1] == pytest.approx(.01)
+    assert observed(64, 1000, 1000, recovered=True)[0].request_forfeit
+    assert observed(64, 1000, 1000, synthetic=True)[1] == 0
+    step, reward, _ = observed(65, 1000, 1000, score=True)
+    assert step.terminated and reward == -2
+    assert book.opponent_spirit_total == pytest.approx(-.2)
+    assert book.adapter.accounting.rounds[0]['opponent_spirit_shaping'] == pytest.approx(-.2)
+    assert book.total == pytest.approx(-2.2)
+
+
 def test_native_ko_on_deadline_precedes_forfeit_and_refill_not_healing():
     book=BO3FrameAccounting(0,10);book.observe(*facts())
     step,reward,_=book.observe(*facts(10,hp=(10000,0),scores=(1,0),round=1))

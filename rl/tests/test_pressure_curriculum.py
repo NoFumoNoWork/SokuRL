@@ -82,20 +82,20 @@ def test_corner_reactive_guard_keeps_back_and_uses_reviewed_attack_flags(monkeyp
     assert decode_action(command).inputs==(1,vertical,0,0,0,0,0,0)
 
 
-def test_corner_punish_requires_blocked_pressure_and_hit_confirm(monkeypatch):
+def test_corner_punish_rejects_unverified_late_attack_opportunity(monkeypatch):
     own = dict(dir=1, act=150, hitstop=0, x=40., y=0., aflags=0, dam=0, combo=0)
     enemy = dict(act=500, frame=25, x=140., y=0., aflags=0)
     monkeypatch.setattr(p,'decode_shared',lambda obs,schema:SimpleNamespace(players=[own,enemy]))
     policy = p.CornerPunishPolicy()
     assert decode_action(policy.act(None).command).inputs[0] == -1
     own['act'] = 0
-    assert decode_action(policy.act(None).command).inputs[2] == 1
+    assert decode_action(policy.act(None).command).inputs[2] == 0
     own.update(act=300, hitstop=2)
     enemy['act'] = 55
-    assert decode_action(policy.act(None).command).inputs[2] == 1
     assert decode_action(policy.act(None).command).inputs[2] == 0
     own.update(act=320, hitstop=2)
-    assert decode_action(policy.act(None).command).inputs[2] == 1
+    assert decode_action(policy.act(None).command).inputs[2] == 0
+    assert policy.audit()['opening_attempts'] == 0
 
 
 def test_corner_punish_does_not_guess_from_distance_alone(monkeypatch):

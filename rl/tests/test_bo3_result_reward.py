@@ -57,6 +57,18 @@ def test_ko_round_has_no_invented_round_bonus_match_pays_once(seat):
     assert reward.step(last).reward == 0
 
 
+def test_one_round_result_reward_uses_first_confirmed_native_score():
+    book = BO3Accounting(0, BO3Config(900, wins_required=1))
+    reward = BO3ResultReward(0, BO3ResultRewardConfig(-10000., 10000., -10000., 10000.),
+                            wins_required=1)
+    book.observe(MatchState(1, 0, 0, (0, 0), (10000, 500), 'battle'))
+    book.observe(MatchState(1, 0, 200, (0, 0), (10000, 0), 'battle'))
+    step = book.observe(MatchState(1, 1, 201, (1, 0), (10000, 0), 'battle'))
+    assert step.terminated and len(book.rounds) == 1
+    assert reward.step(step).reward == 1
+    assert reward.step(step).reward == 0
+
+
 def test_ipc_truncation_does_not_fabricate_loss():
     reward = configured(0)
     assert reward.step(BO3Step('interrupted', (0, 0), ('match_interrupted',),

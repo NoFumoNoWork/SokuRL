@@ -69,23 +69,18 @@ class HoldBackPolicy:
 
 
 class CornerPunishPolicy:
-    """Corner guard with a narrow, hit-confirmed Marisa A-chain counter.
+    """Corner guard until a genuinely guaranteed punish can be identified.
 
-    The source God script uses A at close range and continues at actions
-    300/320/321 only after hitstop and opponent hitstun. This policy keeps the
-    existing adaptive guard outside a recent blocked pressure window. It is an
-    experimental opponent, never a claim that the complete God combo transfers.
+    The God script's close A choice is a probabilistic neutral attack, while
+    its A-chain continuation requires an actual hit. Neither supplies a
+    guaranteed punish starter from the public observation available here.
+    Fail closed rather than turn a late animation frame into an unsafe 5A.
     """
-    name = 'corner-guard-confirmed-a-chain'
-    fingerprint = 'corner-guard-confirmed-a-chain-v1'
+    name = 'corner-guard-no-unverified-punish'
+    fingerprint = 'corner-guard-no-unverified-punish-v2'
 
     def __init__(self):
         self.guard = HoldBackPolicy(adaptive_guard=True)
-        self.block_window = 0
-        self.chain_active = False
-        self.chain_sent = set()
-        self.cooldown = 0
-        self.last_act = None
         self.opening_attempts = 0
         self.confirmed_extensions = 0
         self.max_native_combo_damage = 0
@@ -101,46 +96,6 @@ class CornerPunishPolicy:
                     max_native_combo_hits=self.max_native_combo_hits)
 
     def act(self, observation):
-        own, enemy = decode_shared(observation, schema=SCHEMA).players
-        facing = int(own['dir'])
-        if facing not in (-1, 1):
-            raise ValueError('Invalid existing facing')
-        own_act, enemy_act = int(own['act']), int(enemy['act'])
-        self.max_native_combo_damage = max(self.max_native_combo_damage, int(own['dam']))
-        self.max_native_combo_hits = max(self.max_native_combo_hits, int(own['combo']))
-        distance = abs(float(own['x'])-float(enemy['x']))
-        if 150 <= own_act <= 166:
-            self.block_window = 24
-        else:
-            self.block_window = max(0, self.block_window-1)
-        self.cooldown = max(0, self.cooldown-1)
-        if self.last_act is not None and own_act != self.last_act and own_act <= 10:
-            self.chain_active = False
-            self.chain_sent.clear()
-        self.last_act = own_act
-        # God 01_marisa_main.ai confirms 300 -> 320 -> 321 with actual
-        # hitstop and the other fighter in hitstun, rather than blind A spam.
-        confirmed = (self.chain_active and own_act in (300, 320, 321)
-                     and own_act not in self.chain_sent
-                     and 1 <= int(own['hitstop']) <= 3
-                     and 50 <= enemy_act <= 89 and distance <= 180)
-        if confirmed:
-            self.chain_sent.add(own_act)
-            self.confirmed_extensions += 1
-            return NativeTeacherInput(encode_action((0, 0, 1, 0, 0, 0, 0, 0)))
-        # Require observed guard pressure, neutral recovery, ground contact and
-        # a late opponent attack frame before risking the close-range 5A.
-        opening = (self.block_window > 0 and self.cooldown == 0 and own_act <= 10
-                   and 300 <= enemy_act < 700 and int(enemy['frame']) >= 15
-                   and distance <= 160 and float(own['y']) == 0.
-                   and float(enemy['y']) == 0.)
-        if opening:
-            self.opening_attempts += 1
-            self.chain_active = True
-            self.chain_sent.clear()
-            self.block_window = 0
-            self.cooldown = 45
-            return NativeTeacherInput(encode_action((0, 0, 1, 0, 0, 0, 0, 0)))
         return self.guard.act(observation)
 
 

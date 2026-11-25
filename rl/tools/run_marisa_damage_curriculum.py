@@ -65,7 +65,7 @@ def await_cleanup_receipt(folder, timeout_seconds=60):
 
 def verify_run(folder, *, role, matches, frozen, source, goal=None,
                opponent_start_hp=10000, opponent_start_edge=False,
-               corner_opening_distance=0, passive_profile=None):
+               corner_opening_distance=0, passive_profile=None, fixed_weather=None):
     report = read(folder / 'report.json')
     if report['status'] != 'COMPLETE' or len(report['games']) != matches:
         raise RuntimeError(f'{folder.name}: child did not complete exactly {matches} BO3')
@@ -82,6 +82,8 @@ def verify_run(folder, *, role, matches, frozen, source, goal=None,
         raise RuntimeError(f'{folder.name}: six-lane completion differs')
     if report['inputs'].get('paired_seeds') is not True:
         raise RuntimeError(f'{folder.name}: paired-seed contract missing')
+    if report['inputs'].get('fixed_weather') != fixed_weather:
+        raise RuntimeError(f'{folder.name}: fixed weather differs')
     if report['inputs'].get('opponent_start_hp', 10000) != opponent_start_hp:
         raise RuntimeError(f'{folder.name}: opponent start HP differs')
     expected_profile = passive_profile or (
@@ -173,7 +175,14 @@ def start_hp_for(args, name, role):
     return start_hp if ordinal > args.opponent_start_hp_after_block else 10000
 
 
+def weather_for(args, name):
+    return ('clear' if (getattr(args, 'force_clear_jobs', False) or
+                        (getattr(args, 'fixed_clear_cycle2', False) and name.startswith('cycle2-')))
+            else None)
+
+
 def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=None):
+    fixed_weather = weather_for(args, name)
     opponent_start_hp = start_hp_for(args, name, role)
     opponent_start_edge = bool(getattr(args, 'opponent_start_edge', False)
                                and opponent_start_hp != 10000)
@@ -185,7 +194,8 @@ def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=N
         checked = verify_run(args.output / name, role=role, matches=matches, frozen=frozen,
                              source=source, goal=goal, opponent_start_hp=opponent_start_hp,
                              opponent_start_edge=opponent_start_edge,
-                             corner_opening_distance=corner_opening_distance)
+                             corner_opening_distance=corner_opening_distance,
+                             fixed_weather=fixed_weather)
         if checked != prior:
             raise RuntimeError(f'{name}: completed job differs from its manifest receipt')
         return prior
@@ -198,6 +208,8 @@ def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=N
                '--safety-frames', '50000', '--seed', str(seed)]
     if frozen:
         command.append('--frozen')
+    if fixed_weather is not None:
+        command += ['--fixed-weather', fixed_weather]
     if goal is not None:
         command += ['--damage-goal-hp', str(goal)]
     if opponent_start_hp != 10000:
@@ -223,7 +235,8 @@ def run_job(args, manifest, name, *, role, matches, frozen, source, seed, goal=N
     row = verify_run(folder, role=role, matches=matches, frozen=frozen, source=source,
                      goal=goal, opponent_start_hp=opponent_start_hp,
                      opponent_start_edge=opponent_start_edge,
-                     corner_opening_distance=corner_opening_distance)
+                     corner_opening_distance=corner_opening_distance,
+                     fixed_weather=fixed_weather)
     manifest['jobs'].append(row)
     manifest['active_job'] = None
     write(args.output / 'manifest.json', manifest)
@@ -250,6 +263,17 @@ def execute(args):
                     or (args.output / 'cycle1-passive09').exists()):
                 raise RuntimeError('Opponent HP transition must begin after completed block 08')
             manifest['opponent_hp_change'] = requested
+        expected_weather_change = (dict(start_job='cycle2-passive01',
+                                        weather='clear') if args.fixed_clear_cycle2 else None)
+        recorded_weather_change = manifest.get('weather_change')
+        if recorded_weather_change is not None and recorded_weather_change != expected_weather_change:
+            raise RuntimeError('Resume fixed-weather transition differs')
+        if expected_weather_change is not None and recorded_weather_change is None:
+            if (manifest['train_matches'] != 450
+                    or manifest['active_job'] != 'cycle2-passive01'
+                    or (args.output / 'cycle2-passive01').exists()):
+                raise RuntimeError('Fixed Clear must begin at a fresh cycle2-passive01 after 450 verified matches')
+            manifest['weather_change'] = expected_weather_change
         if manifest['status'] == 'COMPLETE':
             return
         manifest['status'] = 'RUNNING'
@@ -260,6 +284,8 @@ def execute(args):
                         source_sha256=sha(args.source), bridge_sha256=args.bridge_sha,
                         jobs=[], active_job=None, train_matches=0, goal_index=0,
                         milestone_checkpoints={}, god_retention_alerts=[],
+                        weather_change=(dict(start_job='cycle2-passive01', weather='clear')
+                                        if args.fixed_clear_cycle2 else None),
                         opponent_hp_change=dict(after_block=args.opponent_start_hp_after_block,
                                                 start_hp=args.opponent_start_hp,
                                                 edge=args.opponent_start_edge,
@@ -327,6 +353,8 @@ def main():
     parser.add_argument('--opponent-start-hp', type=int, default=10000)
     parser.add_argument('--opponent-start-hp-after-block', type=int, default=0)
     parser.add_argument('--opponent-start-edge', action='store_true')
+    parser.add_argument('--fixed-clear-cycle2', action='store_true',
+                        help='Lock all second-cycle training and frozen trials to native Clear weather')
     args = parser.parse_args()
     if (args.output.exists() != args.resume or sha(args.bridge) != args.bridge_sha
             or not 1 <= args.opponent_start_hp <= 10000

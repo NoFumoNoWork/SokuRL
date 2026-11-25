@@ -31,8 +31,8 @@ class BO3Config:
         limit = self.round_limit_frames
         if limit is not None and (type(limit) is not int or limit <= 0):
             raise ValueError('Round limit must be a positive integer or None')
-        if type(self.wins_required) is not int or self.wins_required != 2:
-            raise ValueError('This contract is exactly first-to-two rounds')
+        if type(self.wins_required) is not int or self.wins_required not in (1, 2):
+            raise ValueError('Round episode requires one or two native wins')
         if type(self.allow_terminal_double_ko) is not bool:
             raise ValueError('Terminal double KO requires explicit opt-in')
         if self.damage_goal_hp is not None and (type(self.damage_goal_hp) is not int

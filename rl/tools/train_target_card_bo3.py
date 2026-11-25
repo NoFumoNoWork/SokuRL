@@ -46,11 +46,13 @@ from soku_rl.rl.target_card_view import PREPARE_CHOICES, REJECTIONS, TargetCardV
 from soku_rl.rl.ppo_gradient_audit import audit_gradients
 from soku_rl.rl.card_credit_audit import record_card_credit
 from soku_rl.rl.danger_contract import CATEGORIES, NUMERIC
+from sokurl_platform.bridge_shared import WEATHER_CLEAR
 
 
 QUOTA = 25
 ROLES = ("MarisaGod", "MarisaPassive") * 3
 DEFAULT_PHASES = tuple((role, QUOTA * 4) for role in ROLES)
+FULL_MIX_ROLE = 'MarisaMixedFull'
 EXPANDED_PHASES = DEFAULT_PHASES[:2] + (
     ("YoumuGod", 120), ("MarisaGod", 40), ("MarisaPassive", 40),
     ("CirnoGod", 120), ("MarisaGod", 40), ("MarisaPassive", 40),
@@ -148,7 +150,23 @@ def slot_matchups(episode, lanes):
     return matches
 
 
-def validate_curriculum(games, phases, lane_count=4):
+def full_mix_plan(arm):
+    """Thirty full-HP BO3s per arm: twenty God, ten passive, balanced seats."""
+    if arm == 'staged':
+        return ((('MarisaGod', 20), ('MarisaPassive', 10)),
+                (tuple(('MarisaGod', seat) for seat in (0, 1, 0, 1, 0, 1)),
+                 tuple(('MarisaPassive', seat) for seat in (0, 1, 0, 1, 0, 1))),
+                ((4, 4, 3, 3, 3, 3), (2, 2, 2, 2, 1, 1)))
+    if arm == 'mixed':
+        return (((FULL_MIX_ROLE, 30),),
+                ((('MarisaGod', 0), ('MarisaGod', 1),
+                  ('MarisaGod', 0), ('MarisaGod', 1),
+                  ('MarisaPassive', 0), ('MarisaPassive', 1)),),
+                ((5, 5, 5, 5, 5, 5),))
+    raise ValueError('Known full-match comparison arm required')
+
+
+def validate_curriculum(games, phases, lane_count=4, lane_plans=None, lane_quotas=None):
     counts = Counter()
     for row in games:
         phase, lane = row["phase"], row["lane_id"]
@@ -156,7 +174,9 @@ def validate_curriculum(games, phases, lane_count=4):
             raise ValueError("Checkpoint has an unknown phase or lane")
         role, budget = phases[phase]
         counts[phase, lane] += 1
-        if row["role"] != role or counts[phase, lane] > budget // lane_count:
+        expected_role = lane_plans[phase][lane][0] if lane_plans is not None else role
+        quota = lane_quotas[phase][lane] if lane_quotas is not None else budget // lane_count
+        if row["role"] != expected_role or counts[phase, lane] > quota:
             raise ValueError("Checkpoint games do not match the selected curriculum")
 
 
@@ -283,7 +303,7 @@ def save(model, out, report):
     atomic_json(out / "report.json", report)
 
 
-def summarize(games, phases=DEFAULT_PHASES):
+def summarize(games, phases=DEFAULT_PHASES, wins_required=2):
     result = {}
     for phase, (role, _) in enumerate(phases):
         matches = [row for row in games if row["phase"] == phase]
@@ -295,7 +315,7 @@ def summarize(games, phases=DEFAULT_PHASES):
         if matches:
             result[str(phase + 1)] = dict(
                 role=role, matches=len(matches),
-                wins=sum(row["scores"][row["learner_seat"]] == 2 for row in matches),
+                wins=sum(row["scores"][row["learner_seat"]] == wins_required for row in matches),
                 damage_mean=sum(row["reward_parts"]["damage_dealt"] for row in matches) / len(matches),
                 confirmed_cards=sum(kinds.values()), confirmed_by_kind=dict(kinds),
                 policy_card_calls=dict(digest),
@@ -306,9 +326,15 @@ def summarize(games, phases=DEFAULT_PHASES):
 def stage(model, args, report, phase, episode, interface, scripts, game, stop_control):
     role, budget = report.get("phase_plan", DEFAULT_PHASES)[phase]
     lane_count = getattr(args, "lane_count", 4)
-    lanes = tuple((role, seat) for seat in (0, 1) * (lane_count // 2))
+    lane_plan = report.get('phase_lane_plan')
+    lanes = (tuple(tuple(binding) for binding in lane_plan[phase]) if lane_plan is not None
+             else tuple((role, seat) for seat in (0, 1) * (lane_count // 2)))
     counts = Counter(row["lane_id"] for row in report["games"] if row["phase"] == phase)
-    quotas = phase_quotas(counts, args.stop_at, budget, lane_count)
+    explicit_quotas = report.get('phase_lane_quotas')
+    quotas = (list(explicit_quotas[phase]) if explicit_quotas is not None
+              else phase_quotas(counts, args.stop_at, budget, lane_count))
+    if any(counts[slot] > quotas[slot] for slot in range(lane_count)):
+        raise ValueError('Completed lane count exceeds its full-match comparison quota')
     slots = [lane for lane in range(lane_count) if counts[lane] < quotas[lane]]
     slots = slots[:stop_control.admit(len(report["games"]), 0, len(slots))]
     if not slots:
@@ -320,6 +346,11 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
     def account(slot, native, timestep, step):
         seat = lanes[slot][1]
         frame = int(native.frameId)
+        if getattr(args, 'fixed_weather', None) == 'clear':
+            if (int(native.activeWeather) != WEATHER_CLEAR
+                    or int(native.displayedWeather) != WEATHER_CLEAR):
+                raise RuntimeError(f'Fixed Clear changed at lane {slot}, frame {frame}')
+            report['fixed_weather_checked_frames'] = report.get('fixed_weather_checked_frames', 0) + 1
         if frame == 0:
             books[slot] = CardUseAccounting(seat, int(native.segmentId))
             if getattr(args, 'guard_audit', False):
@@ -360,23 +391,30 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
     damage_goal = getattr(args, 'damage_goal_hp', None) if role == 'MarisaPassive' else None
     batch = native_batch(getattr(args, "round_limit", None), lanes=lanes,
                          timeout=120. if len(lanes) == 6 else 45.,
-                         allow_terminal_double_ko=True, damage_goal_hp=damage_goal, frame_hook=account,
+                         allow_terminal_double_ko=getattr(args, 'wins_required', 2) == 2,
+                         wins_required=getattr(args, 'wins_required', 2),
+                         damage_goal_hp=damage_goal, frame_hook=account,
                          opponent_start_hp=getattr(args, 'opponent_start_hp', 10000),
                          opponent_start_edge=getattr(args, 'opponent_start_edge', False),
                          corner_opening_distance=getattr(args, 'corner_opening_distance', 0),
                          opponent_start_spirit_cap=getattr(args, 'opponent_start_spirit_cap', None),
-                         spirit_cap_recovery_loss=getattr(args, 'spirit_cap_recovery_loss', False))
+                         spirit_cap_recovery_loss=getattr(args, 'spirit_cap_recovery_loss', False),
+                         opponent_spirit_coefficient=getattr(args, 'opponent_spirit_coefficient', 0.))
     batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
-    batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
+    batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = (
+        True, False, getattr(args, 'fixed_weather', None))
     batch.configure_observation(slot_observation_config(episode))
     try:
         profile = getattr(args, 'passive_profile', 'evasive_keepaway')
-        opponent = (CornerPunishPolicy() if profile == 'corner_punish_guard' else
-                    HoldBackPolicy(adaptive_guard=profile == 'corner_reactive_guard')
-                    if profile in ('corner_hold_back', 'corner_reactive_guard')
-                    else PassiveOpponent(profile)) if role == 'MarisaPassive' else OriginalGodPolicy(scripts, GOD_OPPONENTS[role][1])
+        passive = (CornerPunishPolicy() if profile == 'corner_punish_guard' else
+                   HoldBackPolicy(adaptive_guard=profile == 'corner_reactive_guard')
+                   if profile in ('corner_hold_back', 'corner_reactive_guard')
+                   else PassiveOpponent(profile)) if role in ('MarisaPassive', FULL_MIX_ROLE) else None
+        opponents = ({'MarisaGod': OriginalGodPolicy(scripts, GOD_OPPONENTS['MarisaGod'][1]),
+                      'MarisaPassive': passive} if role == FULL_MIX_ROLE else
+                     {role: passive if role == 'MarisaPassive'
+                      else OriginalGodPolicy(scripts, GOD_OPPONENTS[role][1])})
         matchups = slot_matchups(episode, lanes) if role in ("YoumuGod", "CirnoGod") else None
-        opponents = {role: opponent}
         world = BO3World(batch, episode, interface, opponents, args.seed, quotas, lanes=lanes, phase=phase,
                          defer_animation_history=True, matchups=matchups,
                          paired_seeds=lane_count == 6,
@@ -560,6 +598,8 @@ def run(args):
         raise ValueError("Named aBC or Bridge differs from the verified inputs")
     phases = EXPANDED_PHASES if args.expanded_roster else DEFAULT_PHASES
     lane_count = getattr(args, "lane_count", 4)
+    full_mix_arm = getattr(args, 'full_mix_arm', None)
+    lane_plans = lane_quotas = None
     if lane_count not in (4, 6):
         raise ValueError("Only four or six BO3 lanes are supported")
     if getattr(args, "passive_god_two_cycle", False):
@@ -579,12 +619,37 @@ def run(args):
         raise ValueError('Damage goal requires 7200F single-role supported passive')
     opponent_start_hp = getattr(args, 'opponent_start_hp', 10000)
     opponent_start_edge = getattr(args, 'opponent_start_edge', False)
+    wins_required = getattr(args, 'wins_required', 2)
+    if full_mix_arm:
+        if (lane_count != 6 or args.round_limit != 7200 or wins_required != 2 or
+                args.passive_profile != 'responsive_keepaway' or
+                args.fixed_weather != 'clear' or opponent_start_hp != 10000 or
+                opponent_start_edge or args.corner_opening_distance != 0 or
+                args.opponent_start_spirit_cap is not None or args.spirit_cap_recovery_loss or
+                args.opponent_spirit_coefficient or damage_goal is not None or
+                args.single_role is not None or args.expanded_roster or
+                args.passive_god_two_cycle or args.stop_at is not None or
+                args.frozen or args.oge_artifact is not None or
+                args.initial_checkpoint is None):
+            raise ValueError('Full-match comparison requires one verified six-lane Clear BO3 source')
+        phases, lane_plans, lane_quotas = full_mix_plan(full_mix_arm)
+    short_corner = (wins_required == 1 and args.passive_profile == 'corner_reactive_guard'
+                    and getattr(args, 'single_role', None) == 'MarisaPassive'
+                    and getattr(args, 'round_limit', None) in (900, 7200))
+    frozen_responsive_short = (
+        getattr(args, 'frozen', False) and wins_required == 1 and
+        args.passive_profile == 'responsive_keepaway' and
+        getattr(args, 'single_role', None) == 'MarisaPassive' and
+        getattr(args, 'round_limit', None) == 900 and
+        opponent_start_hp == 500 and opponent_start_edge and
+        getattr(args, 'corner_opening_distance', 0) == 600)
+    reduced_hp_allowed = (getattr(args, 'single_role', None) == 'MarisaPassive' and
+                          (short_corner or frozen_responsive_short or
+                           (getattr(args, 'round_limit', None) == 7200
+                                            and damage_goal == 10000)))
     if (type(opponent_start_hp) is not int or not 1 <= opponent_start_hp <= 10000
-            or (opponent_start_hp != 10000 and (
-                getattr(args, 'single_role', None) != 'MarisaPassive'
-                or getattr(args, 'round_limit', None) != 7200
-                or damage_goal != 10000))):
-        raise ValueError('Reduced opponent start HP requires full-KO MarisaPassive BO3')
+            or (opponent_start_hp != 10000 and not reduced_hp_allowed)):
+        raise ValueError('Reduced opponent start HP requires an approved MarisaPassive scene')
     edge_profile = args.passive_profile in ('corner_hold_back', 'corner_reactive_guard', 'corner_punish_guard')
     frozen_responsive_corner = (args.passive_profile == 'responsive_keepaway'
                                 and getattr(args, 'frozen', False) and opponent_start_edge)
@@ -597,15 +662,35 @@ def run(args):
         raise ValueError('Corner opening distance must be 600 with the 500 HP edge scene')
     spirit_cap = getattr(args, 'opponent_start_spirit_cap', None)
     cap_loss = getattr(args, 'spirit_cap_recovery_loss', False)
+    pressure_coefficient = getattr(args, 'opponent_spirit_coefficient', 0.)
+    if (not isinstance(pressure_coefficient, (int, float)) or
+            not 0. <= pressure_coefficient <= .2 or
+            (pressure_coefficient and (not short_corner or spirit_cap != 800 or
+                                       not cap_loss or getattr(args, 'frozen', False)))):
+        raise ValueError('Opponent-only spirit shaping requires a training 800-cap single round')
     if (spirit_cap is not None or cap_loss) and not (
             spirit_cap == 800 and cap_loss and opponent_start_edge and
-            args.passive_profile == 'corner_punish_guard' and
+            args.passive_profile in ('corner_punish_guard', 'corner_reactive_guard') and
             getattr(args, 'single_role', None) == 'MarisaPassive' and
-            damage_goal == 10000 and corner_opening_distance == 600):
+            (damage_goal == 10000 or short_corner) and corner_opening_distance == 600):
         raise ValueError('800-cap recovery course requires the 500-HP reactive corner setup')
+    if wins_required == 1 and not ((short_corner or frozen_responsive_short) and damage_goal is None and
+                                   opponent_start_hp == 500 and opponent_start_edge and
+                                   corner_opening_distance == 600 and
+                                   ((spirit_cap == 800 and cap_loss and args.round_limit == 7200)
+                                    or (spirit_cap is None and not cap_loss and args.round_limit == 900))):
+        raise ValueError('One-round course requires the 500-HP nonattacking corner scene')
     total_matches = sum(budget for _, budget in phases)
-    if any(budget % lane_count for _, budget in phases):
+    if lane_quotas is None and any(budget % lane_count for _, budget in phases):
         raise ValueError("Every phase must divide equally across active lanes")
+    if lane_quotas is not None:
+        for (role, budget), bindings, quotas in zip(phases, lane_plans, lane_quotas):
+            if (sum(quotas) != budget or len(bindings) != lane_count or
+                    len(quotas) != lane_count or
+                    any(quotas[i] != quotas[i+1] or bindings[i][1:] != (0,)
+                        or bindings[i+1][1:] != (1,) or bindings[i][0] != bindings[i+1][0]
+                        for i in range(0, lane_count, 2))):
+                raise ValueError('Full-match comparison requires balanced paired seats and quotas')
     if getattr(args, "passive_god_two_cycle", False) or lane_count != 4 or damage_goal is not None:
         hashes.update(lane_count=lane_count, round_limit=args.round_limit,
                       paired_seeds=lane_count == 6,
@@ -613,6 +698,15 @@ def run(args):
                       phase_plan=[list(phase) for phase in phases],
                       pause_between_stages=getattr(args, 'pause_between_stages', False),
                       damage_goal_hp=damage_goal)
+    if full_mix_arm:
+        hashes.update(full_mix_arm=full_mix_arm,
+                      phase_lane_plan=[[list(binding) for binding in phase] for phase in lane_plans],
+                      phase_lane_quotas=[list(phase) for phase in lane_quotas],
+                      full_mix_source={name:sha256(ROOT / path) for name,path in (
+                          ('trainer', 'rl/tools/train_target_card_bo3.py'),
+                          ('training_env', 'rl/src/soku_rl/rl/bo3_training_env.py'),
+                          ('contract', 'rl/src/soku_rl/rl/bo3_contract.py'),
+                          ('result_reward', 'rl/src/soku_rl/rl/bo3_result_reward.py'))})
     if opponent_start_hp != 10000:
         hashes['opponent_start_hp'] = opponent_start_hp
     if opponent_start_edge:
@@ -621,6 +715,24 @@ def run(args):
     if spirit_cap is not None:
         hashes['opponent_start_spirit_cap'] = spirit_cap
         hashes['spirit_cap_recovery_loss'] = cap_loss
+    if pressure_coefficient:
+        hashes['opponent_spirit_coefficient'] = pressure_coefficient
+        hashes['opponent_spirit_source'] = {
+            name: sha256(ROOT / path) for name, path in (
+                ('potential', 'rl/src/soku_rl/rl/pressure_curriculum.py'),
+                ('signed_adapter', 'rl/src/soku_rl/rl/pressure_signed.py'),
+            )
+        }
+    if wins_required == 1:
+        hashes['wins_required'] = 1
+        hashes['round_episode_source'] = {
+            name: sha256(ROOT / path) for name, path in (
+                ('trainer', 'rl/tools/train_target_card_bo3.py'),
+                ('contract', 'rl/src/soku_rl/rl/bo3_contract.py'),
+                ('result_reward', 'rl/src/soku_rl/rl/bo3_result_reward.py'),
+                ('training_env', 'rl/src/soku_rl/rl/bo3_training_env.py'),
+            )
+        }
     initial = getattr(args, 'initial_checkpoint', None)
     artifact = getattr(args, 'oge_artifact', None)
     if initial:
@@ -635,9 +747,14 @@ def run(args):
         raise ValueError('Use --single-role --matches for frozen evaluation')
     if getattr(args, 'card_credit_audit', False):
         hashes['card_credit_audit'] = True
+    if getattr(args, 'fixed_weather', None) is not None:
+        hashes['fixed_weather'] = args.fixed_weather
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
                   quota=total_matches, oge=artifact is not None,
                   card_credit_audit=getattr(args, 'card_credit_audit', False))
+    if lane_plans is not None:
+        report['phase_lane_plan'] = hashes['phase_lane_plan']
+        report['phase_lane_quotas'] = hashes['phase_lane_quotas']
     safety_frames = args.safety_frames
     seed_overrides = []
     stop_control = StopControl(out, report)
@@ -666,7 +783,7 @@ def run(args):
             if sha256(checkpoint["path"]) != checkpoint["sha256"]:
                 raise ValueError("Checkpoint changed")
             saved = read(Path(checkpoint["path"]))
-            validate_curriculum(saved["games"], phases, lane_count)
+            validate_curriculum(saved["games"], phases, lane_count, lane_plans, lane_quotas)
             if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
                 raise ValueError("Model or RNG checkpoint changed")
         report.update(games=prior["games"] if checkpoint is None else saved["games"],
@@ -716,7 +833,7 @@ def run(args):
         target = sum(budget for _, budget in phases) if args.stop_at is None else args.stop_at
         if not stopped and len(report["games"]) != target:
             raise RuntimeError(f"Expected exactly {target} completed matches")
-        report["phase_summary"] = summarize(report["games"], phases)
+        report["phase_summary"] = summarize(report["games"], phases, wins_required)
         report["status"] = "STOPPED" if stopped or args.stop_at is not None else "COMPLETE"
         if args.stop_at is not None:
             report["requested_stop_at"] = args.stop_at
@@ -757,6 +874,8 @@ def main():
                         help='Opt-in verified 800-cap opening for the corner opponent')
     parser.add_argument('--spirit-cap-recovery-loss', action='store_true',
                         help='Forfeit learner on confirmed return of opponent cap to 1000')
+    parser.add_argument('--opponent-spirit-coefficient', type=float, default=0.,
+                        help='800-cap training only: opponent spirit potential difference, zero at settlement')
     parser.add_argument('--guard-audit', action='store_true',
                         help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--matches', type=int, default=200)
@@ -765,8 +884,12 @@ def main():
     parser.add_argument('--capture-first-rollout', action='store_true')
     parser.add_argument('--card-credit-audit', action='store_true')
     parser.add_argument('--frozen', action='store_true', help='No optimizer updates and all hints disabled')
+    parser.add_argument('--fixed-weather', choices=('clear',),
+                        help='Lock native weather to Clear for this entire child run')
     parser.add_argument('--lane-count', type=int, choices=(4, 6), default=4)
-    parser.add_argument('--round-limit', type=int, choices=(7200,))
+    parser.add_argument('--round-limit', type=int, choices=(900, 7200))
+    parser.add_argument('--wins-required', type=int, choices=(1, 2), default=2,
+                        help='Opt-in one native round per learner episode; default is full BO3')
     parser.add_argument('--passive-profile', choices=('evasive_keepaway', 'responsive_keepaway',
                                                      'corner_hold_back', 'corner_reactive_guard',
                                                      'corner_punish_guard'),
@@ -775,6 +898,8 @@ def main():
                         help='Native opponent forfeit after this much real damage in a passive round')
     parser.add_argument('--passive-god-two-cycle', action='store_true',
                         help='300 responsive passive + 150 God, repeated twice')
+    parser.add_argument('--full-mix-arm', choices=('staged', 'mixed'),
+                        help='Opt-in 30-match same-source God/passive full-BO3 comparison')
     parser.add_argument('--pause-between-stages', action='store_true',
                         help='Stop at each exact phase boundary for frozen retention evaluation')
     parser.add_argument("--world-seed-override", nargs=4, type=int, metavar=("PHASE0", "LANE0", "ORDINAL0", "SEED"),
