@@ -267,7 +267,17 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                     (int((updated.p2 if seat == 0 else updated.p1).spirit),
                                      int((updated.p2 if seat == 0 else updated.p1).maxSpirit))
                                     != (opponent_start_spirit_cap, opponent_start_spirit_cap))):
-                            raise RuntimeError('Native opponent start-HP patch failed verification')
+                            observed_target = updated.p2 if seat == 0 else updated.p1
+                            raise RuntimeError(
+                                'Native opponent start-HP patch failed verification: '
+                                f'slot={slot} seat={seat} ack={ack.ack_seq}/{sequence} '
+                                f'result={ack.result_name} frame={ack.game_frame}/{int(raw.frameId)} '
+                                f'segment={updated.segmentId}/{raw.segmentId} '
+                                f'round={updated.roundId}/{raw.roundId} '
+                                f'hash_valid={updated.stateHash == calculate_state_hash(updated)} '
+                                f'hp={(int(updated.p1.hp), int(updated.p2.hp))} '
+                                f'expected_hp={((10000, opponent_start_hp) if seat == 0 else (opponent_start_hp, 10000))} '
+                                f'spirit_cap={(int(observed_target.spirit), int(observed_target.maxSpirit))}')
                         placed = updated.p2 if seat == 0 else updated.p1
                         placed_learner = updated.p1 if seat == 0 else updated.p2
                         if opponent_start_edge and (float(placed.x) != float(target.x)
