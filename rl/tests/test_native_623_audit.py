@@ -34,6 +34,7 @@ def test_confirmed_623_whiff_inside_prior_pressure():
     assert result['accepted_623b'] == 1
     assert result['empty_at_action_end'] == 1
     assert result['no_source_contact_120f'] == 1
+    assert result['bad_623b_120f'] == 1
     assert result['pressure_attempts_120f'] == 1
 
 
@@ -46,6 +47,7 @@ def test_blocked_623_and_later_block_do_not_count_as_empty():
     audit.observe(raw(130), (), step('round_finished'))
     result = audit.summary()
     assert result['source_block_only_120f'] == 1
+    assert result['bad_623b_120f'] == 1
     assert result['empty_at_action_end'] == 0
     assert result['no_source_contact_120f'] == 0
 
@@ -59,6 +61,7 @@ def test_short_terminal_window_is_censored():
     assert result['accepted_623b'] == 1
     assert result['complete_120f'] == 0
     assert result['no_source_contact_120f'] == 0
+    assert result['bad_623b_120f'] == 0
 
 
 def test_other_action_520_does_not_count_without_623_command():

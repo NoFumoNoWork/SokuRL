@@ -4,8 +4,9 @@
 class Native623Audit:
     """Track action 520 entered through command 514, not policy button calls.
 
-    An attempt remains observable for 120 native frames. Shorter terminal
-    windows are censored instead of being called failures.
+    A blocked 623B is an unsafe failure under the current matchup criterion;
+    contact with guard is not a success. An attempt remains observable for
+    120 native frames. Shorter terminal windows are censored.
     """
 
     WINDOW = 120
@@ -79,6 +80,7 @@ class Native623Audit:
         return dict(rounds=self.rounds, accepted_623b=len(attempts),
                     empty_at_action_end=sum(a['empty_at_action_end'] for a in attempts),
                     complete_120f=len(complete),
+                    bad_623b_120f=sum(not a['source_hit'] for a in complete),
                     no_source_contact_120f=sum(not a['source_block'] and not a['source_hit']
                                                for a in complete),
                     source_block_only_120f=sum(a['source_block'] and not a['source_hit']
