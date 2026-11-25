@@ -29,9 +29,12 @@ def main():
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--neutral-prefix', type=int, choices=(0, 12), required=True)
+    parser.add_argument('--held-forward-before-b', type=int, choices=(0, 12), default=0)
     parser.add_argument('--matches', type=int, default=6)
     parser.add_argument('--seed', type=int, default=2026122502)
     args = parser.parse_args()
+    if args.neutral_prefix and args.held_forward_before_b:
+        raise ValueError('Choose one opt-in 236B input recipe')
     output = args.output.resolve()
     if not 6 <= args.matches <= 24 or args.matches % 6 or output.exists():
         raise ValueError('Fresh output and six-lane match multiple within 24 required')
@@ -46,6 +49,10 @@ def main():
 
     def queued_program(self, name):
         original = source_program(self, name)
+        if name == '236B' and args.held_forward_before_b:
+            return (Keys(2, '', 1, 1), Keys(3, '', 1, 1),
+                    Keys(6, '', args.held_forward_before_b, 1),
+                    Keys(6, 'B', 2, 1), Keys(5, '', 1, 1))
         if name == '236B' and args.neutral_prefix:
             return (Keys(5, '', args.neutral_prefix, 1), *original)
         return original
@@ -88,6 +95,7 @@ def main():
             report = json.loads(report_path.read_text()) if report_path.is_file() else {}
             counts = Counter((event['action'], event['command']) for event in accepted)
             audit = dict(status=report.get('status'), neutral_prefix_frames=args.neutral_prefix,
+                         held_forward_before_b_frames=args.held_forward_before_b,
                          source_checkpoint=str(args.checkpoint.resolve()),
                          source_checkpoint_sha256=digest(args.checkpoint),
                          bridge_sha256=bridge_sha, tool_sha256=digest(__file__),

@@ -36,17 +36,28 @@ def schedules(phase):
 
 def run_case(probe, compiler, name, decisions, horizon=120, repeat_period=None,
              single_delay=None, repeat_filter='all', neutral_prefix=0,
-             composite_back_down=False):
+             composite_back_down=False, long6_button_offset=None,
+             hold_button6=False):
     probe.reset()
     probe.place('whiff', '5B')
     states = probe.snapshot()
     controllers = [Action63Controller(compiler) for _ in states]
-    if neutral_prefix or composite_back_down:
+    if neutral_prefix or composite_back_down or long6_button_offset is not None or hold_button6:
         for controller in controllers:
             original = controller.compiler.program
             controller.compiler.program = lambda command, original=original: (
                 (Keys(5, '', neutral_prefix, 1), *original(command))
                 if command == '236B' and neutral_prefix else
+                (Keys(2, '', 1, 1), Keys(3, '', 1, 1),
+                 Keys(6, 'B', 6, 1), Keys(5, '', 1, 1))
+                if command == '236B' and hold_button6 else
+                (Keys(2, '', 1, 1), Keys(3, '', 1, 1),
+                 *((Keys(6, '', long6_button_offset, 1),) if long6_button_offset else ()),
+                 Keys(6, 'B', 2, 1),
+                 *((Keys(6, '', 4-long6_button_offset, 1),)
+                   if long6_button_offset < 4 else ()),
+                 Keys(5, '', 1, 1))
+                if command == '236B' and long6_button_offset is not None else
                 (Keys(4, '', 2, 1), Keys(1, '', 2, 1))
                 if command == '4move' and composite_back_down else original(command))
     rows = [dict(name=name, character=s['character'], decisions=[], frames=[], events=[],
@@ -101,7 +112,9 @@ def main():
     parser.add_argument('--phase', choices=('pilot', 'sweep', 'repeat', 'single', 'fine',
                                              'early', 'skip', 'prefix4', 'buffered',
                                              'forwardbuffer', 'between236back',
-                                             'between236neutral', 'composite41'), default='pilot')
+                                             'between236neutral', 'composite41',
+                                             'long6', 'long6_after',
+                                             'long6_edge', 'long6_holdb'), default='pilot')
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists() or not output.is_relative_to(ROOT/'rl/runs'):
@@ -130,6 +143,30 @@ def main():
         probe.launch()
         cases = ([(f'after5A_repeat236_every{n}F', ('5A', '236B'), n, None, 'all')
                   for n in range(1, 5)] if args.phase == 'repeat' else
+                 [(name, decisions, None, None, 'all') for name, decisions in (
+                     ('cold236_baseline', ('236B',)),
+                     ('cold236_long6_early', ('236B',)),
+                     ('cold236_long6_middle', ('236B',)),
+                     ('cold236_long6_late', ('236B',)),
+                     ('forward236_baseline', ('6move', '236B')),
+                     ('forward236_long6_early', ('6move', '236B')),
+                     ('forward236_long6_middle', ('6move', '236B')),
+                     ('forward236_long6_late', ('6move', '236B')))]
+                  if args.phase == 'long6' else
+                 [(f'{start}_delay{delay}', decisions, None, None, 'all')
+                  for start, decisions in (('cold236', ('236B',)),
+                                           ('forward236', ('6move', '236B')))
+                  for delay in (6, 8, 10, 12)]
+                  if args.phase == 'long6_after' else
+                 [(f'{start}_delay{delay}', decisions, None, None, 'all')
+                  for start, decisions in (('cold236', ('236B',)),
+                                           ('forward236', ('6move', '236B')))
+                  for delay in (11, 12)]
+                  if args.phase == 'long6_edge' else
+                 [(f'{start}_holdB6', decisions, None, None, 'all')
+                  for start, decisions in (('cold236', ('236B',)),
+                                           ('forward236', ('6move', '236B')))]
+                  if args.phase == 'long6_holdb' else
                  [(name, decisions, None, None, 'all') for name, decisions in (
                      ('forward_back4_236', ('6move', '4move', '236B')),
                      ('forward_back2_down2_236', ('6move', '4move', '236B')),
@@ -166,11 +203,20 @@ def main():
         for index, (name, decisions, repeat_period, single_delay, repeat_filter) in enumerate(cases):
             neutral_prefix = int(name.rsplit('neutral', 1)[1]) if args.phase in ('buffered', 'forwardbuffer') else 0
             composite_back_down = 'back2_down2' in name
+            hold_button6 = name.endswith('holdB6')
+            long6_button_offset = ({'early': 0, 'middle': 2, 'late': 4,
+                                    'delay6': 6, 'delay8': 8, 'delay10': 10,
+                                    'delay11': 11,
+                                    'delay12': 12}.get(name.rsplit('_', 1)[-1])
+                                   if args.phase in ('long6', 'long6_after',
+                                                     'long6_edge') else None)
             rows = run_case(probe, compiler, name, decisions,
                             horizon=160 if repeat_period else 120, repeat_period=repeat_period,
                             single_delay=single_delay, repeat_filter=repeat_filter,
                             neutral_prefix=neutral_prefix,
-                            composite_back_down=composite_back_down)
+                            composite_back_down=composite_back_down,
+                            long6_button_offset=long6_button_offset,
+                            hold_button6=hold_button6)
             file = output/f'{index:02d}-{name}.json.gz'
             with gzip.open(file, 'wt', encoding='utf-8') as stream:
                 json.dump(rows, stream)
@@ -178,6 +224,8 @@ def main():
                 single_delay_frames=single_delay, repeat_filter=repeat_filter,
                 neutral_prefix_frames=neutral_prefix,
                 composite_back_down=composite_back_down,
+                long6_button_offset=long6_button_offset,
+                hold_button6=hold_button6,
                 file=file.name,
                 sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
                 characters=[dict(character=row['character'], accepted=row['accepted'],
