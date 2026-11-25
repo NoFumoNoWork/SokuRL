@@ -48,9 +48,10 @@ def main():
             try:
                 with redirect_stdout(sys.stderr):
                     kind=request['kind']
-                    if kind=='prepare':
-                        from event_bc import private_game
-                        private_game(Path(request['template']),Path(request['game']),bridge=Path(request['bridge']))
+                    if kind in ('prepare', 'describe'):
+                        if kind == 'prepare':
+                            from event_bc import private_game
+                            private_game(Path(request['template']),Path(request['game']),bridge=Path(request['bridge']))
                         result=dict(checkpoint_sha256=source_sha,observation_width=1547,actions=63,
                             decision_frames=4,model_transitions=model.num_timesteps,
                             model_updates=model._n_updates,deterministic=not args.sample,

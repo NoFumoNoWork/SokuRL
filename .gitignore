@@ -77,3 +77,7 @@ Thumbs.db
 /rl/.tools/
 /rl/rl/runs/
 /platform/platform/runs/
+
+# MATCH local payloads
+/MATCH/models/
+/MATCH/patch/

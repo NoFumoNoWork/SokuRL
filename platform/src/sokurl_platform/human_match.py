@@ -268,6 +268,9 @@ def play_matches(bridge, lifecycle, policy, controls, *, ai_seat, max_frames=0,
                 release_to_game(bridge)
             record(dict(kind='takeover_released',match=active,phase=status.phase,scores=list(status.scores)))
             active=None;paused=False
+        if status.phase == 'postmatch' and status.match == rejected:
+            release_to_game(bridge)
+            rejected = None
         if status.phase!='battle' or status.match==rejected:
             time.sleep(.01)
             continue

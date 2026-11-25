@@ -1468,6 +1468,13 @@ int __fastcall battleManagerOnProcess(SokuLib::BattleManager *manager)
 {
     if (!g_control)
         return (manager->*g_originalBattleManagerProcess)();
+    // MATCH patch launches the original title with no VS bootstrap. Only local
+    // VS Player battles belong to the policy; other native modes stay hands-off.
+    if (g_humanMatch && !g_vsBootstrapArmed && !isLocalVersusGameplay()) {
+        humanMenuBoundary();
+        publishHumanState(0);
+        return (manager->*g_originalBattleManagerProcess)();
+    }
     const bool gameplay = isSupportedGameplay();
     store32(&g_control->inGameplay, gameplay ? 1U : 0U);
     if (gameplay && g_resetCapture && !g_resetCaptured && g_currentFrame == 1 &&
@@ -1621,7 +1628,7 @@ int __fastcall selectOnProcess(SokuLib::Select *select)
     if (g_checkpointArmed && !g_humanMatch && SokuLib::practiceSettings)
         SokuLib::practiceSettings->state = SokuLib::DUMMY_STATE_2P_CONTROL;
     int result;
-    if (g_humanMatch) {
+    if (g_humanMatch && g_vsBootstrapArmed) {
         // configureVsPlayer uses the same physical keyboard for both profiles.
         // Isolate only the model's menu input for this native Select call; the
         // human keeps the original profile input and stage/music selection.

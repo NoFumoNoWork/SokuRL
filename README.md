@@ -107,56 +107,43 @@ approximate rewritten engine.
 
 ## Local Human vs Policy
 
-Copy `MATCH/config.example.toml` to `MATCH/config.toml` on a fresh checkout.
-Set `model.checkpoint`, the matching `model.environment`, and model seat `P1`
-or `P2`. Double-click `MATCH/start_match.cmd` to play. Run
-`start_match.cmd --check` to validate configuration without opening a game.
-The checkpoint, TH123 assets and environment are local dependencies.
+Double-click `MATCH/start_match.cmd` to open the launcher. Select the original
+TH123 1.10a `th123.exe`, choose a model and seat, and click **Launch game**.
+The panel shows startup errors and the paths to session logs and replays.
+**Verify configuration** checks the original executable's pinned SHA-256,
+the adjacent game archives, the selected model bundle and the patch files.
 
-The launcher opens normal local character selection. The model's seat confirms
-Marisa automatically; the player chooses their own character, deck, stage and
-music. `game.human_character` sets the player's initial character. The actual
-model-side character is checked at every match entry; a mismatch displays a
-Chinese warning and releases takeover without closing the game.
+Place a checkpoint and its matching environment in `MATCH/models/<name>/`.
+Use `model.zip` and `environment.yaml`. **God AI (Marisa)** is also available
+in the same list. It uses the original Lua strategy from the community assets
+listed in `rl/config/rules/original.yaml` and needs no checkpoint. It runs every
+game frame, so the **Sample model actions** switch applies only to checkpoints.
+The launcher refreshes the list with
+**Refresh**. **Save configuration** writes English settings to `MATCH/config.toml`.
+Use `config.example.toml` as a template for editing settings by hand.
+`MATCH/start_match.cmd --check` runs the same preflight without the panel.
 
-Focus the game during battle: arrows move, Z/X/C are A/B/C, and A is D movement.
-S/D are card change/use. Native menus use the game's profile bindings.
-`game.disable_cards = true` disables both sides' card inputs; `false` permits
-them. The current 63-command model has no card-casting actions, even when cards
-are enabled for the human. F6 pauses/resumes takeover; F10 closes the session.
-Losing window focus pauses model-controlled battle simulation.
+At the original title screen choose **VS PLAYER**. Use the game's controls to
+select both characters, decks, stage and music. Select Marisa in the configured
+model seat. The model takes over that seat at frame zero. A character mismatch
+shows a warning and returns both seats to native control for that match.
+The original postmatch flow starts after two small-round wins, and the model
+starts the next local VS match with fresh LSTM state for PPO or a new Lua
+controller for God AI.
 
-A small-round KO does not stop takeover. The native engine's round scores
-determine the whole-match result. At the deciding frame the worker consumes
-the final observation, releases both input leases and restores the original
-game loop. Postmatch dialogue, replay saving and return to selection then belong
-to TH123. The game remains open. Starting the next match creates a fresh worker
-session at real frame zero, clearing LSTM memory, command execution and history.
+During model-controlled play, use arrows to move, Z/X/C to attack, A for D
+movement, and S/D to change or use cards. **Disable cards** suppresses card
+inputs during takeover. PPO5000 and PPO2900 have no card-casting actions;
+aBC20800 and aPPO800 use cards. The model catalog restricts each option to
+its supported card mode. F6 pauses or resumes takeover. F10 closes the session.
 
-Platform owns process/input/lifecycle transport and has no Torch dependency.
-The external `rl/tools/human_policy_worker.py` owns current factual-history
-1547D observations, 63 commands and frozen model inference. Histories/execution
-advance every native frame; the Actor LSTM advances once per 4F. Slow inference
-slows simulation instead of skipping observations. Normal background rendering
-and audio remain enabled; observation capture uses the existing state-only path
-and does not require an RGB readback on every frame.
-
-This flow requires the opt-in human-session Bridge built from
-`platform/native/SokuRLBridge`. Its lifecycle mapping is separate from ABI12;
-training uses the existing default-off path. On this machine the dedicated DLL
-is `P:/SokuRL/runtime-assets/human-match-bridge/SokuRLBridge.dll`. Build with the
-existing Win32 Bridge build entry and pass `--bridge` to select another build:
-
-```powershell
-.\.venv\python.exe -B platform/tools/human_vs_policy.py --checkpoint P:/SokuRL/models/PPO5000_261110/model.zip --environment P:/SokuRL/runs/<source-run>/environment.yaml --ai-seat 1 --bridge P:/SokuRL/runtime-assets/human-match-bridge/SokuRLBridge.dll
-```
-
-Game copies and reports are under `P:/SokuRL/runs/human-match-*`; source models
-and the original installation are preserved. The completion cleaner removes
-owned immutable archive links. Closing a session closes only its own game and
-worker. `--direct-battle` retains the earlier bounded transport test mode;
-`--smoke-inputs`, `--headless` and `--smoke-round-frames` require that explicit
-mode and a bounded `--max-frames`. These commands never train a model.
+MATCH runs a private copy in the configured session directory. It enables only
+the MATCH Bridge and stores replays and reports alongside the copy. It uses the
+project Python environment and the existing frozen RL inference worker. The
+source game installation and training deployment are separate. If the patch
+files are missing, run `MATCH/build_patch.cmd` with the supported SWRSToys
+`d3d9.dll` path as its optional argument. The build requires the project's
+existing Win32 MSVC, CMake and SokuLib setup and installs into `MATCH/patch/`.
 
 ## Verification And Limits
 
