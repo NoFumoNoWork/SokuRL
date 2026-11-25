@@ -400,7 +400,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          opponent_start_spirit_cap=getattr(args, 'opponent_start_spirit_cap', None),
                          spirit_cap_recovery_loss=getattr(args, 'spirit_cap_recovery_loss', False),
                          opponent_spirit_coefficient=getattr(args, 'opponent_spirit_coefficient', 0.),
-                         guard_spirit_credit=getattr(args, 'guard_spirit_credit', False))
+                         guard_spirit_credit=getattr(args, 'guard_spirit_credit', False),
+                         guard_contact_credit=getattr(args, 'guard_contact_credit', False))
     batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = (
         True, False, getattr(args, 'fixed_weather', None))
@@ -454,6 +455,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             model.n_envs = view.num_envs
             model.set_env(view)
             model.reset_live_buffer()
+        if getattr(args, 'guard_contact_credit', False):
+            model.rollout_buffer.gae_per_decision = True
         model.set_logger(configure(str(args.output / f"scalars-{phase+1}"), ["csv"]))
         history = ActualRecurrentHistory(replay_episode_state=TargetCardPolicy.replay_episode_state)
         audit = SlotAudit(world, raw, args.output / "STOP", report)
@@ -524,6 +527,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 model.n_envs = view.num_envs
                 model.set_env(view)
                 model.reset_live_buffer()
+                if getattr(args, 'guard_contact_credit', False):
+                    model.rollout_buffer.gae_per_decision = True
                 model._last_obs, model._last_episode_starts = retained
                 history.refresh(model)
             elif full:
@@ -665,12 +670,15 @@ def run(args):
     cap_loss = getattr(args, 'spirit_cap_recovery_loss', False)
     pressure_coefficient = getattr(args, 'opponent_spirit_coefficient', 0.)
     guard_credit = getattr(args, 'guard_spirit_credit', False)
+    contact_credit = getattr(args, 'guard_contact_credit', False)
+    if guard_credit and contact_credit:
+        raise ValueError('Choose one guard credit settlement rule')
     if (not isinstance(pressure_coefficient, (int, float)) or
             not 0. <= pressure_coefficient <= .2 or
             (pressure_coefficient and (not short_corner or spirit_cap != 800 or
                                        not cap_loss or getattr(args, 'frozen', False)))):
         raise ValueError('Opponent-only spirit shaping requires a training 800-cap single round')
-    if guard_credit and (pressure_coefficient or not short_corner or spirit_cap != 800
+    if (guard_credit or contact_credit) and (pressure_coefficient or not short_corner or spirit_cap != 800
                          or not cap_loss or getattr(args, 'frozen', False)
                          or getattr(args, 'fixed_weather', None) != 'clear'):
         raise ValueError('Guard credit requires the isolated Clear 800-cap training round')
@@ -735,6 +743,17 @@ def run(args):
             name: sha256(ROOT / path) for name, path in (
                 ('ledger', 'rl/src/soku_rl/rl/guard_spirit_credit.py'),
                 ('training_env', 'rl/src/soku_rl/rl/bo3_training_env.py'),
+            )
+        }
+    if contact_credit:
+        hashes['guard_contact_credit'] = dict(gap_cumulative_debits=[[75, .5], [90, 1.], [120, 1.2]],
+                                              gae_lambda_unit='decision')
+        hashes['guard_contact_credit_source'] = {
+            name: sha256(ROOT / path) for name, path in (
+                ('ledger', 'rl/src/soku_rl/rl/guard_spirit_credit.py'),
+                ('training_env', 'rl/src/soku_rl/rl/bo3_training_env.py'),
+                ('gae', 'rl/src/soku_rl/rl/frame_decisions.py'),
+                ('trainer', 'rl/tools/train_target_card_bo3.py'),
             )
         }
     if wins_required == 1:
@@ -892,6 +911,8 @@ def main():
                         help='800-cap training only: opponent spirit potential difference, zero at settlement')
     parser.add_argument('--guard-spirit-credit', action='store_true',
                         help='V3: confirmed blocked spirit, recovery/empty-623B clawback and crush bonus')
+    parser.add_argument('--guard-contact-credit', action='store_true',
+                        help='Opt-in 75/90/120F contact-gap credit and decision-count GAE')
     parser.add_argument('--guard-audit', action='store_true',
                         help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--matches', type=int, default=200)

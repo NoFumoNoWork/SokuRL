@@ -85,7 +85,8 @@ class FrameDecisionView(VecEnvWrapper):
 
 
 def duration_advantages(rewards, values, episode_starts, durations, last_values,
-                        dones, gamma, gae_lambda, *, trace_cut=None):
+                        dones, gamma, gae_lambda, *, trace_cut=None,
+                        lambda_per_decision=False):
     """Per-native-frame discount/trace decay for variable-duration decisions.
 
     Rewards must already be discounted *within* each decision for gamma != 1.
@@ -104,7 +105,9 @@ def duration_advantages(rewards, values, episode_starts, durations, last_values,
         discount = gamma ** durations[step]
         delta = rewards[step] + discount * following * live - values[step]
         trace_live = live if trace_cut is None else live * ~trace_cut[step]
-        carry = delta + (gamma*gae_lambda) ** durations[step] * trace_live * carry
+        trace_decay = gamma ** durations[step] * (gae_lambda if lambda_per_decision
+                                                  else gae_lambda ** durations[step])
+        carry = delta + trace_decay * trace_live * carry
         advantages[step] = carry
     return advantages, advantages + values
 
@@ -134,12 +137,14 @@ class DurationRolloutBuffer(PackedRolloutBuffer):
         self.bootstrap_dones = np.asarray(dones, dtype=bool).copy()
         self.advantages, self.returns = duration_advantages(self.rewards, self.values,
             self.episode_starts, self.durations, self.bootstrap_values,
-            self.bootstrap_dones, self.gamma, self.gae_lambda)
+            self.bootstrap_dones, self.gamma, self.gae_lambda,
+            lambda_per_decision=getattr(self, 'gae_per_decision', False))
         critic_lambda = getattr(self, 'critic_gae_lambda', None)
         if critic_lambda is not None and critic_lambda != self.gae_lambda:
             _, self.returns = duration_advantages(self.rewards, self.values,
                 self.episode_starts, self.durations, self.bootstrap_values,
-                self.bootstrap_dones, self.gamma, critic_lambda)
+                self.bootstrap_dones, self.gamma, critic_lambda,
+                lambda_per_decision=getattr(self, 'gae_per_decision', False))
 
 
 class NativeDurationCallback(BaseCallback):

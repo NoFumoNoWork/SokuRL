@@ -12,12 +12,15 @@ def record_card_credit(buffer, rows, path, transitions):
     penalties = np.zeros_like(buffer.rewards)
     for row in rows:
         penalties[row['step'],row['lane']] += row['penalty']
+    decision_gae = getattr(buffer, 'gae_per_decision', False)
     rebuilt, _ = duration_advantages(buffer.rewards,buffer.values,buffer.episode_starts,buffer.durations,
-                                     buffer.bootstrap_values,buffer.bootstrap_dones,buffer.gamma,buffer.gae_lambda)
+                                     buffer.bootstrap_values,buffer.bootstrap_dones,buffer.gamma,buffer.gae_lambda,
+                                     lambda_per_decision=decision_gae)
     if not np.allclose(rebuilt,buffer.advantages,atol=1e-6):
         raise RuntimeError('Card audit did not reproduce actual Actor GAE')
     without, _ = duration_advantages(buffer.rewards+penalties,buffer.values,buffer.episode_starts,buffer.durations,
-                                     buffer.bootstrap_values,buffer.bootstrap_dones,buffer.gamma,buffer.gae_lambda)
+                                     buffer.bootstrap_values,buffer.bootstrap_dones,buffer.gamma,buffer.gae_lambda,
+                                     lambda_per_decision=decision_gae)
     counts = Counter()
     with path.open('a',encoding='utf-8') as stream:
         for row in rows:

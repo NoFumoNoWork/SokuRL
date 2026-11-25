@@ -130,3 +130,119 @@ class GuardSpiritCredit:
                     outstanding=self.pending,
                     reward_total=self.credit-self.recovery_debit-self.whiff_debit
                     -self.terminal_debit+self.bonus)
+
+
+class GuardContactCredit:
+    """Opt-in contact-gap settlement of confirmed blocked spirit damage.
+
+    The 75/90/120-frame fractions are cumulative. A renewed block contact
+    resets the gap clock while retaining the current pressure campaign. A
+    native guard crush refunds all temporary deductions in that campaign.
+    """
+
+    STAGES = ((75, .5), (90, 1.), (120, 1.2))
+
+    def __init__(self, config=GuardCreditConfig()):
+        self.config = config
+        self.clear()
+
+    def clear(self):
+        self.previous_max = None
+        self.previous_frame = None
+        self.last_contact_frame = None
+        self.pending = self.withheld = 0.
+        self.credit = self.gap_debit = self.refund = self.bonus = 0.
+        self.block_spirit = self.block_contacts = self.crushes = self.closed_gaps = 0
+
+    def step(self, *, frame, spirit, maximum, action, opponent_action,
+             events, learner_seat, terminal=False):
+        if type(frame) is not int or frame < 0 or (self.previous_frame is not None
+                                                   and frame <= self.previous_frame):
+            raise ValueError('Contact credit requires increasing native round frames')
+        if not 0 <= spirit <= maximum <= 1000:
+            raise ValueError('Opponent available spirit/cap outside known range')
+        if learner_seat not in (0, 1):
+            raise ValueError('Learner seat must be native P1 or P2')
+        if self.previous_max is None:
+            self.previous_max, self.previous_frame = maximum, frame
+            if terminal:
+                summary = self.summary()
+                self.clear()
+                return 0., summary
+            return 0., None
+
+        blocked_loss = 0
+        saw_block = False
+        for event in events:
+            if (event.get('attacker_seat') != learner_seat
+                    or event.get('defender_seat') != 1-learner_seat
+                    or event.get('hit_or_block') != 'BLOCK'):
+                continue
+            saw_block = True
+            before, after = event.get('spirit_before'), event.get('spirit_after')
+            if before is None or after is None:
+                raise ValueError('Confirmed block requires existing spirit event values')
+            before = max(0, before-65536 if before >= 32768 else before)
+            after = max(0, after-65536 if after >= 32768 else after)
+            blocked_loss += max(0, before-after)
+
+        earned = blocked_loss*self.config.per_spirit
+        self.credit += earned
+        self.block_spirit += blocked_loss
+        delta = earned
+        if saw_block:
+            self.block_contacts += 1
+            self.pending += earned
+            self.last_contact_frame = frame
+
+        crushed = (maximum < self.previous_max and opponent_action in (143, 145)
+                   and saw_block)
+        if crushed:
+            delta += self.withheld
+            self.refund += self.withheld
+            self.withheld = 0.
+            reward = (self.previous_max-maximum)/200.*self.config.crush_bonus
+            delta += reward
+            self.bonus += reward
+            self.crushes += 1
+            self.pending = 0.
+            self.last_contact_frame = None
+        elif self.last_contact_frame is not None and not saw_block:
+            gap = frame-self.last_contact_frame
+            target = 0.
+            for threshold, fraction in self.STAGES:
+                if gap >= threshold:
+                    target = fraction*self.pending
+            # A new block can increase pending without erasing an earlier debit.
+            charge = max(0., target-self.withheld)
+            self.withheld += charge
+            self.gap_debit += charge
+            delta -= charge
+            if gap >= self.STAGES[-1][0]:
+                self.closed_gaps += 1
+                self.pending = self.withheld = 0.
+                self.last_contact_frame = None
+
+        if terminal:
+            # The round result owns success/failure; close any unfinished
+            # provisional pressure campaign without carrying it across rounds.
+            charge = max(0., 1.2*self.pending-self.withheld)
+            self.gap_debit += charge
+            delta -= charge
+            self.pending = self.withheld = 0.
+            self.last_contact_frame = None
+        self.previous_max, self.previous_frame = maximum, frame
+        if terminal:
+            summary = self.summary()
+            self.clear()
+            return delta, summary
+        return delta, None
+
+    def summary(self):
+        return dict(confirmed_block_spirit=self.block_spirit,
+                    confirmed_block_contacts=self.block_contacts,
+                    provisional_credit=self.credit, contact_gap_debit=self.gap_debit,
+                    crush_refund=self.refund, guard_crush_bonus=self.bonus,
+                    guard_crushes=self.crushes, closed_contact_gaps=self.closed_gaps,
+                    outstanding=self.pending, reward_total=self.credit-self.gap_debit
+                    +self.refund+self.bonus)
