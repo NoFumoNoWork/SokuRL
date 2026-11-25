@@ -35,17 +35,20 @@ def schedules(phase):
 
 
 def run_case(probe, compiler, name, decisions, horizon=120, repeat_period=None,
-             single_delay=None, repeat_filter='all', neutral_prefix=0):
+             single_delay=None, repeat_filter='all', neutral_prefix=0,
+             composite_back_down=False):
     probe.reset()
     probe.place('whiff', '5B')
     states = probe.snapshot()
     controllers = [Action63Controller(compiler) for _ in states]
-    if neutral_prefix:
+    if neutral_prefix or composite_back_down:
         for controller in controllers:
             original = controller.compiler.program
             controller.compiler.program = lambda command, original=original: (
                 (Keys(5, '', neutral_prefix, 1), *original(command))
-                if command == '236B' else original(command))
+                if command == '236B' and neutral_prefix else
+                (Keys(4, '', 2, 1), Keys(1, '', 2, 1))
+                if command == '4move' and composite_back_down else original(command))
     rows = [dict(name=name, character=s['character'], decisions=[], frames=[], events=[],
                  start_frame=s['frame'], start_hash=hashlib.sha256(
                      json.dumps(s, sort_keys=True).encode()).hexdigest()) for s in states]
@@ -97,7 +100,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--phase', choices=('pilot', 'sweep', 'repeat', 'single', 'fine',
                                              'early', 'skip', 'prefix4', 'buffered',
-                                             'forwardbuffer'), default='pilot')
+                                             'forwardbuffer', 'between236back',
+                                             'between236neutral', 'composite41'), default='pilot')
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists() or not output.is_relative_to(ROOT/'rl/runs'):
@@ -126,6 +130,20 @@ def main():
         probe.launch()
         cases = ([(f'after5A_repeat236_every{n}F', ('5A', '236B'), n, None, 'all')
                   for n in range(1, 5)] if args.phase == 'repeat' else
+                 [(name, decisions, None, None, 'all') for name, decisions in (
+                     ('forward_back4_236', ('6move', '4move', '236B')),
+                     ('forward_back2_down2_236', ('6move', '4move', '236B')),
+                     ('two236_neutral48_back4', ('236B', *('5move',)*12, '4move', '236B')),
+                     ('two236_neutral48_back2_down2', ('236B', *('5move',)*12, '4move', '236B')),
+                     ('two236_neutral52', ('236B', *('5move',)*13, '236B')),
+                     ('two236_neutral56_back4', ('236B', *('5move',)*14, '4move', '236B')),
+                     ('two236_neutral56_back2_down2', ('236B', *('5move',)*14, '4move', '236B')),
+                     ('two236_neutral60', ('236B', *('5move',)*15, '236B')))]
+                  if args.phase == 'composite41' else
+                 [(f'two236_{"back" if args.phase == "between236back" else "neutral"}{n}',
+                   ('236B', '5move', *(('4move' if args.phase == 'between236back' else '5move',)*n),
+                    '236B'), None, None, 'all') for n in range(13)]
+                  if args.phase in ('between236back', 'between236neutral') else
                  [(f'after5A_repeat4_{mode}', ('5A', '236B'), 4, None, mode)
                   for mode in ('skip2', 'skip2and3', 'keepodd', 'keeponeinthree')]
                   if args.phase == 'skip' else
@@ -147,16 +165,19 @@ def main():
                  [(name, decisions, None, None, 'all') for name, decisions in schedules(args.phase)])
         for index, (name, decisions, repeat_period, single_delay, repeat_filter) in enumerate(cases):
             neutral_prefix = int(name.rsplit('neutral', 1)[1]) if args.phase in ('buffered', 'forwardbuffer') else 0
+            composite_back_down = 'back2_down2' in name
             rows = run_case(probe, compiler, name, decisions,
                             horizon=160 if repeat_period else 120, repeat_period=repeat_period,
                             single_delay=single_delay, repeat_filter=repeat_filter,
-                            neutral_prefix=neutral_prefix)
+                            neutral_prefix=neutral_prefix,
+                            composite_back_down=composite_back_down)
             file = output/f'{index:02d}-{name}.json.gz'
             with gzip.open(file, 'wt', encoding='utf-8') as stream:
                 json.dump(rows, stream)
             summary = dict(name=name, decisions=list(decisions), request_period_frames=repeat_period,
                 single_delay_frames=single_delay, repeat_filter=repeat_filter,
                 neutral_prefix_frames=neutral_prefix,
+                composite_back_down=composite_back_down,
                 file=file.name,
                 sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
                 characters=[dict(character=row['character'], accepted=row['accepted'],
