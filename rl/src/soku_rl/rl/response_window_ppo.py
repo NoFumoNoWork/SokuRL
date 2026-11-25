@@ -159,6 +159,10 @@ class ResponsePPO(Action63RecurrentPPO):
                     else:
                         adv = (adv - selected.mean()) / (selected.std() + 1e-8)
                 ratio=torch.exp(logp-data.old_log_prob)
+                credit_probe=getattr(self,'credit_assignment_audit',None)
+                if credit_probe is not None:
+                    credit_probe.record_minibatch(epoch,actions,actor,data.advantages,adv,ratio,
+                                                  data.old_log_prob,data.old_values,clip)
                 if actor.any():
                     policy=-torch.minimum(adv*ratio,adv*torch.clamp(ratio,1-clip,1+clip))[actor].mean()
                     ent=-entropy[actor].mean() if entropy is not None else logp[actor].mean()

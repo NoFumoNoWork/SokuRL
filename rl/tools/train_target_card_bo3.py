@@ -46,6 +46,7 @@ from soku_rl.rl.target_card_ppo import (OBSERVATION_WIDTH, TargetCardPPO, Target
 from soku_rl.rl.target_card_view import PREPARE_CHOICES, REJECTIONS, TargetCardView
 from soku_rl.rl.ppo_gradient_audit import audit_gradients
 from soku_rl.rl.card_credit_audit import record_card_credit
+from soku_rl.rl.credit_assignment_audit import CreditAssignmentAudit
 from soku_rl.rl.danger_contract import CATEGORIES, NUMERIC
 from sokurl_platform.bridge_shared import WEATHER_CLEAR
 
@@ -240,15 +241,24 @@ class SlotHistoryView(FactualHistoryView):
 
 
 class SlotAudit(Action63Audit):
-    def __init__(self, world, raw, stop, report):
+    def __init__(self, world, raw, stop, report, credit_assignment=None):
         super().__init__(world, raw, stop, report)
         self.cards = {slot: Counter() for slot in raw.slots}
         self.oge_observations, self.oge_actions = [], []
         self.card_credit = []
+        self.credit_assignment = credit_assignment
+
+    def _on_rollout_start(self):
+        super()._on_rollout_start()
+        if self.credit_assignment is not None:
+            self.credit_assignment.start_rollout()
 
     def _on_step(self):
         seen = self.seen
         keep_running = super()._on_step()
+        if self.credit_assignment is not None:
+            self.credit_assignment.record_step(self.model.rollout_buffer,self.raw.slots,
+                self.locals['actions'],self.locals['infos'])
         if self.model.policy.oge is not None:
             self.oge_observations.append(self.locals['obs_tensor'].detach().cpu().clone())
             self.oge_actions.append(torch.as_tensor(self.locals['actions']).cpu().flatten() // PREPARE_CHOICES)
@@ -463,7 +473,9 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             model.rollout_buffer.gae_per_decision = True
         model.set_logger(configure(str(args.output / f"scalars-{phase+1}"), ["csv"]))
         history = ActualRecurrentHistory(replay_episode_state=TargetCardPolicy.replay_episode_state)
-        audit = SlotAudit(world, raw, args.output / "STOP", report)
+        credit_assignment = (CreditAssignmentAudit(args.output)
+                             if getattr(args, 'credit_assignment_audit', False) else None)
+        audit = SlotAudit(world, raw, args.output / "STOP", report, credit_assignment)
         callbacks = CallbackList([history, NativeDurationCallback(), audit])
         report.update(status="RUNNING", phase=phase + 1, role=role)
         starting_updates = model._n_updates
@@ -491,6 +503,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 from contextlib import nullcontext
                 original_train = model.train
                 def captured_train():
+                    assignment_capture = (credit_assignment.before_update(model.rollout_buffer,
+                        model.num_timesteps) if credit_assignment is not None else None)
                     if report.get('card_credit_audit'):
                         credit.update(record_card_credit(model.rollout_buffer,audit.card_credit,
                                                          args.output/'card-credit.jsonl',model.num_timesteps))
@@ -499,7 +513,17 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                         torch.save(dict(policy=model.policy.state_dict(), optimizer=model.policy.optimizer.state_dict(),
                                         buffer=model.rollout_buffer, transitions=model.num_timesteps,
                                         policy_kwargs=model.policy_kwargs), capture)
-                    return original_train()
+                    if credit_assignment is not None:
+                        model.credit_assignment_audit = credit_assignment
+                    try:
+                        result = original_train()
+                    finally:
+                        if credit_assignment is not None:
+                            model.credit_assignment_audit = None
+                    if credit_assignment is not None:
+                        report.setdefault('credit_assignment_rollouts', []).append(
+                            credit_assignment.after_update())
+                    return result
                 freeze_context = patch.object(model, 'train', (lambda: None) if frozen else captured_train)
                 gradient_context = audit_gradients(model) if getattr(args, 'gradient_audit', False) else nullcontext({})
                 with freeze_context, gradient_context as gradients, measure_update(model) as timing:
@@ -784,6 +808,12 @@ def run(args):
         raise ValueError('Use --single-role --matches for frozen evaluation')
     if getattr(args, 'card_credit_audit', False):
         hashes['card_credit_audit'] = True
+    if getattr(args, 'credit_assignment_audit', False):
+        if not contact_credit or getattr(args, 'frozen', False) or args.stop_at is not None:
+            raise ValueError('Credit assignment audit requires the contact-credit training path')
+        hashes['credit_assignment_audit'] = {
+            'source': sha256(ROOT / 'rl/src/soku_rl/rl/credit_assignment_audit.py'),
+            'optimizer_hook': sha256(ROOT / 'rl/src/soku_rl/rl/response_window_ppo.py')}
     if getattr(args, 'fixed_weather', None) is not None:
         hashes['fixed_weather'] = args.fixed_weather
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
@@ -924,6 +954,8 @@ def main():
     parser.add_argument('--gradient-audit', action='store_true')
     parser.add_argument('--capture-first-rollout', action='store_true')
     parser.add_argument('--card-credit-audit', action='store_true')
+    parser.add_argument('--credit-assignment-audit', action='store_true',
+                        help='Opt-in per-rollout decision/native-event and PPO 623B credit trace')
     parser.add_argument('--frozen', action='store_true', help='No optimizer updates and all hints disabled')
     parser.add_argument('--fixed-weather', choices=('clear',),
                         help='Lock native weather to Clear for this entire child run')
