@@ -39,6 +39,7 @@ from soku_rl.rl.frame_decisions import NativeDurationCallback
 from soku_rl.rl.passive_opponents import PassiveOpponent
 from soku_rl.rl.pressure_curriculum import HoldBackPolicy, CornerPunishPolicy
 from soku_rl.rl.corner_guard_audit import CornerGuardAudit
+from soku_rl.rl.native_623_audit import Native623Audit
 from soku_rl.rl.source_stream import atomic_json
 from soku_rl.rl.target_card_ppo import (OBSERVATION_WIDTH, TargetCardPPO, TargetCardPolicy,
                                       initialize_target_ppo)
@@ -340,7 +341,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
     if not slots:
         return model, stop_control.target is not None and len(report["games"]) >= stop_control.target
     books, terminals = {}, {}
-    guard_audits = {}
+    guard_audits, skill_audits = {}, {}
     round_profiles = {}
 
     def account(slot, native, timestep, step):
@@ -355,6 +356,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             books[slot] = CardUseAccounting(seat, int(native.segmentId))
             if getattr(args, 'guard_audit', False):
                 guard_audits[slot] = CornerGuardAudit(1-seat)
+                skill_audits[slot] = Native623Audit(seat)
             if args.stop_at is not None:
                 round_profiles[slot] = []
         details = timestep.diagnostics
@@ -364,11 +366,13 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         if getattr(args, 'guard_audit', False):
             guard_audits[slot].observe(native, details.get('native_combat_events'), step,
                                        batch.books[slot].adapter.accounting.rounds)
+            skill_audits[slot].observe(native, details.get('native_combat_events'), step)
         if step.terminated:
             terminals[slot] = book
             world.card_counts[slot] = book.summary()
             if getattr(args, 'guard_audit', False):
                 world.card_counts[slot]['guard_audit'] = guard_audits[slot].summary()
+                world.card_counts[slot]['skill_623_audit'] = skill_audits[slot].summary()
         if args.stop_at is not None:
             now = time.perf_counter()
             rows = round_profiles[slot]
