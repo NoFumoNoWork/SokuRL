@@ -399,7 +399,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          corner_opening_distance=getattr(args, 'corner_opening_distance', 0),
                          opponent_start_spirit_cap=getattr(args, 'opponent_start_spirit_cap', None),
                          spirit_cap_recovery_loss=getattr(args, 'spirit_cap_recovery_loss', False),
-                         opponent_spirit_coefficient=getattr(args, 'opponent_spirit_coefficient', 0.))
+                         opponent_spirit_coefficient=getattr(args, 'opponent_spirit_coefficient', 0.),
+                         guard_spirit_credit=getattr(args, 'guard_spirit_credit', False))
     batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = (
         True, False, getattr(args, 'fixed_weather', None))
@@ -663,11 +664,16 @@ def run(args):
     spirit_cap = getattr(args, 'opponent_start_spirit_cap', None)
     cap_loss = getattr(args, 'spirit_cap_recovery_loss', False)
     pressure_coefficient = getattr(args, 'opponent_spirit_coefficient', 0.)
+    guard_credit = getattr(args, 'guard_spirit_credit', False)
     if (not isinstance(pressure_coefficient, (int, float)) or
             not 0. <= pressure_coefficient <= .2 or
             (pressure_coefficient and (not short_corner or spirit_cap != 800 or
                                        not cap_loss or getattr(args, 'frozen', False)))):
         raise ValueError('Opponent-only spirit shaping requires a training 800-cap single round')
+    if guard_credit and (pressure_coefficient or not short_corner or spirit_cap != 800
+                         or not cap_loss or getattr(args, 'frozen', False)
+                         or getattr(args, 'fixed_weather', None) != 'clear'):
+        raise ValueError('Guard credit requires the isolated Clear 800-cap training round')
     if (spirit_cap is not None or cap_loss) and not (
             spirit_cap == 800 and cap_loss and opponent_start_edge and
             args.passive_profile in ('corner_punish_guard', 'corner_reactive_guard') and
@@ -721,6 +727,14 @@ def run(args):
             name: sha256(ROOT / path) for name, path in (
                 ('potential', 'rl/src/soku_rl/rl/pressure_curriculum.py'),
                 ('signed_adapter', 'rl/src/soku_rl/rl/pressure_signed.py'),
+            )
+        }
+    if guard_credit:
+        hashes['guard_spirit_credit'] = True
+        hashes['guard_spirit_credit_source'] = {
+            name: sha256(ROOT / path) for name, path in (
+                ('ledger', 'rl/src/soku_rl/rl/guard_spirit_credit.py'),
+                ('training_env', 'rl/src/soku_rl/rl/bo3_training_env.py'),
             )
         }
     if wins_required == 1:
@@ -876,6 +890,8 @@ def main():
                         help='Forfeit learner on confirmed return of opponent cap to 1000')
     parser.add_argument('--opponent-spirit-coefficient', type=float, default=0.,
                         help='800-cap training only: opponent spirit potential difference, zero at settlement')
+    parser.add_argument('--guard-spirit-credit', action='store_true',
+                        help='V3: confirmed blocked spirit, recovery/empty-623B clawback and crush bonus')
     parser.add_argument('--guard-audit', action='store_true',
                         help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--matches', type=int, default=200)
