@@ -18,7 +18,7 @@ from soku_rl.policy.action63 import INDEX
 from soku_rl.policy.god.command_intents import SourceCommandCompiler
 from soku_rl.policy.god.package import ScriptPackage
 from soku_rl.rl.action63 import Action63Controller
-from soku_rl.rl.factual65_policy import Action65Controller
+from soku_rl.rl.factual65_policy import Action65Controller, FORWARD_BUFFER_VERSION
 from event_bc import private_game
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -91,8 +91,10 @@ def run_case(probe, compiler, name, decisions, horizon=120, repeat_period=None,
                            repeat_filter == 'keeponeinthree' and index % 3 == 1)
                 request_due = tick == 0 or (0 < tick <= 80 and tick % repeat_period == 0 and allowed)
             if request_due:
+                pending = getattr(controller, 'pending_236', None)
+                fallback = controller.catalog[pending.index]['name'] if pending else '5move'
                 requested = ('5A' if tick == 0 else '236B') if repeat_period is not None or single_delay is not None else (
-                    decisions[tick//4] if tick//4 < len(decisions) else '5move')
+                    decisions[tick//4] if tick//4 < len(decisions) else fallback)
                 request_index = INDEX[requested]
                 forced = controller.attack_busy
                 applied = requested if not forced and controller.allows(request_index, state['character']) else None
@@ -129,7 +131,8 @@ def main():
                                              'long6', 'long6_after',
                                              'long6_edge', 'long6_holdb',
                                              'preamble', 'forward_guard',
-                                             'forward_guard_air', 'forward_guard_edge'), default='pilot')
+                                             'forward_guard_air', 'forward_guard_edge',
+                                             'forward_guard_pending'), default='pilot')
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists() or not output.is_relative_to(ROOT/'rl/runs'):
@@ -147,6 +150,8 @@ def main():
         scene='Clear, cards disabled, fixed seed, distant neutral defender',
         cases=[], source_sha256=hashlib.sha256(
             package.files['function_command.txt']).hexdigest())
+    if args.phase.startswith('forward_guard'):
+        report['forward_buffer_version'] = FORWARD_BUFFER_VERSION
     save(output/'report.json', report)
     from probe_action_opportunities import Probe
     from sokurl_platform import sokurl
@@ -203,6 +208,14 @@ def main():
                   for gap in (14,15)]
                   if args.phase == 'forward_guard_edge' else
                  [(name, decisions, None, None, 'all') for name, decisions in (
+                     ('repeat236', ('6move', '236B', '236B', '236B', '236B')),
+                     ('replace5A', ('6move', '236B', '5A')),
+                     ('replace6A', ('6move', '236B', '6A')),
+                     ('replace9', ('6move', '236B', '9move')),
+                     ('replace28', ('6move', '236B', '2move', '8move')),
+                     ('air236', ('9move', '5move', '236B')))]
+                  if args.phase == 'forward_guard_pending' else
+                 [(name, decisions, None, None, 'all') for name, decisions in (
                      ('forward_back4_236', ('6move', '4move', '236B')),
                      ('forward_back2_down2_236', ('6move', '4move', '236B')),
                      ('two236_neutral48_back4', ('236B', *('5move',)*12, '4move', '236B')),
@@ -256,10 +269,10 @@ def main():
                             hold_button6=hold_button6,
                             preamble_motion=preamble_motion,
                             preamble_hold=preamble_hold,
-                            forward_guard=args.phase in ('forward_guard','forward_guard_air',
-                                                         'forward_guard_edge'),
+                            forward_guard=args.phase.startswith('forward_guard'),
                             forward_buffer_gap=(int(name.rsplit('gap',1)[1])
-                                                if args.phase == 'forward_guard_edge' else 13))
+                                                if args.phase == 'forward_guard_edge' else
+                                                15 if args.phase == 'forward_guard_pending' else 13))
             file = output/f'{index:02d}-{name}.json.gz'
             with gzip.open(file, 'wt', encoding='utf-8') as stream:
                 json.dump(rows, stream)
@@ -271,10 +284,10 @@ def main():
                 hold_button6=hold_button6,
                 preamble_motion=preamble_motion,
                 preamble_hold_frames=preamble_hold,
-                forward_guard=args.phase in ('forward_guard','forward_guard_air',
-                                             'forward_guard_edge'),
+                forward_guard=args.phase.startswith('forward_guard'),
                 forward_buffer_gap=(int(name.rsplit('gap',1)[1])
-                                    if args.phase == 'forward_guard_edge' else 13),
+                                    if args.phase == 'forward_guard_edge' else
+                                    15 if args.phase == 'forward_guard_pending' else 13),
                 file=file.name,
                 sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
                 characters=[dict(character=row['character'], accepted=row['accepted'],

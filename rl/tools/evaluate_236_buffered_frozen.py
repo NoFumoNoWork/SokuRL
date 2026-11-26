@@ -1,4 +1,4 @@
-"""Same-checkpoint frozen match probe for an opt-in 236B neutral input queue."""
+"""Same-checkpoint frozen match probe for opt-in 236B input recipes."""
 
 import argparse
 from collections import deque
@@ -50,8 +50,10 @@ def main():
     source_observe = Action65Controller.observe
     source_tick = Action65Controller.tick
     requested = []
+    pending_changes = []
     accepted = []
     submitted = {}
+    input_frames = {}
 
     def queued_program(self, name):
         original = source_program(self, name)
@@ -68,6 +70,7 @@ def main():
         return original
 
     def audited_select(self, index, state):
+        previous = self.pending_236
         history = submitted.setdefault(id(self), deque(maxlen=15))
         recent_forward = min((state['frame']-frame for frame, segment, direction in history
                               if segment == state['segment'] and direction == 6
@@ -82,16 +85,25 @@ def main():
         try:
             result=source_select(self, index, state)
             if action65.ACTIONS[index] == '236B' and args.dynamic_forward_guard:
-                stage=self.execution.player.queue[0]
-                requested[-1]['neutral_wait_frames']=(stage.frames if isinstance(stage,Keys)
-                    and stage.direction==5 and not stage.buttons else 0)
+                pending = self.pending_236
+                requested[-1].update(start_frame=pending.start_frame if pending else state['frame'],
+                                     repeated=pending is not None and pending is previous)
+            if previous and self.pending_236 is not previous:
+                pending_changes.append(dict(controller=id(self), frame=state['frame'],
+                    request_frame=previous.request_frame, replacement=action65.ACTIONS[index]))
             return result
         finally:
             self.compiler._risk_preamble236 = False
 
     def audited_tick(self, state):
+        pending = self.pending_236
         action = source_tick(self, state)
+        if pending and self.pending_236 is None:
+            pending_changes.append(dict(controller=id(self), frame=state['frame'],
+                request_frame=pending.request_frame, started=self.active == pending.index))
         keys = decode_action(action).inputs
+        input_frames.setdefault(id(self), deque(maxlen=24)).append(
+            (state['frame'], state['segment'], state['facing'], keys))
         direction = 6 if keys[0] * state['facing'] == 1 else 0
         submitted.setdefault(id(self), deque(maxlen=15)).append(
             (state['frame'], state['segment'], direction))
@@ -100,12 +112,22 @@ def main():
     def audited_observe(self, events, seat, state):
         events = tuple(events)
         for event in events:
-            if (event.get('kind') == 'ACTION_TRANSITION' and event.get('attacker_seat') in (0, 1)
+            if (event.get('kind') == 'ACTION_TRANSITION' and event.get('attacker_seat') == seat
                     and event.get('accepted') and event.get('command_combination_before') is not None
                     and event.get('action_after') in (520, 560)):
-                accepted.append(dict(controller=id(self), frame=event['frame'],
-                                     action=event['action_after'],
-                                     command=event['command_combination_before']))
+                row = dict(controller=id(self), frame=event['frame'],
+                           action=event['action_after'], command=event['command_combination_before'])
+                if row['action'] == 520 and row['command'] & 512:
+                    history = [item for item in input_frames.get(id(self), ())
+                               if item[1] == state['segment'] and item[0] <= row['frame']]
+                    press = next((item[0] for prev, item in reversed(list(zip(history, history[1:])))
+                                  if item[0] == prev[0] + 1 and row['frame'] - item[0] <= 6
+                                  and not prev[3][3] and item[3][3]), None)
+                    end = row['frame'] if press is None else press
+                    row.update(b_press_frame=press,
+                               submitted_before=[dict(frame=f, facing=d, keys=k)
+                                                 for f, _, d, k in history if end - 15 <= f < end])
+                accepted.append(row)
         return source_observe(self, events, seat, state)
 
     argv = ['train_target_card_bo3', str(args.named_model), str(args.bridge), str(output),
@@ -138,6 +160,7 @@ def main():
                          source_checkpoint_sha256=digest(args.checkpoint),
                          bridge_sha256=bridge_sha, tool_sha256=digest(__file__),
                          games=len(report.get('games', [])), requests_236b=requested,
+                         pending_changes=pending_changes,
                          native_236_560=sum(event['action'] == 560 and event['command'] & 2 != 0
                                             for event in accepted),
                          native_623_520=sum(event['action'] == 520 and event['command'] & 512 != 0

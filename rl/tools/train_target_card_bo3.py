@@ -33,6 +33,7 @@ from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
 from soku_rl.rl.cross_teaching import OriginalGodPolicy
 from soku_rl.rl.danger_contract import FIGHTER_WIDTH
 from soku_rl.rl.factual_history_ppo import FactualHistoryView
+from soku_rl.rl.factual65_policy import FORWARD_BUFFER_GAP, FORWARD_BUFFER_VERSION
 from soku_rl.rl.factual_no_attention import NoAttentionPPO
 from soku_rl.rl.fast_rollout import fast_runtime
 from soku_rl.rl.frame_decisions import NativeDurationCallback
@@ -631,8 +632,8 @@ def run(args):
     hashes = dict(base=sha256(args.named_model / "base.zip"), head=sha256(args.named_model / "card-head.pt"),
                   bridge=sha256(args.bridge), env=sha256(DEFAULT_ENV), seed=args.seed, cast_cost=CAST_COST)
     if getattr(args, 'forward_buffer_guard', False):
-        hashes['forward_buffer_guard'] = dict(version='grounded_236_forward_wait_v1',
-            min_gap_frames=15,
+        hashes['forward_buffer_guard'] = dict(version=FORWARD_BUFFER_VERSION,
+            min_gap_frames=FORWARD_BUFFER_GAP,
             source_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/factual65_policy.py'))
     if hashes["base"] != named["base_sha256"] or hashes["head"] != named["head_sha256"] or hashes["bridge"] != args.bridge_sha:
         raise ValueError("Named aBC or Bridge differs from the verified inputs")
@@ -956,7 +957,7 @@ def main():
     parser.add_argument('--guard-audit', action='store_true',
                         help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--forward-buffer-guard', action='store_true',
-                        help='Grounded 236 waits only until prior 3/6/9 is at least 15F before its button')
+                        help='Hold down-back for a pending grounded 236 until its input is safe, allowing other actions to replace it')
     parser.add_argument('--matches', type=int, default=200)
     parser.add_argument('--oge-artifact', type=Path)
     parser.add_argument('--gradient-audit', action='store_true')

@@ -8,6 +8,7 @@ data, not stochastic model dropout. Store the masked observations in rollouts.
 No automatic63-weight/Adam migration, auxiliary-loss integration, or training.
 """
 from collections import deque
+from dataclasses import dataclass
 import numpy as np
 import torch
 from torch import nn
@@ -17,8 +18,7 @@ from sb3_contrib.common.recurrent.policies import RecurrentActorCriticPolicy
 from sb3_contrib.common.recurrent.type_aliases import RNNStates
 
 from soku_rl.policy import action65
-from soku_rl.env.encoding import decode_action
-from sokurl_platform.command_input import Keys
+from soku_rl.env.encoding import decode_action, encode_action
 from soku_rl.env.v3c import CommandExecution
 from soku_rl.policy.god.command_intents import SourceCommandCompiler
 from soku_rl.rl.action63 import Action63Controller, Action63View
@@ -212,8 +212,23 @@ class CardFactualPPO(RecurrentPPO):
             (self.n_steps,1,self.n_envs,256),self.device,gamma=self.gamma,gae_lambda=self.gae_lambda,n_envs=self.n_envs)
 
 
+FORWARD_BUFFER_VERSION = 'grounded_236_pending_v2'
+FORWARD_BUFFER_GAP = 15
+
+
+@dataclass(frozen=True)
+class Pending236:
+    index: int
+    character: int
+    request_frame: int
+    start_frame: int
+    button_frame: int
+    segment: int
+    facing: int
+
+
 class Action65Controller(Action63Controller):
-    def __init__(self,source,*,forward_buffer_guard=False,forward_buffer_gap=15,**kwargs):
+    def __init__(self,source,*,forward_buffer_guard=False,forward_buffer_gap=FORWARD_BUFFER_GAP,**kwargs):
         if forward_buffer_gap not in (13,14,15):
             raise ValueError('bounded 13/14/15F prior-forward-to-button probe gap required')
         self.forward_buffer_guard=forward_buffer_guard
@@ -224,27 +239,43 @@ class Action65Controller(Action63Controller):
     def reset(self):
         super().reset()
         self.submitted_directions=deque(maxlen=16)
+        self.pending_236 = None
 
-    def _program(self,name,state):
-        program=self.compiler.program(name)
-        if not self.forward_buffer_guard or not name.startswith('236') or state['airborne']:
-            return program
-        last_forward=max((frame for frame,segment,horizontal in self.submitted_directions
-                          if segment==state['segment'] and horizontal==state['facing']
-                          and frame<state['frame']),default=None)
-        if last_forward is None:
-            return program
-        before_button=0
-        for stage in program:
-            if isinstance(stage,Keys) and any(b in stage.buttons for b in 'ABC'):
-                break
-            if isinstance(stage,Keys):
-                before_button+=stage.frames
-        wait=max(0,self.forward_buffer_gap-(state['frame']+before_button-last_forward))
-        return (Keys(5,'',wait,1),*program) if wait else program
+    def _valid_pending(self, state):
+        pending = self.pending_236
+        if pending and (pending.facing != state['facing'] or pending.segment != state['segment']):
+            self.pending_236 = None
+        return self.pending_236
 
-    def tick(self,state):
-        action=super().tick(state)
+    def _schedule_236(self, index, state):
+        pending = self._valid_pending(state)
+        if pending and pending.index == index:
+            return True
+        frame, segment, facing = state['frame'], state['segment'], state['facing']
+        last_forward = next((f for f, s, x in reversed(self.submitted_directions)
+                             if s == segment and x == facing and f < frame), None)
+        # The base 236 program submits 2 and 3 on the two frames before B/C.
+        if last_forward is None or last_forward + self.forward_buffer_gap <= frame + 2:
+            return False
+        button_frame = last_forward + self.forward_buffer_gap
+        if self.execution is not None:
+            self.attempts[-1]['closed_by'] = 'MOVEMENT_INTERRUPTED'
+            self.execution = None
+            self.active = None
+        self.pending_236 = Pending236(index, state['character'], frame, button_frame - 2,
+                                     button_frame, segment, facing)
+        return True
+
+    def tick(self, state):
+        pending = self._valid_pending(state)
+        if pending and (state['frame'] >= pending.start_frame or state['airborne']):
+            self.pending_236 = None
+            super().select(pending.index, dict(state, character=pending.character))
+            self.attempts[-1]['request_frame'] = pending.request_frame
+            pending = None
+        # Until the motion starts, a waiting request holds down-back.
+        action = (encode_action((-state['facing'], 1, 0, 0, 0, 0, 0, 0))
+                  if pending else super().tick(state))
         if self.forward_buffer_guard:
             horizontal=decode_action(action).inputs[0]
             if horizontal:
@@ -260,6 +291,11 @@ class Action65Controller(Action63Controller):
                 and (not self.attack_busy or index==action65.INDEX['5move']))
 
     def select(self,index,state):
+        if self.forward_buffer_guard and not self.attack_busy and self.allows(index, state['character']):
+            if (action65.ACTIONS[index].startswith('236') and not state['airborne']
+                    and self._schedule_236(index, state)):
+                return
+            self.pending_236 = None
         if index<63:
             return super().select(index,state)
         if not self.allows(index,state['character']):
@@ -277,7 +313,7 @@ class Action65Controller(Action63Controller):
 
 class Action65View(Action63View):
     """Existing RL executor with65 vocabulary; wrap in FactualHistoryView next."""
-    def __init__(self,*args,forward_buffer_guard=False,forward_buffer_gap=15,**kwargs):
+    def __init__(self,*args,forward_buffer_guard=False,forward_buffer_gap=FORWARD_BUFFER_GAP,**kwargs):
         if any(kwargs.get(k) for k in ('supervisor','audit_feedback','attack_entry_reward')):
             raise ValueError('Legacy63 supervision/feedback/reward adapters need explicit65 integration')
         super().__init__(*args,**kwargs)
@@ -292,6 +328,6 @@ class Action65View(Action63View):
     def observation_contract(self):
         contract=dict(super().observation_contract(),actions=action65.contract())
         if self.forward_buffer_guard:
-            contract['forward_buffer_guard']=dict(version='grounded_236_forward_wait_v1',
+            contract['forward_buffer_guard']=dict(version=FORWARD_BUFFER_VERSION,
                                                   min_gap_frames=self.forward_buffer_gap)
         return contract
