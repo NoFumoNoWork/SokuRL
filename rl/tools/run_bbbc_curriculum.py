@@ -11,10 +11,29 @@ import time
 from soku_rl.rl.event_dataset import sha256
 from soku_rl.rl.source_stream import atomic_json
 from soku_rl.rl.target_card_ppo import SHARED_TARGET_CARD_ARCHITECTURE
+from runtime_storage import ARCHIVES
 
 
 def read(path):
     return json.loads(path.read_bytes())
+
+
+def wait_for_cleanup(game, timeout=90):
+    path = game / 'private-archive-cleanup.json'
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            receipt = read(path)
+            break
+        except (FileNotFoundError, json.JSONDecodeError) as error:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'Private archive cleanup receipt unavailable at {path}') from error
+            time.sleep(0.5)
+    if (receipt['status'] != 'REMOVED_PRIVATE_ARCHIVES'
+            or receipt.get('source_game_modified') is not False
+            or sorted(Path(name).as_posix() for name in receipt['removed']) != sorted(ARCHIVES)
+            or any((game / name).exists() for name in ARCHIVES)):
+        raise RuntimeError(f'Private archives were not reclaimed at {game}')
 
 
 def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=False):
@@ -49,14 +68,7 @@ def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=Fals
             (not frozen and checkpoint['updates'] <= source_updates)):
         raise RuntimeError('Incorrect PPO update count')
 
-    cleanup = output / 'game/private-archive-cleanup.json'
-    for _ in range(40):
-        if cleanup.is_file():
-            break
-        time.sleep(0.5)
-    receipt_cleanup = read(cleanup)
-    if receipt_cleanup['status'] != 'REMOVED_PRIVATE_ARCHIVES' or len(receipt_cleanup['removed']) != 6:
-        raise RuntimeError('Private archives were not reclaimed')
+    wait_for_cleanup(output / 'game')
     wins = Counter(row['role'] for row in games if row['outcome'] == f"p{row['learner_seat'] + 1}_win")
     details = dict(report=str(path), checkpoint=str(receipt), updates=checkpoint['updates'],
                    matches=dict(roles), wins={role: wins[role] for role in roles},
@@ -79,11 +91,19 @@ def main():
     parser.add_argument('mixed', type=Path)
     parser.add_argument('ledger', type=Path)
     parser.add_argument('--bridge-sha', required=True)
+    parser.add_argument('--resume-after-god', action='store_true',
+                        help='Reverify the completed 150-match stage and start a fresh frozen check.')
     args = parser.parse_args()
 
+    god = args.god.resolve()
+    frozen = args.frozen.resolve()
+    mixed = args.mixed.resolve()
+    if args.resume_after_god and (frozen.exists() or mixed.exists()):
+        parser.error('--resume-after-god requires fresh frozen and mixed output directories')
     args.ledger.parent.mkdir(parents=True, exist_ok=True)
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-    ledger = dict(status='RUNNING', phase='god150', completed={}, source=source,
+    completed = read(args.ledger)['completed'] if args.resume_after_god and args.ledger.exists() else {}
+    ledger = dict(status='RUNNING', phase='god150', completed=completed, source=source,
                   wake_root=str(args.ledger.parent.resolve()))
     atomic_json(args.ledger, ledger)
     runner = Path(__file__).resolve().parents[1] / 'run.py'
@@ -104,14 +124,12 @@ def main():
             else:
                 result.check_returncode()
 
-    god = args.god.resolve()
-    frozen = args.frozen.resolve()
-    mixed = args.mixed.resolve()
     try:
-        _, pilot = accept(god, 6, {'MarisaGod': 6}, status='STOPPED')
-        ledger['completed']['startup'] = pilot
-        atomic_json(args.ledger, ledger)
-        train(god, ['--seed', '2026112651', '--single-role', 'MarisaGod', '--matches', '150'], resume=True)
+        if not args.resume_after_god:
+            _, pilot = accept(god, 6, {'MarisaGod': 6}, status='STOPPED')
+            ledger['completed']['startup'] = pilot
+            atomic_json(args.ledger, ledger)
+            train(god, ['--seed', '2026112651', '--single-role', 'MarisaGod', '--matches', '150'], resume=True)
         parent, ledger['completed']['god150'] = accept(god, 150, {'MarisaGod': 150})
 
         ledger['phase'] = 'god_frozen24'
