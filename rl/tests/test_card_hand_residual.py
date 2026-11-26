@@ -5,7 +5,8 @@ from gymnasium import spaces
 from soku_rl.rl.action_state_history_bc import OFFSETS
 from soku_rl.rl.card_hand_residual import (
     HAND_START, CardHandResidual, FrozenAction63WithCards, FrozenAction63WithTargetCards, RecurrentCardResidual,
-    RecurrentTargetCardResidual, confirmed_card_history,
+    FrozenAction63WithSharedTargetCards, RecurrentTargetCardResidual, SharedTargetCardResidual,
+    confirmed_card_history,
 )
 from soku_rl.rl.danger_contract import ACTION63_CONTROL_INDEX
 from soku_rl.rl.factual_history_ppo import CurrentFeatures1547, FactualHistoryPolicy, policy_kwargs
@@ -81,3 +82,32 @@ def test_target_card_head_warm_starts_and_distinguishes_visible_slots():
     plain, _ = base.get_distribution(x[:1], recurrent, torch.ones(1))
     ordinary = packed[:63].sum(1)
     torch.testing.assert_close(ordinary / ordinary.sum(), plain.distribution.probs[0])
+
+
+def test_shared_card_update_preserves_actor_state_and_conditional_actions():
+    torch.set_num_threads(1)
+    kwargs = dict(policy_kwargs(), features_extractor_class=CurrentFeatures1547)
+    source = FactualHistoryPolicy(spaces.Box(-np.inf, np.inf, (1547,), np.float32),
+                                 spaces.Discrete(63), lambda _: 0.001, **kwargs)
+    head = SharedTargetCardResidual()
+    model = FrozenAction63WithSharedTargetCards(source, head)
+    optimizer = torch.optim.Adam(head.parameters(), lr=0.01)
+    obs = torch.zeros(2, 1547)
+    obs[:, -len(OFFSETS)] = 1
+    obs[:, HAND_START:HAND_START+10] = torch.tensor([100, 1, 202, 2, -1, 0, -1, 0, -1, 0])
+    used = torch.from_numpy(confirmed_card_history([], seat=0, frames=[0, 4]))
+    start = tuple(torch.zeros(source.lstm_hidden_state_shape) for _ in range(2))
+    resets = torch.tensor([1., 0.])
+    with torch.no_grad():
+        ordinary, original_state = source.get_distribution(obs, start, resets)
+    before, _ = model.get_distribution(obs, start, resets, used)
+    cast_selected = 63 * 6
+    (-before.distribution.logits[0, cast_selected]).backward()
+    optimizer.step()
+    after, resulting_state = model.get_distribution(obs, start, resets, used)
+    assert after.distribution.probs[0, cast_selected] > before.distribution.probs[0, cast_selected]
+    assert all(parameter.grad is None for parameter in source.parameters())
+    for expected, actual in zip(original_state, resulting_state, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    probs = after.distribution.probs.reshape(2, 68, 6)[:, :63].sum(dim=-1)
+    torch.testing.assert_close(probs / probs.sum(dim=1, keepdim=True), ordinary.distribution.probs)

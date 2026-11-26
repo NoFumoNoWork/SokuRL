@@ -1,4 +1,4 @@
-"""Twenty frozen target-card BO3s against original God Marisa."""
+"""Frozen target-card BO3s against original God Marisa."""
 
 import argparse
 from collections import Counter
@@ -22,16 +22,20 @@ from soku_rl.env.hisouten_env import EpisodeConfig
 from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
 from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, native_batch, retire_lanes
 from soku_rl.rl.card_hand_residual import (HAND_START, FrozenAction63WithTargetCards,
-                                           RecurrentTargetCardResidual, confirmed_card_history)
+                                           FrozenAction63WithSharedTargetCards,
+                                           RecurrentTargetCardResidual, SharedTargetCardResidual,
+                                           confirmed_card_history)
 from soku_rl.rl.card_use_accounting import CardUseAccounting
 from soku_rl.rl.cross_teaching import OriginalGodPolicy
 from soku_rl.rl.danger_contract import FIGHTER_WIDTH
 from soku_rl.rl.event_dataset import sha256
-from soku_rl.rl.factual_history_ppo import FactualHistoryView
+from soku_rl.rl.factual_history_ppo import FactualHistoryPPO, FactualHistoryView
+from soku_rl.rl.factual65_policy import FORWARD_BUFFER_VERSION
 from soku_rl.rl.factual_no_attention import NoAttentionPPO
 from soku_rl.rl.fast_rollout import fast_runtime
 from soku_rl.rl.source_stream import atomic_json
 from soku_rl.rl.target_card_view import PREPARE_CHOICES, REJECTIONS, TargetCardView
+from train_target_card_bc import SHARED_ARCHITECTURE
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,14 +47,18 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def publish_name(games, base, head, output):
+def publish_name(games, base, head, output, *, bbbc=False, bc_report=None):
     total = sum(row["reward_parts"]["damage_dealt"] for row in games)
     average = total / len(games)
     rounded = ((total + 50 * len(games)) // (100 * len(games))) * 100
-    name = f"aBC{rounded:d}"
+    name = 'bBBC' if bbbc else f"aBC{rounded:d}"
     folder = Path("P:/SokuRL/models") / name
-    manifest = dict(name=name, architecture="target_card_aBC", base_sha256=sha256(base), head_sha256=sha256(head),
+    manifest = dict(name=name, architecture=SHARED_ARCHITECTURE if bbbc else 'target_card_aBC',
+                    base_sha256=sha256(base), head_sha256=sha256(head),
                     average_damage=average, matches=len(games), evaluation=str((output / "report.json").resolve()))
+    if bbbc:
+        manifest.update(input_executor=FORWARD_BUFFER_VERSION, actor_lstms=1, critic_lstms=1,
+                        training_report=str(bc_report.resolve()), training_report_sha256=sha256(bc_report))
     if not folder.exists():
         staging = folder.with_name(f".{name}-{os.getpid()}.pending")
         staging.mkdir()
@@ -72,7 +80,12 @@ def run(args):
     if any((p.info["name"] or "").lower() == "th123.exe" for p in psutil.process_iter(["name"])):
         raise RuntimeError("Existing native game resources are occupied")
     trained = read(args.aBC_report)
-    base = next(Path(p) for p in trained["inputs"] if p.endswith("initial.zip"))
+    bbbc = trained.get('architecture') == SHARED_ARCHITECTURE
+    lanes = LANES + (("MarisaGod", 0), ("MarisaGod", 1)) if bbbc else LANES
+    quota = 1 if bbbc else QUOTA
+    if bbbc and (trained.get('input_executor') != FORWARD_BUFFER_VERSION or trained.get('pilot')):
+        raise ValueError('Require final bBBC with the pending 236 executor')
+    base = Path(trained['base']) if bbbc else next(Path(p) for p in trained['inputs'] if p.endswith('initial.zip'))
     head_path = Path(trained["selected"]["checkpoint"]["path"])
     if (trained["status"] != "COMPLETE" or sha256(base) != trained["inputs"][str(base)]
             or sha256(head_path) != trained["selected"]["checkpoint"]["sha256"]
@@ -81,7 +94,11 @@ def run(args):
     inputs = dict(bc=sha256(args.aBC_report), base=sha256(base), head=sha256(head_path),
                   bridge=args.bridge_sha, env=sha256(DEFAULT_ENV), seed=args.seed)
     path = out / "report.json"
-    report = dict(status="PREPARING", inputs=inputs, quota=QUOTA, games=[], optimizer_updates=0)
+    if bbbc:
+        inputs.update(input_executor=FORWARD_BUFFER_VERSION, lanes=len(lanes), round_limit=7200,
+                      executor_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/factual65_policy.py'),
+                      evaluator_sha256=sha256(Path(__file__)))
+    report = dict(status="PREPARING", inputs=inputs, quota=quota, games=[], optimizer_updates=0)
     if args.resume:
         previous = read(path)
         if previous["inputs"] != inputs or previous["status"] != "FAILED" or not previous["native_closed"]:
@@ -92,9 +109,9 @@ def run(args):
         out.mkdir()
     counts = Counter(row["lane_id"] for row in report["games"])
     for slot, n in counts.items():
-        assert slot in range(4) and n <= QUOTA
+        assert slot in range(len(lanes)) and n <= quota
         assert sorted(g["context"]["match_ordinal"] for g in report["games"] if g["lane_id"] == slot) == list(range(n))
-    slots = [slot for slot in range(4) if counts[slot] < QUOTA]
+    slots = [slot for slot in range(len(lanes)) if counts[slot] < quota]
     atomic_json(path, report)
     game = out / "game"
     os.environ.update(SOKURL_GAME_DIR=str(game), SOKURL_TRAINING_BO3="1", SOKURL_FRESH_RESET="1",
@@ -116,17 +133,17 @@ def run(args):
             else:
                 private_game(ROOT / "rl/runs/post-reboot-startup-20261101/game", game, bridge=args.bridge)
             configure_game(str(game))
-            model = NoAttentionPPO.load(base, device="cpu").policy
-            head = RecurrentTargetCardResidual(model).eval()
+            model = (FactualHistoryPPO if bbbc else NoAttentionPPO).load(base, device='cpu').policy
+            head = (SharedTargetCardResidual() if bbbc else RecurrentTargetCardResidual(model)).eval()
             head.load_state_dict(torch.load(head_path, map_location="cpu", weights_only=True)["head"])
-            policy = FrozenAction63WithTargetCards(model, head)
+            policy = (FrozenAction63WithSharedTargetCards if bbbc else FrozenAction63WithTargetCards)(model, head)
             books, pressed = {}, {}
             audits = {slot: Counter() for slot in slots}
             match_rng = {}
 
             def account(slot, native, timestep, step):
                 frame = int(native.frameId)
-                seat = LANES[slot][1]
+                seat = lanes[slot][1]
                 if frame == 0:
                     books[slot] = CardUseAccounting(seat, int(native.segmentId))
                     pressed[slot] = (False, False)
@@ -138,22 +155,36 @@ def run(args):
                         audits[slot][f"native_{name}_edges"] += int(not before and after)
                     pressed[slot] = now
                 details = timestep.diagnostics
+                events = details.get('native_combat_events')
                 books[slot].observe(frame, details["shared_native_context"][0].players,
-                                    details.get("native_combat_events"), complete="native_combat_events" in details)
+                                    events, complete='native_combat_events' in details)
+                if bbbc:
+                    for event in events or ():
+                        if (event['kind'] != 'ACTION_TRANSITION' or event.get('attacker_seat') != seat
+                                or not event.get('accepted') or event.get('lineage') != 'DIRECT'):
+                            continue
+                        command = event.get('command_combination_before') or 0
+                        if event['action_after'] == 560 and command & 2:
+                            audits[slot]['native_236B'] += 1
+                        if event['action_after'] == 520 and command & 512:
+                            audits[slot]['native_623B'] += 1
                 if step.terminated:
                     world.card_counts[slot] = books[slot].summary()
 
-            batch = native_batch(None, lanes=LANES, allow_terminal_double_ko=True, frame_hook=account)
+            batch = native_batch(7200 if bbbc else None, lanes=lanes,
+                                 allow_terminal_double_ko=True, frame_hook=account)
             batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = True, False, None
             batch.configure_observation(episode.backend_observation())
             world = BO3World(batch, episode, interface, {"MarisaGod": OriginalGodPolicy(scripts, "01_marisa_main.ai")},
-                             args.seed, QUOTA, lanes=LANES)
+                             args.seed, quota, lanes=lanes, paired_seeds=bbbc)
             world.games = report["games"]
-            world.counts = [counts[slot] for slot in range(4)]
+            world.counts = [counts[slot] for slot in range(len(lanes))]
             raw = BO3Vec(world, slots=slots)
-            commands = TargetCardView(raw, interface, scripts, cast_penalties=dict.fromkeys(REJECTIONS, 0.))
+            commands = TargetCardView(raw, interface, scripts, cast_penalties=dict.fromkeys(REJECTIONS, 0.),
+                                      forward_buffer_guard=bbbc)
             view = FactualHistoryView(commands)
-            states = {slot: (tuple(torch.zeros(model.lstm_hidden_state_shape) for _ in range(2)), None) for slot in slots}
+            initial_state = tuple(torch.zeros(model.lstm_hidden_state_shape) for _ in range(2))
+            states = {slot: initial_state if bbbc else (initial_state, None) for slot in slots}
             report.update(status="RUNNING", resets=world.resets)
             with fast_runtime(), torch.inference_mode():
                 obs = view.reset()
@@ -165,9 +196,9 @@ def run(args):
                     for i, slot in enumerate(active):
                         frame = int(obs[i, 8 + 2 * FIGHTER_WIDTH])
                         book = books[slot]
-                        if book.frame != frame or not book.available[LANES[slot][1]]:
+                        if book.frame != frame or not book.available[lanes[slot][1]]:
                             raise RuntimeError(f"Card history incomplete at slot {slot}/{frame}")
-                        history = confirmed_card_history(book.records, seat=LANES[slot][1], frames=[frame])
+                        history = confirmed_card_history(book.records, seat=lanes[slot][1], frames=[frame])
                         dist, states[slot] = policy.get_distribution(torch.from_numpy(obs[i:i+1]), states[slot],
                                                                     torch.tensor([float(starts[i])]), torch.from_numpy(history))
                         probs = dist.distribution.probs[0].numpy().astype(np.float64)
@@ -202,13 +233,14 @@ def run(args):
                         obs, starts = result
             batch.close()
         dll = game / "modules/SokuRLBridge/SokuRLBridge.dll"
-        if (Counter(row["lane_id"] for row in report["games"]) != Counter(dict.fromkeys(range(4), QUOTA))
+        if (Counter(row["lane_id"] for row in report["games"]) != Counter(dict.fromkeys(range(len(lanes)), quota))
                 or any(row["source_truncated"] or row["student_card_uses"] is None for row in report["games"])
                 or not dll.exists() or sha256(dll) != inputs["bridge"]
                 or sha256(base) != inputs["base"] or sha256(head_path) != inputs["head"]
                 or (batch is not None and batch.processes)):
             raise RuntimeError("Full-match, card evidence, cleanup or input verification failed")
-        report["named_model"] = publish_name(report["games"], base, head_path, out)
+        report["named_model"] = publish_name(report["games"], base, head_path, out,
+                                             bbbc=bbbc, bc_report=args.aBC_report)
         report["status"] = "COMPLETE"
     except BaseException as exc:
         report.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")

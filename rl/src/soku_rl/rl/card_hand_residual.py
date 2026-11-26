@@ -61,16 +61,19 @@ class CardHandResidual(nn.Module):
         nn.init.constant_(self.output[-1].bias, math.log(.01 / .98))
 
     def hand_features(self, observations, used):
-        if used.shape != (len(observations), HISTORY_WIDTH):
-            raise ValueError('One confirmed-card history row per observation required')
         hand = observations[:, HAND_START:HAND_START + 2 * HAND_SLOTS]
+        return self.hand_facts(hand, used)
+
+    def hand_facts(self, hand, used):
+        if used.shape != (len(hand), HISTORY_WIDTH):
+            raise ValueError('One confirmed-card history row per observation required')
         card_ids = hand[:, ::2].long()
         costs = hand[:, 1::2]
         hand_count = (card_ids >= 0).sum(dim=1, keepdim=True)
         selected_cost = costs[:, :1]
         affordable = (selected_cost > 0) & (selected_cost <= hand_count) & (card_ids[:, :1] >= 0)
         return torch.cat((self.card_embedding(card_ids + 1).flatten(1), costs / HAND_SLOTS,
-                          hand_count / HAND_SLOTS, affordable.to(observations.dtype),
+                          hand_count / HAND_SLOTS, affordable.to(hand.dtype),
                           self.card_embedding(used[:, 0].long() + 1),
                           used[:, 1:2].clamp_min(0).log1p() / 10,
                           self.used_counts(used[:, 2:].log1p())), dim=1)
@@ -104,11 +107,8 @@ class RecurrentCardResidual(CardHandResidual):
         return self.output(facts), state
 
 
-class RecurrentTargetCardResidual(RecurrentCardResidual):
-    """Predict prepare and cast slots separately over the same visible hand."""
-
-    def __init__(self, base):
-        super().__init__(base)
+class TargetCardSlots:
+    def initialize_slots(self):
         self.slot = nn.Linear(self.output[0].in_features, 2 * HAND_SLOTS)
         nn.init.zeros_(self.slot.weight)
         nn.init.zeros_(self.slot.bias)
@@ -122,15 +122,47 @@ class RecurrentTargetCardResidual(RecurrentCardResidual):
             raise ValueError("Expected a compatible original aBC checkpoint")
 
     def slot_logits(self, observations, facts):
-        eligible = observations[:, HAND_START:HAND_START + 2 * HAND_SLOTS:2] >= 0
+        return self.hand_slot_logits(observations[:, HAND_START:HAND_START + 2 * HAND_SLOTS], facts)
+
+    def hand_slot_logits(self, hand, facts):
+        eligible = hand[:, ::2] >= 0
         slots = self.slot(facts).view(-1, 2, HAND_SLOTS)
         slots = slots.masked_fill(~eligible[:, None, :], torch.finfo(slots.dtype).min)
         logits = self.output(facts)[:, :, None] + slots.log_softmax(dim=2)
         return logits.masked_fill(~eligible[:, None, :], -torch.inf)
 
+
+class RecurrentTargetCardResidual(RecurrentCardResidual, TargetCardSlots):
+    """Predict prepare and cast slots separately over the same visible hand."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self.initialize_slots()
+
     def forward(self, observations, used, state=None):
         facts, state = self.recurrent_facts(observations, used, state)
         return self.slot_logits(observations, facts), state
+
+
+class SharedTargetCardResidual(CardHandResidual, TargetCardSlots):
+    """Read the ordinary Actor output and card facts without a second LSTM."""
+
+    def __init__(self):
+        super().__init__()
+        self.initialize_slots()
+
+    def forward(self, observations, actor, used):
+        return self.from_hand(observations[:, HAND_START:HAND_START + 2 * HAND_SLOTS], actor, used)
+
+    def from_hand(self, hand, actor, used):
+        facts = torch.cat((actor, self.hand_facts(hand, used)), dim=1)
+        return self.hand_slot_logits(hand, facts)
+
+
+def shared_actor_features(base, observations, state, starts):
+    features = base.extract_features(observations)
+    latent, next_state = base._process_sequence(features, state, starts, base.lstm_actor)
+    return base.mlp_extractor.forward_actor(latent) + base.history_encoder(observations[:, 1481:]), next_state
 
 
 class FrozenAction63WithCards:
@@ -153,9 +185,7 @@ class FrozenAction63WithCards:
         base_obs[:, ACTION63_CONTROL_INDEX] = active.masked_fill(active > 63, 0) / 63
         mask = CardFactualPolicy.action_masks(observations)
         with torch.no_grad():
-            features = self.base.extract_features(base_obs)
-            latent, next_state = self.base._process_sequence(features, state, starts, self.base.lstm_actor)
-            actor = self.base.mlp_extractor.forward_actor(latent) + self.base.history_encoder(base_obs[:, 1481:])
+            actor, next_state = shared_actor_features(self.base, base_obs, state, starts)
             ordinary = self.base._distribution(base_obs, actor).distribution.logits
             ordinary = ordinary.masked_fill(~mask[:, :63], -torch.inf).log_softmax(dim=1)
         return base_obs, ordinary, actor, mask[:, 63:], next_state
@@ -187,6 +217,15 @@ class FrozenAction63WithTargetCards(FrozenAction63WithCards):
             raise ValueError("Use separate policy state for each live seat")
         cards, next_card = self.residual(base_obs, used, None if starts.item() else card_state)
         return target_card_distribution(ordinary, cards, mask[:, 1:]), (next_base, next_card)
+
+
+class FrozenAction63WithSharedTargetCards(FrozenAction63WithCards):
+    """Use the same Actor state for both ordinary and target-card decisions."""
+
+    def get_distribution(self, observations, state, starts, used):
+        base_obs, ordinary, actor, mask, next_state = self.ordinary_distribution(observations, state, starts)
+        cards = self.residual(base_obs, actor, used)
+        return target_card_distribution(ordinary, cards, mask[:, 1:]), next_state
 
 
 def target_card_distribution(ordinary, cards, use_mask):
