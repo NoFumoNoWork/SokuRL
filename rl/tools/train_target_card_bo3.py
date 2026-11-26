@@ -26,7 +26,7 @@ from train_grounded_ppo import measure_update, restore_rng, rng_state
 from train_no_attention_bo3 import Audit as Action63Audit
 from soku_rl.env.hisouten_env import EpisodeConfig
 from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
-from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, native_batch, retire_lanes
+from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, RoleMatchGoal, native_batch, retire_lanes
 from soku_rl.rl.card_hand_residual import HAND_START, confirmed_card_history
 from soku_rl.rl.card_use_accounting import CardUseAccounting
 from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
@@ -180,7 +180,8 @@ def full_mix_plan(arm, matches=None):
     raise ValueError('Known full-match comparison arm required')
 
 
-def validate_curriculum(games, phases, lane_count=4, lane_plans=None, lane_quotas=None):
+def validate_curriculum(games, phases, lane_count=4, lane_plans=None, lane_quotas=None,
+                        passive_match_goal=None):
     counts = Counter()
     for row in games:
         phase, lane = row["phase"], row["lane_id"]
@@ -190,8 +191,10 @@ def validate_curriculum(games, phases, lane_count=4, lane_plans=None, lane_quota
         counts[phase, lane] += 1
         expected_role = lane_plans[phase][lane][0] if lane_plans is not None else role
         quota = lane_quotas[phase][lane] if lane_quotas is not None else budget // lane_count
-        if row["role"] != expected_role or counts[phase, lane] > quota:
+        if row["role"] != expected_role or (passive_match_goal is None and counts[phase, lane] > quota):
             raise ValueError("Checkpoint games do not match the selected curriculum")
+    if passive_match_goal is not None and sum(row["role"] == "MarisaPassive" for row in games) > passive_match_goal:
+        raise ValueError("Checkpoint exceeds the passive match goal")
 
 
 def world_seed_overrides(saved, requested, phases, games, lane_count=4):
@@ -358,12 +361,18 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
              else tuple((role, seat) for seat in (0, 1) * (lane_count // 2)))
     counts = Counter(row["lane_id"] for row in report["games"] if row["phase"] == phase)
     explicit_quotas = report.get('phase_lane_quotas')
-    quotas = (list(explicit_quotas[phase]) if explicit_quotas is not None
-              else phase_quotas(counts, args.stop_at, budget, lane_count))
-    if any(counts[slot] > quotas[slot] for slot in range(lane_count)):
-        raise ValueError('Completed lane count exceeds its full-match comparison quota')
-    slots = [lane for lane in range(lane_count) if counts[lane] < quotas[lane]]
-    slots = slots[:stop_control.admit(len(report["games"]), 0, len(slots))]
+    passive_goal = report.get('passive_match_goal')
+    role_goal = RoleMatchGoal(lanes, 'MarisaPassive', passive_goal) if passive_goal is not None else None
+    if role_goal is not None:
+        quotas = None
+        slots = role_goal.admit(counts, (), range(lane_count))
+    else:
+        quotas = (list(explicit_quotas[phase]) if explicit_quotas is not None
+                  else phase_quotas(counts, args.stop_at, budget, lane_count))
+        if any(counts[slot] > quotas[slot] for slot in range(lane_count)):
+            raise ValueError('Completed lane count exceeds its full-match comparison quota')
+        slots = [lane for lane in range(lane_count) if counts[lane] < quotas[lane]]
+        slots = slots[:stop_control.admit(len(report["games"]), 0, len(slots))]
     if not slots:
         return model, stop_control.target is not None and len(report["games"]) >= stop_control.target
     books, terminals = {}, {}
@@ -458,7 +467,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         world.corner_opening_distance = getattr(args, 'corner_opening_distance', 0)
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(lane_count)]
-        raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)
+        raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit if role_goal is None else None,
+                     role_goal=role_goal)
         commands = TargetCardView(raw, interface, scripts,
                                   cast_penalties=dict.fromkeys(REJECTIONS, CAST_COST),
                                   forward_buffer_guard=getattr(args, 'forward_buffer_guard', False))
@@ -591,7 +601,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                          transitions=model.num_timesteps, updates=model._n_updates,
                                          frame_profile=dict(profile), gradients=gradients, oge_audit=oge_audit,
                                          card_credit=credit))
-            if explicit_quotas is not None:
+            if lane_plan is not None:
                 report['cycles'][-1]['role_decisions'] = dict(audit.role_decisions)
             if ("checkpoint" not in report or report["checkpoint"]["completed"] < len(world.games)):
                 save(model, args.output, report)
@@ -602,8 +612,9 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 break
         external_stop = stop_control.target is not None and len(world.games) >= stop_control.target
         stopped = (args.output / "STOP").exists() or external_stop
+        goal_reached = role_goal.reached(world.counts) if role_goal is not None else world.counts == quotas
         if (any(row["student_card_uses"] is None for row in world.games if row["phase"] == phase)
-                or (not stopped and (world.counts != quotas
+                or (not stopped and (not goal_reached
                                      or (args.stop_at is None and not getattr(args, 'frozen', False)
                                          and model._n_updates <= starting_updates)))):
             raise RuntimeError("Phase did not produce its verified match quota and real PPO updates")
@@ -623,7 +634,10 @@ def run_stages(model, args, report, episode, interface, scripts, game, stop_cont
     for phase, (_, budget) in enumerate(phases[:1] if args.stop_at is not None else phases):
         if args.stop_at is not None and len(report["games"]) == args.stop_at:
             break
-        if sum(row["phase"] == phase for row in report["games"]) == budget:
+        passive_goal = report.get('passive_match_goal')
+        if passive_goal is not None and sum(row["role"] == "MarisaPassive" for row in report["games"]) == passive_goal:
+            continue
+        if passive_goal is None and sum(row["phase"] == phase for row in report["games"]) == budget:
             continue
         if not prepared:
             if game.exists():
@@ -672,6 +686,12 @@ def run(args):
     phases = EXPANDED_PHASES if args.expanded_roster else DEFAULT_PHASES
     lane_count = getattr(args, "lane_count", 4)
     full_mix_arm = getattr(args, 'full_mix_arm', None)
+    passive_match_goal = getattr(args, 'passive_match_goal', None)
+    if passive_match_goal is not None and (
+            full_mix_arm != 'passive4' or args.matches is not None
+            or type(passive_match_goal) is not int or passive_match_goal < 1
+            or args.world_seed_override is not None):
+        raise ValueError('A passive match goal requires the four-passive arm and replaces the total quota')
     lane_plans = lane_quotas = None
     if lane_count not in (4, 6):
         raise ValueError("Only four or six BO3 lanes are supported")
@@ -710,6 +730,8 @@ def run(args):
         if bbbc_mix and not shared_actor:
             raise ValueError('The b-series mixed curriculum requires bBBC packed PPO')
         phases, lane_plans, lane_quotas = full_mix_plan(full_mix_arm, getattr(args, 'matches', None))
+        if passive_match_goal is not None:
+            phases, lane_quotas = ((FULL_MIX_ROLE, passive_match_goal),), None
     short_corner = (wins_required == 1 and args.passive_profile == 'corner_reactive_guard'
                     and getattr(args, 'single_role', None) == 'MarisaPassive'
                     and getattr(args, 'round_limit', None) in (900, 7200))
@@ -766,7 +788,7 @@ def run(args):
                                     or (spirit_cap is None and not cap_loss and args.round_limit == 900))):
         raise ValueError('One-round course requires the 500-HP nonattacking corner scene')
     total_matches = sum(budget for _, budget in phases)
-    if lane_quotas is None and any(budget % lane_count for _, budget in phases):
+    if passive_match_goal is None and lane_quotas is None and any(budget % lane_count for _, budget in phases):
         raise ValueError("Every phase must divide equally across active lanes")
     if lane_quotas is not None:
         for (role, budget), bindings, quotas in zip(phases, lane_plans, lane_quotas):
@@ -786,12 +808,15 @@ def run(args):
     if full_mix_arm:
         hashes.update(full_mix_arm=full_mix_arm,
                       phase_lane_plan=[[list(binding) for binding in phase] for phase in lane_plans],
-                      phase_lane_quotas=[list(phase) for phase in lane_quotas],
                       full_mix_source={name:sha256(ROOT / path) for name,path in (
                           ('trainer', 'rl/tools/train_target_card_bo3.py'),
                           ('training_env', 'rl/src/soku_rl/rl/bo3_training_env.py'),
                           ('contract', 'rl/src/soku_rl/rl/bo3_contract.py'),
                           ('result_reward', 'rl/src/soku_rl/rl/bo3_result_reward.py'))})
+        if passive_match_goal is None:
+            hashes['phase_lane_quotas'] = [list(phase) for phase in lane_quotas]
+        else:
+            hashes['passive_match_goal'] = passive_match_goal
     if opponent_start_hp != 10000:
         hashes['opponent_start_hp'] = opponent_start_hp
     if opponent_start_edge:
@@ -864,7 +889,10 @@ def run(args):
                   card_credit_audit=getattr(args, 'card_credit_audit', False))
     if lane_plans is not None:
         report['phase_lane_plan'] = hashes['phase_lane_plan']
-        report['phase_lane_quotas'] = hashes['phase_lane_quotas']
+        if passive_match_goal is None:
+            report['phase_lane_quotas'] = hashes['phase_lane_quotas']
+        else:
+            report['passive_match_goal'] = passive_match_goal
     safety_frames = args.safety_frames
     seed_overrides = []
     stop_control = StopControl(out, report)
@@ -895,7 +923,7 @@ def run(args):
             if sha256(checkpoint["path"]) != checkpoint["sha256"]:
                 raise ValueError("Checkpoint changed")
             saved = read(Path(checkpoint["path"]))
-            validate_curriculum(saved["games"], phases, lane_count, lane_plans, lane_quotas)
+            validate_curriculum(saved["games"], phases, lane_count, lane_plans, lane_quotas, passive_match_goal)
             if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
                 raise ValueError("Model or RNG checkpoint changed")
         report.update(games=prior["games"] if checkpoint is None else saved["games"],
@@ -943,7 +971,9 @@ def run(args):
         with fast_runtime():
             stopped = run_stages(model, args, report, episode, interface, scripts, game, stop_control)
         target = sum(budget for _, budget in phases) if args.stop_at is None else args.stop_at
-        if not stopped and len(report["games"]) != target:
+        finished = (len(report["games"]) if passive_match_goal is None
+                    else sum(row["role"] == "MarisaPassive" for row in report["games"]))
+        if not stopped and finished != target:
             raise RuntimeError(f"Expected exactly {target} completed matches")
         report["phase_summary"] = summarize(report["games"], phases, wins_required)
         report["status"] = "STOPPED" if stopped or args.stop_at is not None else "COMPLETE"
@@ -998,6 +1028,8 @@ def main():
                         help='Hold down-back for a pending grounded 236 until its input is safe, allowing other actions to replace it')
     parser.add_argument('--matches', type=int,
                         help='BO3 budget for a single role or the bBBC mixed course')
+    parser.add_argument('--passive-match-goal', type=int,
+                        help='Stop the 4-passive/2-God course at this many completed passive BO3s')
     parser.add_argument('--oge-artifact', type=Path)
     parser.add_argument('--gradient-audit', action='store_true')
     parser.add_argument('--capture-first-rollout', action='store_true')

@@ -497,9 +497,9 @@ class BO3World:
                  *, on_frame=None, lanes=LANES, phase=0, game_offset=0, defer_animation_history=False,
                  matchups=None, world_seed_overrides=None, paired_seeds=False):
         lane_count = len(lanes)
-        quotas = [quota]*lane_count if type(quota) is int else list(quota)
+        quotas = [quota]*lane_count if quota is None or type(quota) is int else list(quota)
         if lane_count not in (4, 6) or len(quotas) != lane_count or any(
-                type(q) is not int or not 1 <= q <= 400 for q in quotas):
+                q is not None and (type(q) is not int or not 1 <= q <= 400) for q in quotas):
             raise ValueError('Four or six explicit per-lane quotas1..400 required')
         if any(role not in ('MarisaGod', 'MarisaPassive', 'YoumuGod', 'CirnoGod')
                                   or seat not in (0,1) for role,seat in lanes):
@@ -531,7 +531,8 @@ class BO3World:
     def reset_slots(self, slots):
         seeds = {}
         for slot in slots:
-            if self.counts[slot] >= self.quotas[slot]:
+            quota = self.quotas[slot]
+            if quota is not None and self.counts[slot] >= quota:
                 raise RuntimeError('Refusing reset beyond completed match quota')
             world_seed, actor_seed = bo3_seeds(self.seed, slot, self.counts[slot],
                                                self.phase, paired=self.paired_seeds)
@@ -605,11 +606,37 @@ class BO3World:
         return output
 
 
+class RoleMatchGoal:
+    """Count settled matches for one role and reserve its last in-flight matches."""
+
+    def __init__(self, lanes, role, target):
+        self.counted_slots = {slot for slot, (name, _) in enumerate(lanes) if name == role}
+        if not self.counted_slots or type(target) is not int or target < 1:
+            raise ValueError('A match goal requires a scheduled role and a positive target')
+        self.target = target
+
+    def reached(self, counts):
+        return sum(counts[slot] for slot in self.counted_slots) >= self.target
+
+    def admit(self, counts, in_flight, candidates):
+        remaining = (self.target - sum(counts[slot] for slot in self.counted_slots)
+                     - sum(slot in self.counted_slots for slot in in_flight))
+        admitted = []
+        for slot in candidates:
+            if slot in self.counted_slots:
+                if remaining <= 0:
+                    continue
+                remaining -= 1
+            admitted.append(slot)
+        return admitted
+
+
 class BO3Vec(VecEnv):
     """Primitive1F learner view. Student macro decisions remain above this view."""
-    def __init__(self, world, slots=(0, 1, 2, 3), *, restart_budget=None):
+    def __init__(self, world, slots=(0, 1, 2, 3), *, restart_budget=None, role_goal=None):
         self.world, self.slots = world, list(slots)
         self.restart_budget = restart_budget
+        self.role_goal = role_goal
         self.render_mode = None
         self.pending = None
         self.retire = set()
@@ -684,6 +711,16 @@ class BO3Vec(VecEnv):
             rewards.append(reward[AGENTS[seat]])
             dones.append(done)
             infos.append(info)
+        if self.role_goal is not None and reset:
+            if self.role_goal.reached(self.world.counts):
+                # Close the run at the goal, including any God AI games still in progress.
+                self.retire.update(self.slots)
+                reset = []
+            else:
+                in_flight = [slot for slot, done in zip(self.slots, dones, strict=True) if not done]
+                allowed = self.role_goal.admit(self.world.counts, in_flight, reset)
+                self.retire.update(set(reset) - set(allowed))
+                reset = allowed
         if reset and self.restart_budget is not None:
             completed = self.world.game_offset + len(self.world.games)
             in_flight = len(self.slots) - sum(dones)

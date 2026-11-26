@@ -37,7 +37,7 @@ def wait_for_cleanup(game, timeout=90):
 
 
 def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=False,
-           lane_roles=None, external_stop=False):
+           lane_roles=None, external_stop=False, passive_goal=None):
     path = output / 'report.json'
     report = read(path)
     if (report['status'] != status or len(report['games']) != count or
@@ -46,7 +46,12 @@ def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=Fals
         raise RuntimeError(f'Unexpected run status or identity at {path}')
     games = report['games']
     by_lane = Counter(row['lane_id'] for row in games)
-    if external_stop:
+    if passive_goal is not None:
+        if (report.get('passive_match_goal') != passive_goal
+                or report['inputs'].get('passive_match_goal') != passive_goal
+                or 'phase_lane_quotas' in report or roles['MarisaPassive'] != passive_goal):
+            raise RuntimeError('Wrong passive-only match goal or final count')
+    elif external_stop:
         quotas = report['inputs'].get('phase_lane_quotas')
         if (report.get('external_stop_at') != count or not quotas or len(quotas) != 1
                 or len(quotas[0]) != 6 or set(by_lane) != set(range(6))
@@ -82,7 +87,7 @@ def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=Fals
     details = dict(report=str(path), checkpoint=str(receipt), updates=checkpoint['updates'],
                    matches=dict(roles), wins={role: wins[role] for role in roles},
                    status=status, frozen=frozen)
-    if external_stop:
+    if external_stop or passive_goal is not None:
         details['lane_matches'] = dict(by_lane)
     if len(roles) > 1:
         mixed_updates = sum(len(cycle.get('role_decisions', {})) == 2

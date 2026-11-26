@@ -75,7 +75,9 @@ def replay_passive4(args):
     if inputs['bridge'] != sha256(args.bridge):
         raise RuntimeError('Replay requires the same native Bridge as the comparison')
     lane_roles = tuple(role for role, _ in full_mix_plan('passive4', matches)[1][0])
-    ledger = dict(status='RUNNING', phase='mixed_passive4_replay', switch_at=cut, total_matches=cut+matches,
+    passive_goal = args.passive_match_goal
+    ledger = dict(status='RUNNING', phase='mixed_passive4_replay', switch_at=cut,
+                  total_matches=cut+matches if passive_goal is None else None, passive_match_goal=passive_goal,
                   before_switch=str(origin), after_switch=str(output), comparator=str(peer),
                   completed=dict(before_switch=before, comparison_god4=comparator),
                   source=subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip(),
@@ -87,14 +89,21 @@ def replay_passive4(args):
             str(args.model.resolve()),str(args.bridge.resolve()),str(output),
             '--bridge-sha',inputs['bridge'],'--seed',str(inputs['seed']),
             '--lane-count','6','--round-limit','7200','--forward-buffer-guard',
-            '--full-mix-arm','passive4','--matches',str(matches),'--passive-profile','responsive_keepaway',
+            '--full-mix-arm','passive4','--passive-profile','responsive_keepaway',
             '--initial-checkpoint',str(parent),'--capture-first-rollout']
+    call += (['--matches',str(matches)] if passive_goal is None
+             else ['--passive-match-goal',str(passive_goal)])
     try:
         run_audited_training(call, output)
-        expected = Counter({role: lane_roles.count(role)*matches//6 for role in OpponentGradientAudit.roles})
+        if passive_goal is None:
+            expected = Counter({role: lane_roles.count(role)*matches//6 for role in OpponentGradientAudit.roles})
+        else:
+            expected = roles(read(output/'report.json'))
+            matches = expected.total()
         _, ledger['completed']['after_switch'] = accept(
-            output, matches, expected, initial=parent, lane_roles=lane_roles)
+            output, matches, expected, initial=parent, lane_roles=lane_roles, passive_goal=passive_goal)
         ledger.update(status='COMPLETE', phase='done')
+        ledger['total_matches'] = cut + matches
     except BaseException as error:
         ledger.update(status='FAILED', error=f'{type(error).__name__}: {error}')
         raise
@@ -111,7 +120,10 @@ def resume():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--stop-at', type=int)
     mode.add_argument('--fresh-output', type=Path, help='Replay the 210-to-390 segment with four passive lanes')
+    parser.add_argument('--passive-match-goal', type=int, help='The fresh run ends at this many passive BO3s')
     args = parser.parse_args()
+    if args.passive_match_goal is not None and (args.fresh_output is None or args.passive_match_goal < 1):
+        parser.error('A positive --passive-match-goal requires --fresh-output')
     if args.fresh_output is not None:
         replay_passive4(args)
         return

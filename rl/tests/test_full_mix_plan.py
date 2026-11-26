@@ -56,3 +56,13 @@ def test_four_passive_replay_has_exact_budget_and_balanced_seats():
     assert full_mix_plan('passive4')[2] == ((100,) * 6,)
     with pytest.raises(ValueError, match='multiple of six'):
         full_mix_plan('passive4', 179)
+
+
+def test_passive_goal_resume_checks_role_total_and_allows_uneven_lanes():
+    _, lanes, _ = full_mix_plan('passive4')
+    phases = (('MarisaMixedFull', 120),)
+    games = [dict(phase=0, lane_id=slot, role=lanes[0][slot][0])
+             for slot, count in enumerate((33, 29, 31, 27, 75, 65)) for _ in range(count)]
+    validate_curriculum(games, phases, 6, lanes, passive_match_goal=120)
+    with pytest.raises(ValueError, match='exceeds the passive match goal'):
+        validate_curriculum([*games, games[0]], phases, 6, lanes, passive_match_goal=120)

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from soku_rl.env.encoding import AGENTS
-from soku_rl.rl.bo3_training_env import BO3Vec
+from soku_rl.rl.bo3_training_env import BO3Vec, RoleMatchGoal
 import train_target_card_bo3 as trainer
 from train_target_card_bo3 import StopControl, phase_quotas
 
@@ -16,6 +16,7 @@ def test_parallel_terminals_reserve_active_bo3s_before_reset(tmp_path, target, r
     control.path.write_text(f'{{"stop_at": {target}}}', encoding="utf-8")
     vec = BO3Vec.__new__(BO3Vec)
     vec.restart_budget = control.admit
+    vec.role_goal = None
     vec.retire, vec.slots, vec.pending = set(), list(range(4)), np.zeros(4)
     vec.stack = lambda: None
     vec.update_reset_infos = lambda: None
@@ -38,6 +39,47 @@ def test_parallel_terminals_reserve_active_bo3s_before_reset(tmp_path, target, r
 
 def assert_reset(slots, expected):
     assert set(slots) == expected
+
+
+def test_passive_match_goal_preserves_both_god_lanes_and_caps_only_passive():
+    lanes = [("MarisaPassive", 0), ("MarisaPassive", 1)] * 2 + [("MarisaGod", 0), ("MarisaGod", 1)]
+    goal = RoleMatchGoal(lanes, "MarisaPassive", 120)
+    assert goal.admit([0]*6, (), range(6)) == list(range(6))
+    counts = [47, 24, 24, 24, 84, 88]
+    assert goal.admit(counts, (), range(6)) == [0, 4, 5]
+    assert goal.admit(counts, (0, 5), (1, 2, 3, 4)) == [4]
+    assert not goal.reached(counts)
+    assert goal.reached([48, 24, 24, 24, 84, 88])
+
+
+@pytest.mark.parametrize("final", (False, True))
+def test_passive_stop_reserves_inflight_without_capping_god_restarts(final):
+    vec = BO3Vec.__new__(BO3Vec)
+    vec.restart_budget = None
+    lanes = [("MarisaPassive", 0)] * 4 + [("MarisaGod", 0)] * 2
+    vec.role_goal = RoleMatchGoal(lanes, "MarisaPassive", 120)
+    vec.retire, vec.slots = set(), [0, 1, 4, 5]
+    vec.pending = np.zeros(len(vec.slots))
+    vec.stack = lambda: None
+    vec.update_reset_infos = lambda: None
+    player = AGENTS[0]
+    obs = {player: np.zeros(1)}
+    info = dict(episode=0, bo3_return=1, frame=1, hp=(1, 0), outcome="p1_win",
+                bo3={"scores": (2, 0)}, bo3_rounds=[], signed_net_hp_total=1, bo3_damage={})
+    finished = {0, 1, 4} if final else {0, 4}
+    resets = []
+    vec.world = SimpleNamespace(
+        step=lambda slots, _: {slot: (obs, {player: 0}, {player: slot in finished}, {player: False},
+                                      {player: info}) for slot in slots},
+        lanes=lanes, context=dict.fromkeys(finished, {}), card_counts={},
+        actors=dict.fromkeys(finished), games=[], game_offset=0, phase=0,
+        counts=[47, 23, 24, 24, 84, 88], quotas=[None]*6, reset_slots=resets.extend,
+    )
+    vec.step_wait()
+    assert {row['lane_id'] for row in vec.world.games} == finished
+    assert resets == ([] if final else [4])
+    assert vec.retire == (set(vec.slots) if final else {0})
+    assert sum(vec.world.counts[:4]) == (120 if final else 119)
 
 
 def test_stop_request_revisions_are_accepted_until_drain(tmp_path):
