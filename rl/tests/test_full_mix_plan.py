@@ -45,3 +45,14 @@ def test_bbbc_swap_uses_only_the_remaining_budget():
 
     with pytest.raises(ValueError, match='multiple of six'):
         full_mix_plan('god4', 389)
+
+
+def test_four_passive_replay_has_exact_budget_and_balanced_seats():
+    phases, lanes, quotas = full_mix_plan('passive4', 390 - 210)
+    assert phases[0][1] == 180
+    assert quotas == ((30,) * 6,)
+    assert Counter(lanes[0]) == Counter({('MarisaGod', 0): 1, ('MarisaGod', 1): 1,
+                                       ('MarisaPassive', 0): 2, ('MarisaPassive', 1): 2})
+    assert full_mix_plan('passive4')[2] == ((100,) * 6,)
+    with pytest.raises(ValueError, match='multiple of six'):
+        full_mix_plan('passive4', 179)

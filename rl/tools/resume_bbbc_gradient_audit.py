@@ -36,14 +36,85 @@ def train_with_audit():
         train()
 
 
+def run_audited_training(call, output):
+    result = subprocess.run(call)
+    if result.returncode:
+        path = output/'report.json'
+        failed = read(path) if path.is_file() else {}
+        transient = ('directx-error', 'dinput-error', 'timed out', 'timeout')
+        if (failed.get('status') == 'FAILED' and failed.get('native_closed')
+                and any(reason in failed.get('error', '').lower() for reason in transient)):
+            retry = call if '--resume' in call else call + ['--resume']
+            subprocess.run(retry, check=True)
+        else:
+            result.check_returncode()
+
+
+def replay_passive4(args):
+    from train_target_card_bo3 import full_mix_plan
+
+    previous = read(args.prior_ledger)
+    origin = Path(previous['before_switch'])
+    origin_report = read(origin/'report.json')
+    peer = Path(previous['after_switch'])
+    reference = read(peer/'report.json')
+    output = args.fresh_output.resolve()
+    cut = previous['switch_at']
+    matches = previous['combined_matches'] - cut
+    if (previous['status'] != 'STOPPED' or previous['phase'] != 'paused_at_390'
+            or cut != 210 or matches != 180 or output.exists() or args.ledger.exists()
+            or reference['inputs'].get('full_mix_arm') != 'god4'):
+        raise ValueError('Replay requires the verified 210-to-390 checkpoint pair and fresh output and ledger')
+    roles = lambda report: Counter(row['role'] for row in report['games'])
+    parent, before = accept(origin, cut, roles(origin_report), status='STOPPED', external_stop=True,
+                            lane_roles=('MarisaPassive',)*4+('MarisaGod',)*2,
+                            initial=Path(origin_report['initial_checkpoint']['path']))
+    _, comparator = accept(peer, matches, roles(reference), status='STOPPED', initial=parent,
+                           lane_roles=('MarisaGod',)*4+('MarisaPassive',)*2, external_stop=True)
+    inputs = reference['inputs']
+    if inputs['bridge'] != sha256(args.bridge):
+        raise RuntimeError('Replay requires the same native Bridge as the comparison')
+    lane_roles = tuple(role for role, _ in full_mix_plan('passive4', matches)[1][0])
+    ledger = dict(status='RUNNING', phase='mixed_passive4_replay', switch_at=cut, total_matches=cut+matches,
+                  before_switch=str(origin), after_switch=str(output), comparator=str(peer),
+                  completed=dict(before_switch=before, comparison_god4=comparator),
+                  source=subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip(),
+                  gradient_audit=dict(path=str(output/'opponent-gradient-audit.jsonl'),
+                                      epoch=0, first_rollouts=2, rollout_interval=5))
+    atomic_json(args.ledger, ledger)
+    runner = Path(__file__).resolve().parents[1]/'run.py'
+    call = [sys.executable,'-B',str(runner),'resume_bbbc_gradient_audit','--worker',
+            str(args.model.resolve()),str(args.bridge.resolve()),str(output),
+            '--bridge-sha',inputs['bridge'],'--seed',str(inputs['seed']),
+            '--lane-count','6','--round-limit','7200','--forward-buffer-guard',
+            '--full-mix-arm','passive4','--matches',str(matches),'--passive-profile','responsive_keepaway',
+            '--initial-checkpoint',str(parent),'--capture-first-rollout']
+    try:
+        run_audited_training(call, output)
+        expected = Counter({role: lane_roles.count(role)*matches//6 for role in OpponentGradientAudit.roles})
+        _, ledger['completed']['after_switch'] = accept(
+            output, matches, expected, initial=parent, lane_roles=lane_roles)
+        ledger.update(status='COMPLETE', phase='done')
+    except BaseException as error:
+        ledger.update(status='FAILED', error=f'{type(error).__name__}: {error}')
+        raise
+    finally:
+        atomic_json(args.ledger, ledger)
+
+
 def resume():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('model', type=Path)
     parser.add_argument('bridge', type=Path)
     parser.add_argument('prior_ledger', type=Path)
     parser.add_argument('ledger', type=Path)
-    parser.add_argument('--stop-at', type=int, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--stop-at', type=int)
+    mode.add_argument('--fresh-output', type=Path, help='Replay the 210-to-390 segment with four passive lanes')
     args = parser.parse_args()
+    if args.fresh_output is not None:
+        replay_passive4(args)
+        return
 
     ledger = read(args.prior_ledger)
     run = Path(ledger['after_switch'])
@@ -78,14 +149,7 @@ def resume():
                 '--lane-count','6','--round-limit','7200','--forward-buffer-guard',
                 '--full-mix-arm','god4','--matches',str(report['quota']),'--passive-profile','responsive_keepaway',
                 '--initial-checkpoint',str(parent),'--resume']
-        result = subprocess.run(call)
-        if result.returncode:
-            failed = read(run/'report.json')
-            if (failed['status'] == 'FAILED' and failed.get('native_closed')
-                    and any(x in failed.get('error','').lower() for x in ('directx-error','dinput-error','timed out','timeout'))):
-                subprocess.run(call, check=True)
-            else:
-                result.check_returncode()
+        run_audited_training(call, run)
         quota = report['quota']
         expected = Counter({role: lane_roles.count(role)*quota//6 for role in OpponentGradientAudit.roles})
         _, ledger['completed']['after_switch'] = accept(run, quota, expected, initial=parent, lane_roles=lane_roles)

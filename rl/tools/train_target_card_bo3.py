@@ -167,13 +167,12 @@ def full_mix_plan(arm, matches=None):
                   ('MarisaPassive', 0), ('MarisaPassive', 1)),),
                 ((5, 5, 5, 5, 5, 5),))
     if arm in ('passive4', 'god4'):
+        budget = 600 if arm == 'passive4' and matches is None else matches
+        if type(budget) is not int or budget < 6 or budget % 6:
+            raise ValueError('bBBC mixed course requires a positive multiple of six matches')
         if arm == 'passive4':
-            budget = 600
             majority, minority = 'MarisaPassive', 'MarisaGod'
         else:
-            if type(matches) is not int or matches < 6 or matches % 6:
-                raise ValueError('Four-God course requires a positive multiple of six matches')
-            budget = matches
             majority, minority = 'MarisaGod', 'MarisaPassive'
         lanes = tuple((role, seat) for role in (majority, majority, minority)
                       for seat in (0, 1))
@@ -683,9 +682,10 @@ def run(args):
         phases = (("MarisaPassive", 300), ("MarisaGod", 150),
                   ("MarisaPassive", 300), ("MarisaGod", 150))
     if getattr(args, 'single_role', None):
-        if args.matches < lane_count or args.matches % lane_count:
+        matches = 200 if args.matches is None else args.matches
+        if matches < lane_count or matches % lane_count:
             raise ValueError('Single-role matches must be a positive multiple of active lanes')
-        phases = ((args.single_role, args.matches),)
+        phases = ((args.single_role, matches),)
     damage_goal = getattr(args, 'damage_goal_hp', None)
     if damage_goal is not None and (getattr(args, 'single_role', None) != 'MarisaPassive'
                                     or getattr(args, 'round_limit', None) != 7200
@@ -996,7 +996,8 @@ def main():
                         help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--forward-buffer-guard', action='store_true',
                         help='Hold down-back for a pending grounded 236 until its input is safe, allowing other actions to replace it')
-    parser.add_argument('--matches', type=int, default=200)
+    parser.add_argument('--matches', type=int,
+                        help='BO3 budget for a single role or the bBBC mixed course')
     parser.add_argument('--oge-artifact', type=Path)
     parser.add_argument('--gradient-audit', action='store_true')
     parser.add_argument('--capture-first-rollout', action='store_true')
@@ -1019,7 +1020,7 @@ def main():
     parser.add_argument('--passive-god-two-cycle', action='store_true',
                         help='300 responsive passive + 150 God, repeated twice')
     parser.add_argument('--full-mix-arm', choices=('staged', 'mixed', 'passive4', 'god4'),
-                        help='Full-BO3 comparison or bBBC six-lane course; god4 uses --matches')
+                        help='Full-BO3 comparison or bBBC six-lane course with --matches')
     parser.add_argument('--pause-between-stages', action='store_true',
                         help='Stop at each exact phase boundary for frozen retention evaluation')
     parser.add_argument("--world-seed-override", nargs=4, type=int, metavar=("PHASE0", "LANE0", "ORDINAL0", "SEED"),
