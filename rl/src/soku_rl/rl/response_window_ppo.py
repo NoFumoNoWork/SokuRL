@@ -147,6 +147,7 @@ class ResponsePPO(Action63RecurrentPPO):
             churn.begin(self.policy)
         clip=self.clip_range(self._current_progress_remaining);clip_vf=self.clip_range_vf(self._current_progress_remaining) if self.clip_range_vf is not None else None
         entropies=[];policies=[];values_log=[];fractions=[];kls=[];losses=[];keep_training=True
+        opponent_audit=getattr(self,'opponent_gradient_audit',None)
         for epoch in range(self.n_epochs):
             for data in self.rollout_buffer.get(self.batch_size):
                 actions=data.actions.long().flatten();valid=data.mask>1e-8;actor=valid&(data.actor_keep>0.5)
@@ -188,7 +189,17 @@ class ResponsePPO(Action63RecurrentPPO):
                 policies.append(policy.item());entropies.append(ent.item());values_log.append(value.item());fractions.append(fraction.item());kls.append(kl);losses.append(loss.item())
                 if not torch.isfinite(loss):raise RuntimeError('Nonfinite filtered PPO loss')
                 if self.target_kl is not None and kl>1.5*self.target_kl:keep_training=False;break
-                self.policy.optimizer.zero_grad();loss.backward();torch.nn.utils.clip_grad_norm_(self.policy.parameters(),self.max_grad_norm);self.policy.optimizer.step()
+                audited=opponent_audit is not None and epoch==0
+                if audited:
+                    opponent_audit.capture(data, actor, valid, adv, ratio, clip, entropy, logp, prediction)
+                self.policy.optimizer.zero_grad()
+                loss.backward()
+                if audited:
+                    opponent_audit.before_step()
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(),self.max_grad_norm)
+                self.policy.optimizer.step()
+                if audited:
+                    opponent_audit.after_step()
             self._n_updates+=1
             if not keep_training:break
         for key,items in [('entropy_loss',entropies),('policy_gradient_loss',policies),('value_loss',values_log),('clip_fraction',fractions),('approx_kl',kls),('loss',losses)]:self.logger.record('train/'+key,float(np.mean(items)))

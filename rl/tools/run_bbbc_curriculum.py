@@ -47,10 +47,11 @@ def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=Fals
     games = report['games']
     by_lane = Counter(row['lane_id'] for row in games)
     if external_stop:
-        if (report.get('external_stop_at') != count or report['quota'] != 600
-                or report['inputs'].get('full_mix_arm') != 'passive4'
-                or set(by_lane) != set(range(6)) or max(by_lane.values()) > 100):
-            raise RuntimeError('Original four-passive run did not stop at the requested switch point')
+        quotas = report['inputs'].get('phase_lane_quotas')
+        if (report.get('external_stop_at') != count or not quotas or len(quotas) != 1
+                or len(quotas[0]) != 6 or set(by_lane) != set(range(6))
+                or any(by_lane[i] > quota for i, quota in enumerate(quotas[0]))):
+            raise RuntimeError('The mixed run did not stop at the requested boundary')
     elif by_lane != {lane: count // 6 for lane in range(6)}:
         raise RuntimeError('Wrong lane totals')
     if Counter(row['role'] for row in games) != roles:
