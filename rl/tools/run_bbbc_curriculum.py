@@ -36,7 +36,8 @@ def wait_for_cleanup(game, timeout=90):
         raise RuntimeError(f'Private archives were not reclaimed at {game}')
 
 
-def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=False):
+def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=False,
+           lane_roles=None, external_stop=False):
     path = output / 'report.json'
     report = read(path)
     if (report['status'] != status or len(report['games']) != count or
@@ -44,14 +45,21 @@ def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=Fals
             report['inputs'].get('architecture') != SHARED_TARGET_CARD_ARCHITECTURE):
         raise RuntimeError(f'Unexpected run status or identity at {path}')
     games = report['games']
-    if Counter(row['lane_id'] for row in games) != {lane: count // 6 for lane in range(6)}:
+    by_lane = Counter(row['lane_id'] for row in games)
+    if external_stop:
+        if (report.get('external_stop_at') != count or report['quota'] != 600
+                or report['inputs'].get('full_mix_arm') != 'passive4'
+                or set(by_lane) != set(range(6)) or max(by_lane.values()) > 100):
+            raise RuntimeError('Original four-passive run did not stop at the requested switch point')
+    elif by_lane != {lane: count // 6 for lane in range(6)}:
         raise RuntimeError('Wrong lane totals')
     if Counter(row['role'] for row in games) != roles:
         raise RuntimeError('Wrong opponent totals')
     for row in games:
         if (row['learner_seat'] != row['lane_id'] % 2 or row.get('source_truncated')
-                or max(row['scores']) != 2):
-            raise RuntimeError('Wrong seat or invalid native BO3 settlement')
+                or max(row['scores']) != 2
+                or (lane_roles is not None and row['role'] != lane_roles[row['lane_id']])):
+            raise RuntimeError('Wrong lane opponent, seat or invalid native BO3 settlement')
     receipt = Path(report['checkpoint']['path'])
     checkpoint = read(receipt)
     if (sha256(receipt) != report['checkpoint']['sha256'] or checkpoint['games'] != games
@@ -73,6 +81,8 @@ def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=Fals
     details = dict(report=str(path), checkpoint=str(receipt), updates=checkpoint['updates'],
                    matches=dict(roles), wins={role: wins[role] for role in roles},
                    status=status, frozen=frozen)
+    if external_stop:
+        details['lane_matches'] = dict(by_lane)
     if len(roles) > 1:
         mixed_updates = sum(len(cycle.get('role_decisions', {})) == 2
                             for cycle in report['cycles'] if cycle['updates'] > source_updates)
@@ -80,6 +90,20 @@ def accept(output, count, roles, *, status='COMPLETE', initial=None, frozen=Fals
             raise RuntimeError('No PPO rollout received both opponents')
         details['cycles_with_both_roles'] = mixed_updates
     return receipt, details
+
+
+def wait_for_switch(mixed, count, timeout=7200):
+    deadline = time.monotonic() + timeout
+    path = mixed / 'report.json'
+    while True:
+        report = read(path)
+        if report['status'] == 'STOPPED' and len(report['games']) == count:
+            return Counter(row['role'] for row in report['games'])
+        if report['status'] != 'RUNNING' or len(report['games']) > count:
+            raise RuntimeError(f"Cannot switch at {count}: {report['status']} with {len(report['games'])} matches")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'Timed out waiting for the original mixed run to stop at {count}')
+        time.sleep(3)
 
 
 def main():
@@ -93,6 +117,8 @@ def main():
     parser.add_argument('--bridge-sha', required=True)
     parser.add_argument('--resume-after-god', action='store_true',
                         help='Reverify the completed 150-match stage and start a fresh frozen check.')
+    parser.add_argument('--swap-at', type=int, help='Continue the 600-BO3 budget with four God lanes at this stop')
+    parser.add_argument('--swapped-output', type=Path, help='Fresh run directory for the remaining BO3s')
     args = parser.parse_args()
 
     god = args.god.resolve()
@@ -100,6 +126,13 @@ def main():
     mixed = args.mixed.resolve()
     if args.resume_after_god and (frozen.exists() or mixed.exists()):
         parser.error('--resume-after-god requires fresh frozen and mixed output directories')
+    if (args.swap_at is None) != (args.swapped_output is None):
+        parser.error('--swap-at and --swapped-output are required together')
+    if args.swap_at is not None:
+        swapped = args.swapped_output.resolve()
+        if (args.resume_after_god or not 0 < args.swap_at < 600 or args.swap_at % 30
+                or swapped.exists() or read(mixed / 'stop-at.json')['stop_at'] != args.swap_at):
+            parser.error('Switch requires an armed multiple-of-30 stop and a new output directory')
     args.ledger.parent.mkdir(parents=True, exist_ok=True)
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     completed = read(args.ledger)['completed'] if args.resume_after_god and args.ledger.exists() else {}
@@ -125,6 +158,28 @@ def main():
                 result.check_returncode()
 
     try:
+        if args.swap_at is not None:
+            ledger.update(phase='waiting_for_mix_switch', switch_at=args.swap_at,
+                          before_switch=str(mixed), after_switch=str(swapped), total_matches=600)
+            atomic_json(args.ledger, ledger)
+            parent, ledger['completed']['god150'] = accept(god, 150, {'MarisaGod': 150})
+            _, ledger['completed']['god_frozen24'] = accept(
+                frozen, 24, {'MarisaGod': 24}, initial=parent, frozen=True)
+            roles = wait_for_switch(mixed, args.swap_at)
+            parent, ledger['completed']['before_switch'] = accept(
+                mixed, args.swap_at, roles, status='STOPPED', initial=parent, external_stop=True,
+                lane_roles=('MarisaPassive',)*4 + ('MarisaGod',)*2)
+            ledger['phase'] = 'mixed_god4'
+            atomic_json(args.ledger, ledger)
+            remaining = 600 - args.swap_at
+            train(swapped, ['--seed', '2026112654', '--full-mix-arm', 'god4', '--matches', str(remaining),
+                            '--passive-profile', 'responsive_keepaway', '--initial-checkpoint', str(parent)])
+            _, ledger['completed']['after_switch'] = accept(
+                swapped, remaining, {'MarisaGod': remaining * 2 // 3, 'MarisaPassive': remaining // 3},
+                initial=parent, lane_roles=('MarisaGod',)*4 + ('MarisaPassive',)*2)
+            ledger.update(status='COMPLETE', phase='done')
+            return
+
         if not args.resume_after_god:
             _, pilot = accept(god, 6, {'MarisaGod': 6}, status='STOPPED')
             ledger['completed']['startup'] = pilot

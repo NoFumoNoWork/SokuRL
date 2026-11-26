@@ -34,3 +34,14 @@ def test_full_match_receipts_reject_wrong_role_or_over_quota(arm):
         validate_curriculum(wrong_role, phases, 6, lane_plans, lane_quotas)
     with pytest.raises(ValueError, match='selected curriculum'):
         validate_curriculum([*games, games[0]], phases, 6, lane_plans, lane_quotas)
+
+
+def test_bbbc_swap_uses_only_the_remaining_budget():
+    phases, lanes, quotas = full_mix_plan('god4', 600 - 210)
+    assert phases[0][1] == 390
+    assert quotas == ((65,) * 6,)
+    assert lanes == ((('MarisaGod', 0), ('MarisaGod', 1), ('MarisaGod', 0),
+                      ('MarisaGod', 1), ('MarisaPassive', 0), ('MarisaPassive', 1)),)
+
+    with pytest.raises(ValueError, match='multiple of six'):
+        full_mix_plan('god4', 389)

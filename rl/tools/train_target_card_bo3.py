@@ -153,7 +153,7 @@ def slot_matchups(episode, lanes):
     return matches
 
 
-def full_mix_plan(arm):
+def full_mix_plan(arm, matches=None):
     """Full-HP BO3 schedules with balanced seats within each opponent."""
     if arm == 'staged':
         return ((('MarisaGod', 20), ('MarisaPassive', 10)),
@@ -166,10 +166,18 @@ def full_mix_plan(arm):
                   ('MarisaGod', 0), ('MarisaGod', 1),
                   ('MarisaPassive', 0), ('MarisaPassive', 1)),),
                 ((5, 5, 5, 5, 5, 5),))
-    if arm == 'passive4':
-        lanes = tuple((role, seat) for role in ('MarisaPassive', 'MarisaPassive', 'MarisaGod')
+    if arm in ('passive4', 'god4'):
+        if arm == 'passive4':
+            budget = 600
+            majority, minority = 'MarisaPassive', 'MarisaGod'
+        else:
+            if type(matches) is not int or matches < 6 or matches % 6:
+                raise ValueError('Four-God course requires a positive multiple of six matches')
+            budget = matches
+            majority, minority = 'MarisaGod', 'MarisaPassive'
+        lanes = tuple((role, seat) for role in (majority, majority, minority)
                       for seat in (0, 1))
-        return (((FULL_MIX_ROLE, 600),), (lanes,), ((100,) * 6,))
+        return (((FULL_MIX_ROLE, budget),), (lanes,), ((budget // 6,) * 6,))
     raise ValueError('Known full-match comparison arm required')
 
 
@@ -687,9 +695,10 @@ def run(args):
     opponent_start_edge = getattr(args, 'opponent_start_edge', False)
     wins_required = getattr(args, 'wins_required', 2)
     if full_mix_arm:
+        bbbc_mix = full_mix_arm in ('passive4', 'god4')
         if (lane_count != 6 or args.round_limit != 7200 or wins_required != 2 or
                 args.passive_profile != 'responsive_keepaway' or
-                (full_mix_arm != 'passive4' and args.fixed_weather != 'clear') or opponent_start_hp != 10000 or
+                (not bbbc_mix and args.fixed_weather != 'clear') or opponent_start_hp != 10000 or
                 opponent_start_edge or args.corner_opening_distance != 0 or
                 args.opponent_start_spirit_cap is not None or args.spirit_cap_recovery_loss or
                 args.opponent_spirit_coefficient or damage_goal is not None or
@@ -697,10 +706,10 @@ def run(args):
                 args.passive_god_two_cycle or args.stop_at is not None or
                 args.frozen or args.oge_artifact is not None or
                 args.initial_checkpoint is None):
-            raise ValueError('Full-match comparison requires one verified six-lane Clear BO3 source')
-        if full_mix_arm == 'passive4' and not shared_actor:
-            raise ValueError('The 600-match b-series curriculum requires bBBC packed PPO')
-        phases, lane_plans, lane_quotas = full_mix_plan(full_mix_arm)
+            raise ValueError('Full-match comparison requires one verified six-lane BO3 source')
+        if bbbc_mix and not shared_actor:
+            raise ValueError('The b-series mixed curriculum requires bBBC packed PPO')
+        phases, lane_plans, lane_quotas = full_mix_plan(full_mix_arm, getattr(args, 'matches', None))
     short_corner = (wins_required == 1 and args.passive_profile == 'corner_reactive_guard'
                     and getattr(args, 'single_role', None) == 'MarisaPassive'
                     and getattr(args, 'round_limit', None) in (900, 7200))
@@ -1009,8 +1018,8 @@ def main():
                         help='Native opponent forfeit after this much real damage in a passive round')
     parser.add_argument('--passive-god-two-cycle', action='store_true',
                         help='300 responsive passive + 150 God, repeated twice')
-    parser.add_argument('--full-mix-arm', choices=('staged', 'mixed', 'passive4'),
-                        help='Full-BO3 comparison or bBBC 600-match four-passive/two-God course')
+    parser.add_argument('--full-mix-arm', choices=('staged', 'mixed', 'passive4', 'god4'),
+                        help='Full-BO3 comparison or bBBC six-lane course; god4 uses --matches')
     parser.add_argument('--pause-between-stages', action='store_true',
                         help='Stop at each exact phase boundary for frozen retention evaluation')
     parser.add_argument("--world-seed-override", nargs=4, type=int, metavar=("PHASE0", "LANE0", "ORDINAL0", "SEED"),
