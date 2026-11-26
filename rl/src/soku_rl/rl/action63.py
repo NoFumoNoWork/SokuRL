@@ -63,13 +63,16 @@ class Action63Controller(IntentController):
         if type(index) is not int or not 0<=index<63 or not character_mask(character)[index]:return False
         return not self.attack_busy or index==INDEX['5move']
 
+    def _program(self,name,state):
+        return self.compiler.program(name)
+
     def select(self,index,state):
         if not self.allows(index,state['character']):raise RuntimeError('Masked character command or protected attack input')
         if self.attack_busy:return  # Forced executor continuation, not a new neutral input.
         self._close_feedback('NEXT_COMMAND_WITHOUT_FURTHER_ATTRIBUTION')
         if self.execution:self.attempts[-1]['closed_by']='MOVEMENT_INTERRUPTED'
         name=ACTIONS[index]
-        self.execution=CommandExecution(self.compiler.program(name),state,intent=name,
+        self.execution=CommandExecution(self._program(name,state),state,intent=name,
             interruption_mode=self.interruption_mode)
         self.active,self.facing,self.elapsed=index,state['facing'],0
         self.attempts.append(dict(choice=index,command=name,frame=state['frame'],submitted_frames=0,

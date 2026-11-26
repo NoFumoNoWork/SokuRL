@@ -18,6 +18,7 @@ from soku_rl.policy.action63 import INDEX
 from soku_rl.policy.god.command_intents import SourceCommandCompiler
 from soku_rl.policy.god.package import ScriptPackage
 from soku_rl.rl.action63 import Action63Controller
+from soku_rl.rl.factual65_policy import Action65Controller
 from event_bc import private_game
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,11 +38,14 @@ def schedules(phase):
 def run_case(probe, compiler, name, decisions, horizon=120, repeat_period=None,
              single_delay=None, repeat_filter='all', neutral_prefix=0,
              composite_back_down=False, long6_button_offset=None,
-             hold_button6=False, preamble_motion=None, preamble_hold=None):
+             hold_button6=False, preamble_motion=None, preamble_hold=None,
+             forward_guard=False, forward_buffer_gap=13):
     probe.reset()
     probe.place('whiff', '5B')
     states = probe.snapshot()
-    controllers = [Action63Controller(compiler) for _ in states]
+    controllers = [(Action65Controller(compiler,forward_buffer_guard=True,
+                                       forward_buffer_gap=forward_buffer_gap)
+                    if forward_guard else Action63Controller(compiler)) for _ in states]
     if (neutral_prefix or composite_back_down or long6_button_offset is not None
             or hold_button6 or preamble_motion):
         for controller in controllers:
@@ -94,7 +98,8 @@ def run_case(probe, compiler, name, decisions, horizon=120, repeat_period=None,
                 applied = requested if not forced and controller.allows(request_index, state['character']) else None
                 controller.select(INDEX[applied or '5move'], state)
                 row['decisions'].append(dict(frame=state['frame'], requested=requested,
-                    applied=applied, forced_continuation=forced))
+                    applied=applied, forced_continuation=forced,
+                    airborne=bool(state['airborne'])))
             values = tuple(decode_action(controller.tick(state)).inputs)
             keys.append(values)
             row['frames'].append(dict(frame=state['frame'], action=state['action'], keys=values,
@@ -123,7 +128,8 @@ def main():
                                              'between236neutral', 'composite41',
                                              'long6', 'long6_after',
                                              'long6_edge', 'long6_holdb',
-                                             'preamble'), default='pilot')
+                                             'preamble', 'forward_guard',
+                                             'forward_guard_air', 'forward_guard_edge'), default='pilot')
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists() or not output.is_relative_to(ROOT/'rl/runs'):
@@ -183,6 +189,19 @@ def main():
                                            ('back214', ('4move', '214B')))
                   for suffix in ('baseline', 'prep0', 'prep2', 'prep4')]
                   if args.phase == 'preamble' else
+                 [(name, decisions, None, None, 'all') for name,decisions in (
+                     ('guard_cold236', ('236B',)),
+                     ('guard_forward6', ('6move', '236B')),
+                     ('guard_forward3', ('3move', '236B')),
+                     ('guard_airborne9', ('9move', '5move', '236B')),
+                     ('guard_forward6_back4', ('6move', '4move', '236B')),
+                     ('guard_forward6_gap12', ('6move', '5move', '5move', '5move', '236B')))]
+                  if args.phase == 'forward_guard' else
+                 [('guard_airborne9', ('9move', '5move', '236B'), None, None, 'all')]
+                  if args.phase == 'forward_guard_air' else
+                 [(f'guard_forward6_gap{gap}', ('6move','236B'), None, None, 'all')
+                  for gap in (14,15)]
+                  if args.phase == 'forward_guard_edge' else
                  [(name, decisions, None, None, 'all') for name, decisions in (
                      ('forward_back4_236', ('6move', '4move', '236B')),
                      ('forward_back2_down2_236', ('6move', '4move', '236B')),
@@ -236,7 +255,11 @@ def main():
                             long6_button_offset=long6_button_offset,
                             hold_button6=hold_button6,
                             preamble_motion=preamble_motion,
-                            preamble_hold=preamble_hold)
+                            preamble_hold=preamble_hold,
+                            forward_guard=args.phase in ('forward_guard','forward_guard_air',
+                                                         'forward_guard_edge'),
+                            forward_buffer_gap=(int(name.rsplit('gap',1)[1])
+                                                if args.phase == 'forward_guard_edge' else 13))
             file = output/f'{index:02d}-{name}.json.gz'
             with gzip.open(file, 'wt', encoding='utf-8') as stream:
                 json.dump(rows, stream)
@@ -248,6 +271,10 @@ def main():
                 hold_button6=hold_button6,
                 preamble_motion=preamble_motion,
                 preamble_hold_frames=preamble_hold,
+                forward_guard=args.phase in ('forward_guard','forward_guard_air',
+                                             'forward_guard_edge'),
+                forward_buffer_gap=(int(name.rsplit('gap',1)[1])
+                                    if args.phase == 'forward_guard_edge' else 13),
                 file=file.name,
                 sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
                 characters=[dict(character=row['character'], accepted=row['accepted'],

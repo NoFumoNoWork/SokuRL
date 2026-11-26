@@ -34,7 +34,7 @@ def control_state(observation, segment=0):
     player = current.players[0]
     return dict(frame=int(current.world['frame']), facing=int(player['dir']),
         action=int(player['act']), hitstop=int(player['hitstop']),
-        frame_flags=int(player['fflags']),segment=segment)
+        frame_flags=int(player['fflags']),airborne=bool(player['air']),segment=segment)
 
 
 class IntentController:

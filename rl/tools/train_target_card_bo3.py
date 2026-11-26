@@ -443,7 +443,9 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(lane_count)]
         raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit)
-        commands = TargetCardView(raw, interface, scripts, cast_penalties=dict.fromkeys(REJECTIONS, CAST_COST))
+        commands = TargetCardView(raw, interface, scripts,
+                                  cast_penalties=dict.fromkeys(REJECTIONS, CAST_COST),
+                                  forward_buffer_guard=getattr(args, 'forward_buffer_guard', False))
         view = SlotHistoryView(commands, books, terminals)
         if isinstance(model, Path):
             model = TargetCardPPO.load(model, env=view, device="cpu")
@@ -628,6 +630,10 @@ def run(args):
     named = read(args.named_model / "manifest.json")
     hashes = dict(base=sha256(args.named_model / "base.zip"), head=sha256(args.named_model / "card-head.pt"),
                   bridge=sha256(args.bridge), env=sha256(DEFAULT_ENV), seed=args.seed, cast_cost=CAST_COST)
+    if getattr(args, 'forward_buffer_guard', False):
+        hashes['forward_buffer_guard'] = dict(version='grounded_236_forward_wait_v1',
+            min_gap_frames=15,
+            source_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/factual65_policy.py'))
     if hashes["base"] != named["base_sha256"] or hashes["head"] != named["head_sha256"] or hashes["bridge"] != args.bridge_sha:
         raise ValueError("Named aBC or Bridge differs from the verified inputs")
     phases = EXPANDED_PHASES if args.expanded_roster else DEFAULT_PHASES
@@ -949,6 +955,8 @@ def main():
                         help='Opt-in 75/90/120F contact-gap credit and decision-count GAE')
     parser.add_argument('--guard-audit', action='store_true',
                         help='Diagnose native back input, block, guard crush and hits per small round')
+    parser.add_argument('--forward-buffer-guard', action='store_true',
+                        help='Grounded 236 waits only until prior 3/6/9 is at least 15F before its button')
     parser.add_argument('--matches', type=int, default=200)
     parser.add_argument('--oge-artifact', type=Path)
     parser.add_argument('--gradient-audit', action='store_true')

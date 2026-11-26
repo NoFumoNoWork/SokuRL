@@ -32,11 +32,12 @@ def main():
     parser.add_argument('--neutral-prefix', type=int, choices=(0, 12), required=True)
     parser.add_argument('--held-forward-before-b', type=int, choices=(0, 12), default=0)
     parser.add_argument('--preamble236-when-forward15', action='store_true')
+    parser.add_argument('--dynamic-forward-guard', action='store_true')
     parser.add_argument('--matches', type=int, default=6)
     parser.add_argument('--seed', type=int, default=2026122502)
     args = parser.parse_args()
     if sum((bool(args.neutral_prefix), bool(args.held_forward_before_b),
-            args.preamble236_when_forward15)) > 1:
+            args.preamble236_when_forward15, args.dynamic_forward_guard)) > 1:
         raise ValueError('Choose one opt-in 236B input recipe')
     output = args.output.resolve()
     if not 6 <= args.matches <= 24 or args.matches % 6 or output.exists():
@@ -76,17 +77,22 @@ def main():
         if action65.ACTIONS[index] == '236B':
             requested.append(dict(controller=id(self), frame=state['frame'],
                                   character=state['character'], recent_forward_age=recent_forward,
-                                  preamble_applied=preamble))
+                                  preamble_applied=preamble, airborne=state['airborne']))
         self.compiler._risk_preamble236 = preamble
         try:
-            return source_select(self, index, state)
+            result=source_select(self, index, state)
+            if action65.ACTIONS[index] == '236B' and args.dynamic_forward_guard:
+                stage=self.execution.player.queue[0]
+                requested[-1]['neutral_wait_frames']=(stage.frames if isinstance(stage,Keys)
+                    and stage.direction==5 and not stage.buttons else 0)
+            return result
         finally:
             self.compiler._risk_preamble236 = False
 
     def audited_tick(self, state):
         action = source_tick(self, state)
         keys = decode_action(action).inputs
-        direction = (6 if keys[0] * state['facing'] == 1 and keys[1] == 0 else 0)
+        direction = 6 if keys[0] * state['facing'] == 1 else 0
         submitted.setdefault(id(self), deque(maxlen=15)).append(
             (state['frame'], state['segment'], direction))
         return action
@@ -111,6 +117,8 @@ def main():
             '--passive-profile', 'corner_reactive_guard', '--matches', str(args.matches),
             '--frozen', '--lane-count', '6', '--round-limit', '7200',
             '--fixed-weather', 'clear', '--guard-audit']
+    if args.dynamic_forward_guard:
+        argv.append('--forward-buffer-guard')
     try:
         with (patch.object(sys, 'argv', argv),
               patch.object(action65.Action65Compiler, 'program', queued_program),
@@ -125,6 +133,7 @@ def main():
             audit = dict(status=report.get('status'), neutral_prefix_frames=args.neutral_prefix,
                          held_forward_before_b_frames=args.held_forward_before_b,
                          preamble236_when_forward15=args.preamble236_when_forward15,
+                         dynamic_forward_guard=args.dynamic_forward_guard,
                          source_checkpoint=str(args.checkpoint.resolve()),
                          source_checkpoint_sha256=digest(args.checkpoint),
                          bridge_sha256=bridge_sha, tool_sha256=digest(__file__),
