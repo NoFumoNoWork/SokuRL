@@ -32,7 +32,7 @@ from soku_rl.rl.card_use_accounting import CardUseAccounting
 from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
 from soku_rl.rl.cross_teaching import OriginalGodPolicy
 from soku_rl.rl.danger_contract import FIGHTER_WIDTH
-from soku_rl.rl.factual_history_ppo import FactualHistoryView
+from soku_rl.rl.factual_history_ppo import FactualHistoryPPO, FactualHistoryView
 from soku_rl.rl.factual65_policy import FORWARD_BUFFER_GAP, FORWARD_BUFFER_VERSION
 from soku_rl.rl.factual_no_attention import NoAttentionPPO
 from soku_rl.rl.fast_rollout import fast_runtime
@@ -42,8 +42,8 @@ from soku_rl.rl.pressure_curriculum import HoldBackPolicy, CornerPunishPolicy
 from soku_rl.rl.corner_guard_audit import CornerGuardAudit
 from soku_rl.rl.native_623_audit import Native623Audit
 from soku_rl.rl.source_stream import atomic_json
-from soku_rl.rl.target_card_ppo import (OBSERVATION_WIDTH, TargetCardPPO, TargetCardPolicy,
-                                      initialize_target_ppo)
+from soku_rl.rl.target_card_ppo import (OBSERVATION_WIDTH, SHARED_TARGET_CARD_ARCHITECTURE,
+                                      SharedTargetCardPPO, TargetCardPPO, initialize_target_ppo)
 from soku_rl.rl.target_card_view import PREPARE_CHOICES, REJECTIONS, TargetCardView
 from soku_rl.rl.ppo_gradient_audit import audit_gradients
 from soku_rl.rl.card_credit_audit import record_card_credit
@@ -154,7 +154,7 @@ def slot_matchups(episode, lanes):
 
 
 def full_mix_plan(arm):
-    """Thirty full-HP BO3s per arm: twenty God, ten passive, balanced seats."""
+    """Full-HP BO3 schedules with balanced seats within each opponent."""
     if arm == 'staged':
         return ((('MarisaGod', 20), ('MarisaPassive', 10)),
                 (tuple(('MarisaGod', seat) for seat in (0, 1, 0, 1, 0, 1)),
@@ -166,6 +166,10 @@ def full_mix_plan(arm):
                   ('MarisaGod', 0), ('MarisaGod', 1),
                   ('MarisaPassive', 0), ('MarisaPassive', 1)),),
                 ((5, 5, 5, 5, 5, 5),))
+    if arm == 'passive4':
+        lanes = tuple((role, seat) for role in ('MarisaPassive', 'MarisaPassive', 'MarisaGod')
+                      for seat in (0, 1))
+        return (((FULL_MIX_ROLE, 600),), (lanes,), ((100,) * 6,))
     raise ValueError('Known full-match comparison arm required')
 
 
@@ -248,15 +252,19 @@ class SlotAudit(Action63Audit):
         self.oge_observations, self.oge_actions = [], []
         self.card_credit = []
         self.credit_assignment = credit_assignment
+        self.role_decisions = Counter()
 
     def _on_rollout_start(self):
         super()._on_rollout_start()
+        self.role_decisions.clear()
         if self.credit_assignment is not None:
             self.credit_assignment.start_rollout()
 
     def _on_step(self):
         seen = self.seen
         keep_running = super()._on_step()
+        if self.report.get('phase_lane_plan'):
+            self.role_decisions.update(self.world.lanes[slot][0] for slot in self.raw.slots)
         if self.credit_assignment is not None:
             self.credit_assignment.record_step(self.model.rollout_buffer,self.raw.slots,
                 self.locals['actions'],self.locals['infos'])
@@ -448,8 +456,12 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                   cast_penalties=dict.fromkeys(REJECTIONS, CAST_COST),
                                   forward_buffer_guard=getattr(args, 'forward_buffer_guard', False))
         view = SlotHistoryView(commands, books, terminals)
+        shared_actor = report['inputs'].get('architecture') == SHARED_TARGET_CARD_ARCHITECTURE
+        model_class = SharedTargetCardPPO if shared_actor else TargetCardPPO
         if isinstance(model, Path):
-            model = TargetCardPPO.load(model, env=view, device="cpu")
+            model = model_class.load(model, env=view, device="cpu")
+            if type(model.policy) is not model_class.policy_type:
+                raise ValueError('Initial packed checkpoint policy does not match the named model')
             saved = read(Path(report.get("checkpoint", report.get("initial_checkpoint"))["path"]))
             if (model.num_timesteps, model._n_updates) != (saved["transitions"], saved["updates"]):
                 raise ValueError("Checkpoint PPO counters do not match its receipt")
@@ -465,9 +477,10 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 if model.policy.oge is not None:
                     model.policy.oge.enabled.zero_()
         elif model is None:
-            base = NoAttentionPPO.load(args.named_model / "base.zip", device="cpu")
+            base_class = FactualHistoryPPO if shared_actor else NoAttentionPPO
+            base = base_class.load(args.named_model / "base.zip", device="cpu")
             head = torch.load(args.named_model / "card-head.pt", map_location="cpu", weights_only=True)["head"]
-            model = initialize_target_ppo(base, head, view, args.seed)
+            model = initialize_target_ppo(base, head, view, args.seed, shared=shared_actor)
         else:
             model.n_envs = view.num_envs
             model.set_env(view)
@@ -475,7 +488,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         if getattr(args, 'guard_contact_credit', False):
             model.rollout_buffer.gae_per_decision = True
         model.set_logger(configure(str(args.output / f"scalars-{phase+1}"), ["csv"]))
-        history = ActualRecurrentHistory(replay_episode_state=TargetCardPolicy.replay_episode_state)
+        history = ActualRecurrentHistory(replay_episode_state=type(model.policy).replay_episode_state)
         credit_assignment = (CreditAssignmentAudit(args.output)
                              if getattr(args, 'credit_assignment_audit', False) else None)
         audit = SlotAudit(world, raw, args.output / "STOP", report, credit_assignment)
@@ -571,6 +584,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                          transitions=model.num_timesteps, updates=model._n_updates,
                                          frame_profile=dict(profile), gradients=gradients, oge_audit=oge_audit,
                                          card_credit=credit))
+            if explicit_quotas is not None:
+                report['cycles'][-1]['role_decisions'] = dict(audit.role_decisions)
             if ("checkpoint" not in report or report["checkpoint"]["completed"] < len(world.games)):
                 save(model, args.output, report)
             else:
@@ -629,8 +644,18 @@ def run(args):
     if any((p.info["name"] or "").lower() == "th123.exe" for p in psutil.process_iter(["name"])):
         raise RuntimeError("Native resources are occupied")
     named = read(args.named_model / "manifest.json")
+    shared_actor = named.get('architecture') == SHARED_TARGET_CARD_ARCHITECTURE
+    if shared_actor:
+        if (named.get('input_executor') != FORWARD_BUFFER_VERSION
+                or named.get('actor_lstms') != 1 or named.get('critic_lstms') != 1
+                or not args.forward_buffer_guard):
+            raise ValueError('bBBC requires the verified single Actor and pending 236 executor')
     hashes = dict(base=sha256(args.named_model / "base.zip"), head=sha256(args.named_model / "card-head.pt"),
                   bridge=sha256(args.bridge), env=sha256(DEFAULT_ENV), seed=args.seed, cast_cost=CAST_COST)
+    if shared_actor:
+        hashes.update(architecture=SHARED_TARGET_CARD_ARCHITECTURE,
+                      shared_policy_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/target_card_ppo.py'),
+                      shared_head_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/card_hand_residual.py'))
     if getattr(args, 'forward_buffer_guard', False):
         hashes['forward_buffer_guard'] = dict(version=FORWARD_BUFFER_VERSION,
             min_gap_frames=FORWARD_BUFFER_GAP,
@@ -664,7 +689,7 @@ def run(args):
     if full_mix_arm:
         if (lane_count != 6 or args.round_limit != 7200 or wins_required != 2 or
                 args.passive_profile != 'responsive_keepaway' or
-                args.fixed_weather != 'clear' or opponent_start_hp != 10000 or
+                (full_mix_arm != 'passive4' and args.fixed_weather != 'clear') or opponent_start_hp != 10000 or
                 opponent_start_edge or args.corner_opening_distance != 0 or
                 args.opponent_start_spirit_cap is not None or args.spirit_cap_recovery_loss or
                 args.opponent_spirit_coefficient or damage_goal is not None or
@@ -673,6 +698,8 @@ def run(args):
                 args.frozen or args.oge_artifact is not None or
                 args.initial_checkpoint is None):
             raise ValueError('Full-match comparison requires one verified six-lane Clear BO3 source')
+        if full_mix_arm == 'passive4' and not shared_actor:
+            raise ValueError('The 600-match b-series curriculum requires bBBC packed PPO')
         phases, lane_plans, lane_quotas = full_mix_plan(full_mix_arm)
     short_corner = (wins_required == 1 and args.passive_profile == 'corner_reactive_guard'
                     and getattr(args, 'single_role', None) == 'MarisaPassive'
@@ -845,14 +872,16 @@ def run(args):
             raise ValueError("Resume requires a matching stopped or failed run")
         checkpoint = prior.get("checkpoint")
         if checkpoint is None:
-            if prior["games"] or not initial or "initial_checkpoint" not in prior:
+            if prior["games"] or (not initial and not shared_actor) or (initial and "initial_checkpoint" not in prior):
                 raise ValueError("Zero-game resume requires an unchanged initial checkpoint")
-            source = prior["initial_checkpoint"]
-            if source["path"] != str(initial.resolve()) or sha256(source["path"]) != source["sha256"]:
-                raise ValueError("Initial checkpoint changed")
-            saved = read(initial)
-            if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
-                raise ValueError("Initial model or RNG changed")
+            saved = None
+            if initial:
+                source = prior["initial_checkpoint"]
+                if source["path"] != str(initial.resolve()) or sha256(source["path"]) != source["sha256"]:
+                    raise ValueError("Initial checkpoint changed")
+                saved = read(initial)
+                if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
+                    raise ValueError("Initial model or RNG changed")
         else:
             if sha256(checkpoint["path"]) != checkpoint["sha256"]:
                 raise ValueError("Checkpoint changed")
@@ -871,7 +900,7 @@ def run(args):
         target = stop_control.read()
         if target is not None and target <= len(report["games"]) and prior["status"] == "STOPPED":
             return
-        model = Path(saved["model"])
+        model = Path(saved["model"]) if saved is not None else None
     else:
         out.mkdir()
         if initial:
@@ -980,8 +1009,8 @@ def main():
                         help='Native opponent forfeit after this much real damage in a passive round')
     parser.add_argument('--passive-god-two-cycle', action='store_true',
                         help='300 responsive passive + 150 God, repeated twice')
-    parser.add_argument('--full-mix-arm', choices=('staged', 'mixed'),
-                        help='Opt-in 30-match same-source God/passive full-BO3 comparison')
+    parser.add_argument('--full-mix-arm', choices=('staged', 'mixed', 'passive4'),
+                        help='Full-BO3 comparison or bBBC 600-match four-passive/two-God course')
     parser.add_argument('--pause-between-stages', action='store_true',
                         help='Stop at each exact phase boundary for frozen retention evaluation')
     parser.add_argument("--world-seed-override", nargs=4, type=int, metavar=("PHASE0", "LANE0", "ORDINAL0", "SEED"),

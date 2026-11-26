@@ -26,7 +26,7 @@ def test_parallel_terminals_reserve_active_bo3s_before_reset(tmp_path, target, r
     vec.world = SimpleNamespace(
         step=lambda slots, _: {slot: (obs, {player: 0}, {player: slot < 2}, {player: False}, {player: info})
                                for slot in slots},
-        lanes=[("MarisaGod", 0)] * 4, context={0: {}, 1: {}}, card_counts={},
+        lanes=[("MarisaGod", 0)] * 4, context={0: {}, 1: {}}, card_counts={}, actors={0: None, 1: None},
         games=[None] * 54, game_offset=0, phase=0, counts=[13, 13, 14, 14], quotas=[25] * 4,
         reset_slots=lambda slots: assert_reset(slots, restarted),
     )
