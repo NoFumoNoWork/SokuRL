@@ -16,6 +16,28 @@ contracts. `sokurl_platform` owns game processes, native state/events, input
 execution, Reset and replay. The dependency direction is
 `rl -> sokurl_platform -> Bridge -> TH123`; RL does not contain another engine.
 
+For a frozen full-health Marisa BO3 with a shared target-card policy and a
+trained corner specialist, run the following from the repository root.
+Choose a fresh output directory under the configured storage root's
+`runs` directory. The evaluator plays three paired worlds from both seats.
+
+```powershell
+.\.venv\python.exe -B rl/run.py evaluate_corner_transfer NAMED_MODEL BRIDGE OUTPUT `
+    --initial-checkpoint GENERAL_JSON --corner-checkpoint SPECIALIST_JSON `
+    --corner-checkpoint-sha SPECIALIST_JSON_SHA256 --bridge-sha BRIDGE_SHA256 `
+    --single-role MarisaPassive --seed 2026112782
+```
+
+`MarisaGod` is also supported. At 1–500 opposing HP, within 100 units of the
+edge and 160 units of the learner, the specialist starts a fresh recurrent
+state for that lane. It selects actions until the opposing HP leaves that
+range or a new episode starts. The general policy keeps its own history
+throughout. Both use the general policy's pending-236 executor. The output
+contains the native BO3 ledger and a `corner-transfer.json` with source
+hashes and intervention counts. The checkpoints saved by the underlying
+trainer contain the general policy weights. Replaying the combination
+requires the specialist receipt as well.
+
 The current research question is how to retain useful recorded combat skills
 while PPO learns better timing, positioning and damage exchange. Two related
 investigations remain distinct:
