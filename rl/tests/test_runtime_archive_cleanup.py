@@ -61,7 +61,7 @@ def test_cannot_delete_arbitrary_dat(tmp_path,monkeypatch):
 def test_original_game_cannot_be_registered(tmp_path,monkeypatch):
     monkeypatch.setattr(storage,'STORAGE_ROOT',tmp_path/'external')
     game=tmp_path/'th123_jp';game.mkdir()
-    with pytest.raises(ValueError,match='P storage'):storage.register_cleanup(game)
+    with pytest.raises(ValueError,match='configured storage root'):storage.register_cleanup(game)
     assert not (game/'private-runtime-owner.json').exists()
 
 

@@ -15,11 +15,12 @@ from soku_rl.rl.danger_contract import ACTION63_CHARACTER_INDEX, ACTION63_CONTRO
 from soku_rl.rl.settlement_labels import SCHEMA as LABEL_SCHEMA, check_file, load_corrected_shard, read_json
 from soku_rl.rl.settlement_labels import sha256
 from soku_rl.rl.source_stream import atomic_json
+from soku_rl.rl.storage_paths import storage_root
 
 SCHEMA = 'native_event_features_ragged_v1'
 WIDTH = 1481
 CONTROL = 'NO_STUDENT_EXECUTOR_IN_RECORDED_TEACHER_GAME'
-SOURCE_STORAGE_ROOTS = tuple(Path('P:/SokuRL') / name for name in ('datasets', 'run-data', 'runs'))
+SOURCE_STORAGE_ROOTS = tuple(storage_root() / name for name in ('datasets', 'run-data', 'runs'))
 
 
 def source_metadata(root, entry):
@@ -30,7 +31,7 @@ def source_metadata(root, entry):
     artifact = (root / game['artifact_root']).resolve()
     allowed = (root, *(p.resolve() for p in SOURCE_STORAGE_ROOTS))
     if not all(any(path.is_relative_to(base) for base in allowed) for path in (source,artifact)):
-        raise ValueError('Source outside project and approved P data storage')
+        raise ValueError('Source outside project and configured data storage')
     check_file(source, game['source_sha256'])
     check_file(artifact / game.get('index_file', 'decisions.json.gz'), game['index_sha256'])
     binding, report = read_json(artifact / 'binding.json'), read_json(artifact / 'report.json')

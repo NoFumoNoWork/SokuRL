@@ -7,8 +7,9 @@ import os
 import sys
 import time
 import psutil
+from soku_rl.rl.storage_paths import storage_root
 
-STORAGE_ROOT = Path('P:/SokuRL')
+STORAGE_ROOT = storage_root()
 ARCHIVES = ('th123a.dat','th123b.dat','th123c.dat',
             'th105/th105a.dat','th105/th105b.dat','th105/th105c.dat')
 
@@ -32,7 +33,7 @@ def cleanup_archives(manifest):
     root=STORAGE_ROOT.resolve()
     protected=('runtime-templates','runtime-assets','datasets','run-data','model-support')
     if not game.is_relative_to(root) or game==root or any(game.is_relative_to(root/name) for name in protected):
-        raise ValueError('Only owned disposable P-storage games may be cleaned')
+        raise ValueError('Only owned disposable games under the configured storage root may be cleaned')
     if spec['schema']!='private_game_archives_v1' or Path(spec['game']).resolve()!=game:
         raise ValueError('Private game ownership manifest mismatch')
     if owner_alive(spec['owner']) and not spec.get('owner_completed',False):return 'OWNER_RUNNING'
@@ -62,7 +63,7 @@ def register_cleanup(game,owner_pid=None):
     game=Path(game).resolve()
     root=STORAGE_ROOT.resolve()
     if not game.is_relative_to(root) or game==root:
-        raise ValueError('Private cleanup registration requires P storage')
+        raise ValueError('Private cleanup registration requires the configured storage root')
     if game.is_relative_to((STORAGE_ROOT/'runtime-templates').resolve()):return
     if any(game.is_relative_to(root/name) for name in ('runtime-assets','datasets','run-data','model-support')):
         raise ValueError('Cannot register data or shared assets as a disposable game')
@@ -147,7 +148,7 @@ def game_destination(target, project):
     if target.is_relative_to(external):
         return target, None
     if not target.is_relative_to(local) or target == local:
-        raise ValueError('Private games require rl/runs or P:/SokuRL storage')
+        raise ValueError('Private games require rl/runs or the configured storage root')
     return external / 'runtime-games' / target.relative_to(local), target
 
 

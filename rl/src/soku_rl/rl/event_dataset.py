@@ -52,7 +52,8 @@ def load_game(root, game):
     root = Path(root).resolve()
     source = (root/game['source_manifest']).resolve()
     artifact = (root/game['artifact_root']).resolve()
-    allowed = (root, *(Path('P:/SokuRL', name).resolve() for name in ('datasets', 'run-data', 'runs')))
+    from .storage_paths import storage_root
+    allowed = (root, *((storage_root() / name).resolve() for name in ('datasets', 'run-data', 'runs')))
     if not all(any(path.is_relative_to(base) for base in allowed) for path in (source, artifact)):
         raise ValueError('Dataset source outside project storage')
     index_path = artifact/game.get('index_file', 'decisions.json.gz')

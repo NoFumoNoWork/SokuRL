@@ -643,7 +643,9 @@ def run_stages(model, args, report, episode, interface, scripts, game, stop_cont
             if game.exists():
                 reopen_private_game(game, args.output)
             else:
-                private_game(ROOT / "rl/runs/post-reboot-startup-20261101/game", game, bridge=args.bridge)
+                template = Path(os.environ.get(
+                    "SOKURL_GAME_TEMPLATE", ROOT / "rl/runs/post-reboot-startup-20261101/game"))
+                private_game(template, game, bridge=args.bridge)
             configure_game(str(game))
             # Each stage closes its own native batch. The learner retains the
             # private archive registration for its entire runtime.
@@ -660,8 +662,9 @@ def run_stages(model, args, report, episode, interface, scripts, game, stop_cont
 
 def run(args):
     out = args.output = args.output.resolve()
-    if not out.is_relative_to(Path("P:/SokuRL/runs").resolve()) or out.exists() != args.resume:
-        raise ValueError("Use a new isolated P output, or --resume the failed training")
+    from runtime_storage import STORAGE_ROOT
+    if not out.is_relative_to((STORAGE_ROOT / "runs").resolve()) or out.exists() != args.resume:
+        raise ValueError("Use an isolated output under the configured storage root, or --resume it")
     if any((p.info["name"] or "").lower() == "th123.exe" for p in psutil.process_iter(["name"])):
         raise RuntimeError("Native resources are occupied")
     named = read(args.named_model / "manifest.json")

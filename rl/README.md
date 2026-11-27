@@ -2,6 +2,14 @@
 
 ## Overview
 
+Set `SOKURL_STORAGE_ROOT` to an absolute directory for private game copies,
+immutable game-archive caches, datasets and run output. The mixed BO3 trainer
+writes under its `runs` subdirectory. On Windows, an existing legacy
+`P:/SokuRL` directory remains the default. Otherwise the default is
+`rl/runs/storage` in this checkout. Set `SOKURL_GAME_TEMPLATE` to a complete
+game template inside this checkout or the configured storage root. The template
+must include TH123 and the six archives used by the private runtime.
+
 SokuRL trains fighting-game policies in the original **TH123 1.10a** engine.
 This module owns observations, rewards, opponents, BC/PPO, evaluation and model
 contracts. `sokurl_platform` owns game processes, native state/events, input

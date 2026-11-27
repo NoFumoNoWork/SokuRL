@@ -95,18 +95,18 @@ def index(args):
 
 
 def private_game(template,target,*,bridge=None):
-    """Keep private game bytes on P; local callers get a directory junction."""
+    """Keep private game bytes in the configured store; local callers get a junction."""
     from runtime_storage import STORAGE_ROOT, game_destination, link_directory, register_cleanup, bind_private_th105
     template=Path(template).resolve()
     if not any(template.is_relative_to(p.resolve()) for p in (ROOT,STORAGE_ROOT)) or not (template/'th123.exe').is_file():
-        raise ValueError('Existing project or P-storage game template required')
+        raise ValueError('Existing project or configured-storage game template required')
     target,alias=game_destination(target,ROOT)
     if not target.resolve().is_relative_to(STORAGE_ROOT.resolve()):
-        raise ValueError('Private game target escaped P storage')
+        raise ValueError('Private game target escaped the configured storage root')
     if target.exists() or (alias is not None and alias.exists()):
         raise ValueError('Fresh private game directory required')
     target.parent.mkdir(parents=True,exist_ok=True)
-    if shutil.disk_usage(target.parent).free<8*1024**3:raise RuntimeError('P storage reserve below8GiB')
+    if shutil.disk_usage(target.parent).free<8*1024**3:raise RuntimeError('Storage reserve below 8 GiB')
     def copy_asset(src,dst):
         source=Path(src)
         immutable=(source.parent==template and source.name.lower() in {'th123a.dat','th123b.dat','th123c.dat'}) or (

@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def reopen_private_game(game, evidence):
     """Restore only hash-identified immutable archives of a finished private run."""
     import psutil
-    from runtime_storage import ARCHIVES, owner_alive, file_hash, register_cleanup, bind_private_th105
+    from runtime_storage import ARCHIVES, STORAGE_ROOT, owner_alive, file_hash, register_cleanup, bind_private_th105
     marker = game/'private-runtime-owner.json'
     spec = json.loads(marker.read_text())
     if owner_alive(spec['owner']):
@@ -34,7 +34,7 @@ def reopen_private_game(game, evidence):
     for name,digest in spec['archives'].items():
         if name not in ARCHIVES: raise ValueError('Unexpected archive path')
         target=game/name
-        cache=Path('P:/SokuRL/runtime-assets')/digest/Path(name).name
+        cache=STORAGE_ROOT/'runtime-assets'/digest/Path(name).name
         if not target.exists():
             if file_hash(cache)!=digest: raise RuntimeError('Immutable cache hash differs')
             os.link(cache,target)
@@ -70,11 +70,12 @@ def main():
     ap.add_argument('--default-off', action='store_true')
     ap.add_argument('--verify-reset', action='store_true', help='Fresh reset completed BO3 in the same PID')
     args = ap.parse_args()
+    from runtime_storage import STORAGE_ROOT
     if not all(1 <= x <= 10000 for x in (args.student_hp, args.opponent_hp)):
         raise ValueError('Positive test HP required')
     out = args.output.resolve()
-    if out.exists() or not out.is_relative_to(Path('P:/SokuRL').resolve()):
-        raise ValueError('Fresh P storage output required')
+    if out.exists() or not out.is_relative_to(STORAGE_ROOT.resolve()):
+        raise ValueError('Fresh output under the configured storage root required')
     out.mkdir(parents=True)
     (out/'smoke-source.py').write_bytes(Path(__file__).read_bytes())
     report = dict(status='PREPARING', training_updates=0, seat=args.seat,
@@ -83,11 +84,13 @@ def main():
     try:
         game = args.prepared_game.resolve() if args.prepared_game else out/'game'
         if args.prepared_game:
-            if not game.is_relative_to(Path('P:/SokuRL').resolve()) or (game/'modules/SokuRLBridge/SokuRLBridge.dll').read_bytes()!=args.bridge.read_bytes():
+            if not game.is_relative_to(STORAGE_ROOT.resolve()) or (game/'modules/SokuRLBridge/SokuRLBridge.dll').read_bytes()!=args.bridge.read_bytes():
                 raise ValueError('Prepared private game DLL differs')
             reopen_private_game(game,out)
         else:
-            private_game(ROOT/'rl/runs/post-reboot-startup-20261101/game', game, bridge=args.bridge)
+            template = Path(os.environ.get(
+                'SOKURL_GAME_TEMPLATE', ROOT/'rl/runs/post-reboot-startup-20261101/game'))
+            private_game(template, game, bridge=args.bridge)
         os.environ.update(SOKURL_GAME_DIR=str(game), SOKURL_TRAINING_BO3='0' if args.default_off else '1',
                           SOKURL_NATIVE_INPUT_COUNTERS='1', SOKURL_IDLE_WAIT='1',
                           SOKURL_MUTE_AUDIO='1', SOKURL_COMBAT_EVENTS='1')
