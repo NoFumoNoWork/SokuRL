@@ -168,3 +168,27 @@ def test_decision_count_gae_reduces_but_does_not_eliminate_delayed_credit():
     buffer.compute_returns_and_advantage(torch.zeros(1), np.ones(1))
     assert buffer.advantages[0, 0] == pytest.approx(decision[0, 0])
     assert buffer.returns[0, 0] == pytest.approx(-.2)
+
+
+def test_threshold_attack_credit_and_first_recovery():
+    from soku_rl.rl.guard_spirit_credit import ThresholdGuardCredit
+    ledger = ThresholdGuardCredit()
+
+    def tick(spirit, *events, terminal=False):
+        return ledger.step(spirit=spirit, maximum=800, action=0, opponent_action=0,
+                           events=events, learner_seat=0, terminal=terminal)
+
+    def contact(instance, before, after):
+        return dict(block(before, after), attack_instance=instance)
+
+    tick(800)
+    assert tick(600, contact(1, 800, 600))[0] == 0
+    assert tick(580, contact(2, 600, 580))[0] == 0
+    assert tick(579, contact(1, 580, 579))[0] == pytest.approx(.0025)
+    assert tick(379, contact(2, 579, 379))[0] == pytest.approx(.0025)
+    # A one-point rise before another block is visible even though net spirit falls.
+    assert tick(360, contact(1, 380, 360))[0] == pytest.approx(-.005)
+    assert tick(361)[0] == 0
+    _, summary = tick(361, terminal=True)
+    assert summary['qualifying_attacks'] == summary['revoked_awards'] == 2
+    assert summary['reward_total'] == 0

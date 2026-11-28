@@ -18,7 +18,7 @@ from .bo3_native_adapter import NativeBO3Adapter
 from .bo3_result_reward import BO3ResultReward, BO3ResultRewardConfig
 from .pressure_curriculum import spirit_potential
 from .pressure_signed import signed_spirit
-from .guard_spirit_credit import GuardSpiritCredit, GuardContactCredit, GuardCreditConfig
+from .guard_spirit_credit import GuardSpiritCredit, GuardContactCredit, GuardCreditConfig, ThresholdGuardCredit
 
 RESULT_REWARD = BO3ResultRewardConfig(-10000., 10000., -10000., 10000.)
 LANES = (("MarisaGod", 0), ("MarisaGod", 1),
@@ -88,7 +88,8 @@ class BO3FrameAccounting:
         self.round_opponent_spirit_total = 0.
         if guard_spirit_credit and guard_contact_credit:
             raise ValueError('Choose one guard credit settlement rule')
-        self.guard_credit = (GuardContactCredit(GuardCreditConfig()) if guard_contact_credit
+        self.guard_credit = (ThresholdGuardCredit() if guard_contact_credit == 'threshold'
+                             else GuardContactCredit(GuardCreditConfig()) if guard_contact_credit
                              else GuardSpiritCredit(GuardCreditConfig()) if guard_spirit_credit
                              else None)
         self.guard_credit_total = self.round_guard_credit_total = 0.

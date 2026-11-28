@@ -246,3 +246,68 @@ class GuardContactCredit:
                     guard_crushes=self.crushes, closed_contact_gaps=self.closed_gaps,
                     outstanding=self.pending, reward_total=self.credit-self.gap_debit
                     +self.refund+self.bonus)
+
+class ThresholdGuardCredit:
+    """Award once per attack instance over 200; revoke all chip credit on regeneration."""
+
+    threshold = 200
+
+    def __init__(self, config=GuardCreditConfig()):
+        self.config = config
+        self.per_attack = self.threshold * config.per_spirit
+        self.clear()
+
+    def clear(self):
+        self.previous_spirit = self.previous_max = None
+        self.attack_losses = {}
+        self.outstanding_count = self.awards = self.revoked = 0
+        self.block_spirit = self.contacts = self.crushes = 0
+        self.bonus = 0.
+
+    def step(self, *, spirit, maximum, action, opponent_action, events, learner_seat, terminal=False):
+        if not 0 <= spirit <= maximum <= 1000 or learner_seat not in (0, 1):
+            raise ValueError('Invalid opponent spirit or learner seat')
+        level = self.previous_spirit
+        previous_revoked, previous_awards, previous_bonus = self.revoked, self.awards, self.bonus
+        crush_state = (self.previous_max is not None and maximum < self.previous_max
+                       and opponent_action in (143, 145))
+        blocked = False
+        for e in events:
+            if (e.get('hit_or_block') != 'BLOCK' or e.get('attacker_seat') != learner_seat
+                    or e.get('defender_seat') != 1-learner_seat):
+                continue
+            before, after = (max(0, v-65536 if v >= 32768 else v)
+                             for v in (e['spirit_before'], e['spirit_after']))
+            if level is not None and before > level:
+                self.revoked += self.outstanding_count
+                self.outstanding_count = 0
+            loss = before if crush_state and after > before else max(0, before-after)
+            level = after
+            self.block_spirit += loss
+            self.contacts += 1
+            blocked = True
+            instance = e.get('attack_instance')
+            if instance and loss:
+                old = self.attack_losses.get(instance, 0)
+                self.attack_losses[instance] = old + loss
+                if old <= self.threshold < old + loss:
+                    self.awards += 1
+                    self.outstanding_count += 1
+        if crush_state and blocked:
+            self.bonus += (self.previous_max-maximum)/200 * self.config.crush_bonus
+            self.crushes += 1
+        elif level is not None and spirit > level:
+            self.revoked += self.outstanding_count
+            self.outstanding_count = 0
+        self.previous_spirit, self.previous_max = spirit, maximum
+        delta = ((self.awards-previous_awards - (self.revoked-previous_revoked))*self.per_attack
+                 + self.bonus-previous_bonus)
+        if not terminal:
+            return delta, None
+        summary = dict(confirmed_block_spirit=self.block_spirit, confirmed_block_contacts=self.contacts,
+                       qualifying_attacks=self.awards, revoked_awards=self.revoked,
+                       provisional_credit=self.awards*self.per_attack, recovery_debit=self.revoked*self.per_attack,
+                       guard_crush_bonus=self.bonus, guard_crushes=self.crushes,
+                       reward_total=self.outstanding_count*self.per_attack+self.bonus)
+        self.clear()
+        return delta, summary
