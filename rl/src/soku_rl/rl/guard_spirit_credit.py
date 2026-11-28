@@ -247,10 +247,12 @@ class GuardContactCredit:
                     outstanding=self.pending, reward_total=self.credit-self.gap_debit
                     +self.refund+self.bonus)
 
+
 class ThresholdGuardCredit:
-    """Award once per attack instance over 200; revoke all chip credit on regeneration."""
+    """Revoke outstanding chip credit after more than 50 spirit regenerates in a gap."""
 
     threshold = 200
+    recovery_tolerance = 50
 
     def __init__(self, config=GuardCreditConfig()):
         self.config = config
@@ -260,9 +262,16 @@ class ThresholdGuardCredit:
     def clear(self):
         self.previous_spirit = self.previous_max = None
         self.attack_losses = {}
+        self.gap_recovery = 0
         self.outstanding_count = self.awards = self.revoked = 0
         self.block_spirit = self.contacts = self.crushes = 0
         self.bonus = 0.
+
+    def record_recovery(self, rise):
+        self.gap_recovery += max(0, rise)
+        if self.gap_recovery > self.recovery_tolerance:
+            self.revoked += self.outstanding_count
+            self.outstanding_count = 0
 
     def step(self, *, spirit, maximum, action, opponent_action, events, learner_seat, terminal=False):
         if not 0 <= spirit <= maximum <= 1000 or learner_seat not in (0, 1):
@@ -278,10 +287,11 @@ class ThresholdGuardCredit:
                 continue
             before, after = (max(0, v-65536 if v >= 32768 else v)
                              for v in (e['spirit_before'], e['spirit_after']))
-            if level is not None and before > level:
-                self.revoked += self.outstanding_count
-                self.outstanding_count = 0
+            if level is not None:
+                self.record_recovery(before-level)
             loss = before if crush_state and after > before else max(0, before-after)
+            if loss:
+                self.gap_recovery = 0
             level = after
             self.block_spirit += loss
             self.contacts += 1
@@ -296,9 +306,8 @@ class ThresholdGuardCredit:
         if crush_state and blocked:
             self.bonus += (self.previous_max-maximum)/200 * self.config.crush_bonus
             self.crushes += 1
-        elif level is not None and spirit > level:
-            self.revoked += self.outstanding_count
-            self.outstanding_count = 0
+        elif level is not None:
+            self.record_recovery(spirit-level)
         self.previous_spirit, self.previous_max = spirit, maximum
         delta = ((self.awards-previous_awards - (self.revoked-previous_revoked))*self.per_attack
                  + self.bonus-previous_bonus)

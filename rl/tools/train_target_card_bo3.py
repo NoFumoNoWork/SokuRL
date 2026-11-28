@@ -849,7 +849,8 @@ def run(args):
                                               gae_lambda_unit='decision')
         if contact_credit == 'threshold':
             hashes['guard_contact_credit'] = dict(per_attack_strictly_over=200, reward=.0025,
-                                                  recovery='revoke_all_on_first_rise', gae_lambda_unit='decision')
+                                                  recovery='revoke_all_after_gap_recovery', recovery_tolerance=50,
+                                                  gae_lambda_unit='decision')
         hashes['guard_contact_credit_source'] = {
             name: sha256(ROOT / path) for name, path in (
                 ('ledger', 'rl/src/soku_rl/rl/guard_spirit_credit.py'),
@@ -1031,7 +1032,7 @@ def main():
                         help='Opt-in 75/90/120F contact-gap credit and decision-count GAE')
     contact_mode.add_argument('--threshold-guard-credit', dest='guard_contact_credit',
                               action='store_const', const='threshold',
-                              help='Reward one native attack over 200 guard spirit; revoke on first regeneration')
+                              help='Reward one native attack over 200 guard spirit; revoke after over 50 recovery between depleting blocks')
     parser.add_argument('--guard-audit', action='store_true',
                         help='Diagnose native back input, block, guard crush and hits per small round')
     parser.add_argument('--forward-buffer-guard', action='store_true',
