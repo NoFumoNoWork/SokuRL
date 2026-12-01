@@ -310,7 +310,8 @@ class SlotAudit(Action63Audit):
 
 def completed_start_hp_patches(games, patches):
     completed = {(row['lane_id'], row['context']['native_pid'], row['context']['native_segment'])
-                 for row in games if row['context'].get('opponent_start_hp', 10000) != 10000}
+                 for row in games if row['context'].get('opponent_start_hp', 10000) != 10000
+                 or row.get('corner_break_task') is not None}
     return [patch for patch in patches
             if (patch['slot'], patch['pid'], patch['segment']) in completed]
 
@@ -353,8 +354,21 @@ def summarize(games, phases=DEFAULT_PHASES, wins_required=2):
     return result
 
 
+def summarize_corner_break(games):
+    episodes = [game['corner_break_task'] for game in games]
+    successes = [row for row in episodes if row['crush_frame'] is not None]
+    n, s = len(episodes), len(successes)
+    return dict(episodes=n, first_breaks=s, first_break_rate=s/n if n else None,
+                reasons=dict(Counter(row['reason'] for row in episodes)),
+                mean_frames_to_first_break=sum(row['break_elapsed_frames'] for row in successes)/s if s else None,
+                mean_first_combo_hp_per_break=sum(row['first_combo_hp'] for row in successes)/s if s else None,
+                mean_damage_hp_per_break=sum(row['damage_hp'] for row in successes)/s if s else None,
+                episodes_with_second_break=sum(row['additional_crushes'] > 0 for row in successes))
+
+
 def stage(model, args, report, phase, episode, interface, scripts, game, stop_control):
     role, budget = report.get("phase_plan", DEFAULT_PHASES)[phase]
+    corner_task = getattr(args, 'corner_break_task', False)
     lane_count = getattr(args, "lane_count", 4)
     lane_plan = report.get('phase_lane_plan')
     lanes = (tuple(tuple(binding) for binding in lane_plan[phase]) if lane_plan is not None
@@ -440,7 +454,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          spirit_cap_recovery_loss=getattr(args, 'spirit_cap_recovery_loss', False),
                          opponent_spirit_coefficient=getattr(args, 'opponent_spirit_coefficient', 0.),
                          guard_spirit_credit=getattr(args, 'guard_spirit_credit', False),
-                         guard_contact_credit=getattr(args, 'guard_contact_credit', False))
+                         guard_contact_credit=getattr(args, 'guard_contact_credit', False),
+                         corner_break_task=corner_task)
     batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = (
         True, False, getattr(args, 'fixed_weather', None))
@@ -462,6 +477,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          world_seed_overrides={(lane, ordinal): seed for idx, lane, ordinal, seed
                                                in report.get("world_seed_overrides", ()) if idx == phase})
         world.damage_goal_hp = damage_goal
+        world.corner_break_task = corner_task
         world.opponent_start_hp = getattr(args, 'opponent_start_hp', 10000)
         world.opponent_start_edge = getattr(args, 'opponent_start_edge', False)
         world.corner_opening_distance = getattr(args, 'corner_opening_distance', 0)
@@ -470,7 +486,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit if role_goal is None else None,
                      role_goal=role_goal)
         commands = TargetCardView(raw, interface, scripts,
-                                  cast_penalties=dict.fromkeys(REJECTIONS, CAST_COST),
+                                  cast_penalties=dict.fromkeys(REJECTIONS, 0. if corner_task else CAST_COST),
+                                  mask_opponent_hp=corner_task,
                                   forward_buffer_guard=getattr(args, 'forward_buffer_guard', False))
         view = SlotHistoryView(commands, books, terminals)
         shared_actor = report['inputs'].get('architecture') == SHARED_TARGET_CARD_ARCHITECTURE
@@ -502,7 +519,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             model.n_envs = view.num_envs
             model.set_env(view)
             model.reset_live_buffer()
-        if getattr(args, 'guard_contact_credit', False):
+        if corner_task or getattr(args, 'guard_contact_credit', False):
             model.rollout_buffer.gae_per_decision = True
         model.set_logger(configure(str(args.output / f"scalars-{phase+1}"), ["csv"]))
         history = ActualRecurrentHistory(replay_episode_state=type(model.policy).replay_episode_state)
@@ -588,7 +605,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 model.n_envs = view.num_envs
                 model.set_env(view)
                 model.reset_live_buffer()
-                if getattr(args, 'guard_contact_credit', False):
+                if corner_task or getattr(args, 'guard_contact_credit', False):
                     model.rollout_buffer.gae_per_decision = True
                 model._last_obs, model._last_episode_starts = retained
                 history.refresh(model)
@@ -646,6 +663,8 @@ def run_stages(model, args, report, episode, interface, scripts, game, stop_cont
                 template = Path(os.environ.get(
                     "SOKURL_GAME_TEMPLATE", ROOT / "rl/runs/post-reboot-startup-20261101/game"))
                 private_game(template, game, bridge=args.bridge)
+            if getattr(args, 'corner_break_task', False):
+                (game / 'replay').mkdir(exist_ok=True)
             configure_game(str(game))
             # Each stage closes its own native batch. The learner retains the
             # private archive registration for its entire runtime.
@@ -662,6 +681,7 @@ def run_stages(model, args, report, episode, interface, scripts, game, stop_cont
 
 def run(args):
     out = args.output = args.output.resolve()
+    corner_task = getattr(args, 'corner_break_task', False)
     from runtime_storage import STORAGE_ROOT
     if not out.is_relative_to((STORAGE_ROOT / "runs").resolve()) or out.exists() != args.resume:
         raise ValueError("Use an isolated output under the configured storage root, or --resume it")
@@ -675,7 +695,14 @@ def run(args):
                 or not args.forward_buffer_guard):
             raise ValueError('bBBC requires the verified single Actor and pending 236 executor')
     hashes = dict(base=sha256(args.named_model / "base.zip"), head=sha256(args.named_model / "card-head.pt"),
-                  bridge=sha256(args.bridge), env=sha256(DEFAULT_ENV), seed=args.seed, cast_cost=CAST_COST)
+                  bridge=sha256(args.bridge), env=sha256(DEFAULT_ENV), seed=args.seed,
+                  cast_cost=0. if corner_task else CAST_COST)
+    if corner_task:
+        hashes['corner_break_task'] = dict(break_frames=600, damage_frames=600,
+            opponent_max_spirit=1000, opponent_hp_mask=10000,
+            threshold_over=200, recovery_over=50, gae_lambda_unit='decision',
+            source_sha256={name:sha256(ROOT / 'rl/src/soku_rl/rl' / name) for name in (
+                'corner_break_task.py', 'guard_spirit_credit.py', 'target_card_view.py')})
     if shared_actor:
         hashes.update(architecture=SHARED_TARGET_CARD_ARCHITECTURE,
                       shared_policy_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/target_card_ppo.py'),
@@ -756,7 +783,7 @@ def run(args):
     frozen_responsive_corner = (args.passive_profile == 'responsive_keepaway'
                                 and getattr(args, 'frozen', False) and opponent_start_edge)
     if (opponent_start_edge != (edge_profile or frozen_responsive_corner)
-            or (opponent_start_edge and opponent_start_hp != 500)):
+            or (opponent_start_edge and opponent_start_hp != 500 and not corner_task)):
         raise ValueError('Corner hold-back requires 500 HP and native board-edge placement')
     corner_opening_distance = getattr(args, 'corner_opening_distance', 0)
     if (corner_opening_distance not in (0, 600)
@@ -784,7 +811,7 @@ def run(args):
             getattr(args, 'single_role', None) == 'MarisaPassive' and
             (damage_goal == 10000 or short_corner) and corner_opening_distance == 600):
         raise ValueError('800-cap recovery course requires the 500-HP reactive corner setup')
-    if wins_required == 1 and not ((short_corner or frozen_responsive_short) and damage_goal is None and
+    if wins_required == 1 and not corner_task and not ((short_corner or frozen_responsive_short) and damage_goal is None and
                                    opponent_start_hp == 500 and opponent_start_edge and
                                    corner_opening_distance == 600 and
                                    ((spirit_cap == 800 and cap_loss and args.round_limit == 7200)
@@ -982,7 +1009,10 @@ def run(args):
                     else sum(row["role"] == "MarisaPassive" for row in report["games"]))
         if not stopped and finished != target:
             raise RuntimeError(f"Expected exactly {target} completed matches")
-        report["phase_summary"] = summarize(report["games"], phases, wins_required)
+        if corner_task:
+            report["corner_break_summary"] = summarize_corner_break(report["games"])
+        else:
+            report["phase_summary"] = summarize(report["games"], phases, wins_required)
         report["status"] = "STOPPED" if stopped or args.stop_at is not None else "COMPLETE"
         if args.stop_at is not None:
             report["requested_stop_at"] = args.stop_at
@@ -997,7 +1027,7 @@ def run(args):
         atomic_json(out / "report.json", report)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog='Atomically replace OUTPUT/stop-at.json with {"stop_at": 60} to stop at a cumulative '
@@ -1068,7 +1098,11 @@ def main():
                         help='Stop at each exact phase boundary for frozen retention evaluation')
     parser.add_argument("--world-seed-override", nargs=4, type=int, metavar=("PHASE0", "LANE0", "ORDINAL0", "SEED"),
                         help="Replace just one unfinished match's world seed; persist in the run ledger")
-    run(parser.parse_args())
+    return parser
+
+
+def main():
+    run(build_parser().parse_args())
 
 
 if __name__ == "__main__":

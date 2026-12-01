@@ -103,7 +103,7 @@ def test_raw_round_not_replaced_and_lifecycle_faults_not_losses():
 def test_synthetic_opponent_forfeit_not_mislabelled_as_combat_win():
     adapter = NativeBO3Adapter(0)
     adapter.observe(*facts())
-    with pytest.raises(ContinuityError, match='pending timeout'):
+    with pytest.raises(ContinuityError, match='requires a pending curriculum forfeit'):
         adapter.observe(*facts(10, native_round=1, scores=(1, 0), hp=(10000, 0)),
                         synthetic_hp_zero=True)
 

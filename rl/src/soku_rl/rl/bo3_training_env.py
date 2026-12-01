@@ -15,6 +15,7 @@ from soku_rl.env.wrappers.learning import LearningEpisode
 from soku_rl.pomg import Outcome
 from .bo3_contract import BO3Config
 from .bo3_native_adapter import NativeBO3Adapter
+from .corner_break_task import CornerBreakTask
 from .bo3_result_reward import BO3ResultReward, BO3ResultRewardConfig
 from .pressure_curriculum import spirit_potential
 from .pressure_signed import signed_spirit
@@ -176,7 +177,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                  opponent_start_edge=False, corner_opening_distance=0, wins_required=2,
                  opponent_start_spirit_cap=None, spirit_cap_recovery_loss=False,
                  opponent_spirit_coefficient=0., guard_spirit_credit=False,
-                 guard_contact_credit=False):
+                 guard_contact_credit=False, corner_break_task=False):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -189,7 +190,14 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
 
     if type(opponent_start_hp) is not int or not 1 <= opponent_start_hp <= 10000:
         raise ValueError('Opponent start HP must be an integer in 1..10000')
-    if opponent_start_spirit_cap not in (None, 800):
+    if corner_break_task:
+        if (round_limit is not None or wins_required != 1 or opponent_start_hp != 10000
+                or not opponent_start_edge or corner_opening_distance != 600
+                or opponent_start_spirit_cap is not None or spirit_cap_recovery_loss
+                or damage_goal_hp is not None or opponent_spirit_coefficient
+                or guard_spirit_credit or guard_contact_credit):
+            raise ValueError('Corner break task requires its full-health opening and exclusive accounting')
+    elif opponent_start_spirit_cap not in (None, 800):
         raise ValueError('This opt-in curriculum supports only the verified 800 spirit cap')
     if type(spirit_cap_recovery_loss) is not bool or (spirit_cap_recovery_loss and
                                                      opponent_start_spirit_cap != 800):
@@ -197,7 +205,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
     spirit_potential(800, opponent_spirit_coefficient, 800)
     if opponent_spirit_coefficient and not spirit_cap_recovery_loss:
         raise ValueError('Opponent spirit shaping requires the bounded 800-cap opening')
-    if type(opponent_start_edge) is not bool or (opponent_start_edge and opponent_start_hp == 10000):
+    if type(opponent_start_edge) is not bool or (
+            opponent_start_edge and opponent_start_hp == 10000 and not corner_break_task):
         raise ValueError('Edge placement requires explicitly reduced opponent HP')
     if (type(corner_opening_distance) is not int
             or corner_opening_distance not in (0, 600)
@@ -214,6 +223,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
             self.hp_patches = []
             self.hp_patched_round = {}
             self.hp_patch_receipts = {}
+            self.corner_break_task = corner_break_task
+            self.corner_tasks = {}
 
         def _observe(self, slot, raw, dropped, *, snapshot_validated=False):
             pid = self.processes[slot].pid
@@ -227,7 +238,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
             if int(raw.frameId) == 0:
                 self.hp_patched_round.pop(slot, None)
                 self.hp_patch_receipts.pop(slot, None)
-            if opponent_start_hp != 10000 and status.phase == 'battle':
+            if (opponent_start_hp != 10000 or corner_break_task) and status.phase == 'battle':
                 round_id = int(raw.roundId)
                 if self.hp_patched_round.get(slot) != round_id:
                     hp = (int(raw.p1.hp), int(raw.p2.hp))
@@ -250,7 +261,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                             target.x = 1240. if seat == 0 else 40.
                             target.y = target.speedX = target.speedY = 0.
                             target.facing = -1 if seat == 0 else 1
-                        place_learner = bool(corner_opening_distance and int(raw.frameId) != 0)
+                        place_learner = bool(corner_opening_distance and
+                                             (int(raw.frameId) != 0 or corner_break_task))
                         if place_learner:
                             learner.x = 640.
                             learner.y = learner.speedX = learner.speedY = 0.
@@ -300,10 +312,11 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                        after_y=float(placed.y), facing=int(placed.facing),
                                        learner_before_x=learner_before_x,
                                        learner_after_x=float(placed_learner.x),
-                                       opening_placed_frame=int(raw.frameId) if place_learner else None,
+                                       opening_placed_frame=(int(raw.frameId) if place_learner
+                                                             and not corner_break_task else None),
                                        opening_placement_frames=[int(raw.frameId)] if place_learner else [],
                                        opening_distance=corner_opening_distance,
-                                       start_spirit_cap=opponent_start_spirit_cap)
+                                       start_spirit_cap=1000 if corner_break_task else opponent_start_spirit_cap)
                         self.hp_patches.append(receipt)
                         self.hp_patch_receipts[slot] = receipt
                         raw = updated
@@ -321,10 +334,15 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                         if (corner_opening_distance and receipt['opening_placed_frame'] is None
                                 and frame >= receipt['frame']+61 and int(observed.hp) != 10000):
                             raise RuntimeError('Native intro did not reset before opening placement')
-                        unstable = _start_patch_overwritten(
-                            observed, frame=frame, patched_frame=receipt['frame'],
-                            edge=opponent_start_edge, expected_x=expected_x,
-                            expected_facing=expected_facing)
+                        if corner_break_task:
+                            # A full-health opener cannot use the reduced-HP refill sentinel.
+                            # Place both fighters again on the established post-intro frame.
+                            unstable = frame == receipt['frame'] + 61
+                        else:
+                            unstable = _start_patch_overwritten(
+                                observed, frame=frame, patched_frame=receipt['frame'],
+                                edge=opponent_start_edge, expected_x=expected_x,
+                                expected_facing=expected_facing)
                         if unstable:
                             if (frame > receipt['frame']+120 or int(own.hp) != 10000
                                     or int(observed.hp) not in (opponent_start_hp, 10000)):
@@ -383,6 +401,11 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                 receipt['opening_placed_frame'] = frame
                                 receipt['learner_after_x'] = float(placed_learner.x)
                                 receipt['opening_placement_frames'].append(frame)
+                                if corner_break_task:
+                                    if (int(placed.spirit), int(placed.maxSpirit)) != (1000, 1000):
+                                        raise RuntimeError('Corner task requires a full 1000/1000 spirit opener')
+                                    receipt.update(ready_hp=int(placed.hp), ready_spirit=int(placed.spirit),
+                                                   ready_max_spirit=int(placed.maxSpirit), ready_x=float(placed.x))
                                 learner_repositioned = True
                             raw = updated
                             patched_at_start = True
@@ -418,6 +441,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                     raw, render, reader.visibility, reader.animation_slots,
                     reader.horizon, include_objects=not reader.animation_players_only))
                 reader.last_time_step = result
+            if corner_break_task:
+                return self._corner_task_step(slot, status, raw, result, frame_hook)
             if int(raw.frameId) == 0:
                 self.books[slot] = BO3FrameAccounting(lanes[slot][1], round_limit,
                                                        wins_required=wins_required,
@@ -471,6 +496,46 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                     frame=int(raw.frameId), seat=loser, reason=reason, damage_reward=0.))
             return result
 
+        def _corner_task_step(self, slot, status, raw, result, hook):
+            seat = lanes[slot][1]
+            frame = int(raw.frameId)
+            if frame == 0:
+                self.corner_tasks[slot] = CornerBreakTask(seat)
+                self.books[slot] = NativeBO3Adapter(seat, BO3Config(round_limit_frames=None))
+            adapter = self.books[slot]
+            native_step = adapter.observe(status, raw)
+            if native_step.truncated:
+                raise RuntimeError('Native match interrupted during corner task')
+            learner, opponent = (raw.p1, raw.p2) if seat == 0 else (raw.p2, raw.p1)
+            task = self.corner_tasks[slot]
+            receipt = self.hp_patch_receipts.get(slot)
+            ready = receipt is not None and receipt['opening_placed_frame'] is not None
+            if frame >= 61 and not ready:
+                raise RuntimeError('Corner task opener not ready on post-intro frame')
+            reward = task.observe(frame=frame, ready=ready, learner_hp=max(0, int(learner.hp)),
+                                  opponent_hp=max(0, int(opponent.hp)),
+                                  spirit=max(0, signed_spirit(opponent.spirit)),
+                                  maximum=int(opponent.maxSpirit), opponent_action=int(opponent.actionId),
+                                  events=result.diagnostics['native_combat_events'])
+            summary = task.summary()
+            # The native bout is reset directly at the task boundary; preserve real
+            # HP and scores without forcing anyone to lose a round.
+            step = replace(native_step, terminated=task.done, reason=task.reason,
+                           events=native_step.events + (('corner_task_finished',) if task.done else ()))
+            accounting = adapter.accounting
+            diagnostics = dict(result.diagnostics, bo3=asdict(step), bo3_rounds=list(accounting.rounds),
+                               bo3_return=summary['total_reward'], bo3_reward={'task_reward': reward},
+                               signed_net_hp_total=accounting.round_damage_dealt-accounting.round_damage_taken,
+                               bo3_damage=dict(damage_dealt=accounting.round_damage_dealt,
+                                               damage_taken=accounting.round_damage_taken),
+                               corner_break_task=summary)
+            result = replace(result, outcome=Outcome.TASK_COMPLETE if task.done else Outcome.ONGOING,
+                             rewards=(reward, -reward) if seat == 0 else (-reward, reward),
+                             diagnostics=diagnostics)
+            if hook:
+                hook(slot, raw, result, step)
+            return result
+
         def _close_slots(self, slots):
             for slot in slots:
                 life = self.lifecycle.pop(slot, None)
@@ -478,6 +543,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                     life.close()
                 self.hp_patched_round.pop(slot, None)
                 self.hp_patch_receipts.pop(slot, None)
+                self.corner_tasks.pop(slot, None)
             return super()._close_slots(slots)
 
     return Batch()
@@ -489,6 +555,8 @@ class BO3Episode(Episode):
         for info in result.values():
             info.update({key: time_step.diagnostics[key] for key in (
                 'bo3', 'bo3_reward', 'bo3_rounds', 'signed_net_hp_total', 'bo3_return', 'bo3_damage')})
+            if 'corner_break_task' in time_step.diagnostics:
+                info['corner_break_task'] = time_step.diagnostics['corner_break_task']
         return result
 
 
@@ -544,7 +612,7 @@ class BO3World:
                 match_ordinal=self.counts[slot], world_seed=world_seed, opponent_seed=actor_seed)
             if getattr(self, 'damage_goal_hp', None) is not None:
                 self.context[slot]['damage_goal_hp'] = self.damage_goal_hp
-            if getattr(self, 'opponent_start_hp', 10000) != 10000:
+            if getattr(self, 'opponent_start_hp', 10000) != 10000 or getattr(self.batch, 'corner_break_task', False):
                 self.context[slot]['opponent_start_hp'] = self.opponent_start_hp
                 if getattr(self, 'opponent_start_edge', False):
                     self.context[slot]['opponent_start_edge'] = True
@@ -563,7 +631,7 @@ class BO3World:
         elapsed = time.perf_counter()-start
         for slot in slots:
             players = states[slot].diagnostics['shared_native_context'][0].players
-            if getattr(self, 'opponent_start_hp', 10000) != 10000:
+            if getattr(self, 'opponent_start_hp', 10000) != 10000 or getattr(self.batch, 'corner_break_task', False):
                 self.context[slot]['native_pid'] = self.batch.processes[slot].pid
                 self.context[slot]['native_segment'] = int(
                     self.batch.clients[slot].snapshot().latest.segmentId)
@@ -693,6 +761,8 @@ class BO3Vec(VecEnv):
                     reward_parts=dict(info['bo3_damage']),
                     teacher_card_uses=None, student_card_uses=None,
                     card_use_status='pending_verified_counter', source_truncated=False)
+                if 'corner_break_task' in info:
+                    record['corner_break_task'] = info['corner_break_task']
                 actor = self.world.actors[slot]
                 if hasattr(actor, 'audit'):
                     record['opponent_punish_audit'] = actor.audit()

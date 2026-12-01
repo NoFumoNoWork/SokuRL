@@ -16,6 +16,32 @@ contracts. `sokurl_platform` owns game processes, native state/events, input
 execution, Reset and replay. The dependency direction is
 `rl -> sokurl_platform -> Bridge -> TH123`; RL does not contain another engine.
 
+## Short corner-break task
+
+From the repository root, use a fresh directory under the configured storage
+root's `runs` directory. This example requests 12 episodes across six lanes.
+
+```powershell
+.\.venv\python.exe -B rl/run.py train_corner_break NAMED_MODEL BRIDGE OUTPUT `
+    --bridge-sha BRIDGE_SHA256 --initial-checkpoint CHECKPOINT_JSON --matches 12
+```
+
+The reactive defender starts at either wall with 10,000 HP and 1,000 spirit.
+The learner starts 600 units away. Its actor and critic see a constant 10,000
+for opposing HP. The first 600 native frames begin at verified placement.
+A blocked attack instance that removes more than 200 spirit earns 0.0025
+once. More than 50 spirit regenerated between depleting blocks revokes all
+outstanding attack awards. The first confirmed spirit crush earns 0.05.
+A crush on the deadline qualifies. Surviving credits at the deadline follow
+the same recovery rule as earlier frames.
+
+After the crush the same episode continues for up to 600 more frames,
+rewarding actual opposing HP loss divided by 10,000. KO ends the episode.
+`report.json` records the opening, per-episode `corner_break_task`, and
+`corner_break_summary` with first-break rate, first-combo damage, total
+post-break damage and repeated breaks. Add `--frozen` for evaluation.
+Use `--resume` and the same inputs to recover an interrupted run.
+
 For a frozen full-health Marisa BO3 with a shared target-card policy and a
 trained corner specialist, run the following from the repository root.
 Choose a fresh output directory under the configured storage root's

@@ -11,6 +11,7 @@ ActionT = TypeVar("ActionT")
 
 class Outcome(str, Enum):
     ONGOING = "ongoing"
+    TASK_COMPLETE = "task_complete"
     P1_WIN = "p1_win"
     P2_WIN = "p2_win"
     DRAW = "double_ko"
@@ -39,7 +40,7 @@ class TimeStep(Generic[ObservationT]):
 
     @property
     def terminated(self):
-        return self.outcome in {Outcome.P1_WIN, Outcome.P2_WIN, Outcome.DRAW}
+        return self.outcome in {Outcome.P1_WIN, Outcome.P2_WIN, Outcome.DRAW, Outcome.TASK_COMPLETE}
 
     @property
     def truncated(self):

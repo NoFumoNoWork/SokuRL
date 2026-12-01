@@ -220,3 +220,29 @@ def test_new_match_inventory_matches_cold_but_rejects_retained_upgrade_or_hand()
         changed=deepcopy(players);changed[1][key][index]=1
         with pytest.raises(RuntimeError,match='hand/skill'):
             validate_new_match_inventory(changed,cold)
+
+
+@pytest.mark.parametrize('seat', [0, 1])
+def test_corner_task_deadline_is_terminal_with_actual_native_score_and_no_hp_reward(seat):
+    from soku_rl.pomg import Outcome, TimeStep
+    batch = native_batch(None, lanes=(('MarisaPassive', seat),), wins_required=1,
+                         opponent_start_edge=True, corner_opening_distance=600, corner_break_task=True)
+    for frame in range(662):
+        if frame == 61:
+            batch.hp_patch_receipts[0] = {'opening_placed_frame': frame}
+        hp = [10000, 10000]
+        if frame > 61:
+            hp[1-seat] = 9900
+        native_status, raw = facts(frame, hp=tuple(hp))
+        opponent = raw.p2 if seat == 0 else raw.p1
+        opponent.spirit = opponent.maxSpirit = 1000
+        observed = TimeStep(frame, (None, None), (0., 0.), Outcome.ONGOING,
+                            {'native_combat_events': ()})
+        step = batch._corner_task_step(0, native_status, raw, observed, None)
+        assert step.rewards == (0., 0.)
+        assert step.ended == (frame == 661)
+    assert step.terminated and not step.truncated and step.outcome == Outcome.TASK_COMPLETE
+    assert step.diagnostics['corner_break_task']['reason'] == 'break_timeout'
+    assert step.diagnostics['bo3_damage']['damage_dealt'] == 100
+    assert step.diagnostics['bo3']['scores'] == (0, 0) and step.diagnostics['bo3_rounds'] == []
+    assert batch.forfeits == []

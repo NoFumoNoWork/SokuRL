@@ -9,6 +9,7 @@ import numpy as np
 from soku_rl.env.encoding import decode_action, encode_action
 from soku_rl.env.observation.shared_native import SCHEMA, decode_shared
 from soku_rl.policy.action65 import INDEX
+from .danger_contract import FIGHTER_WIDTH, NUMERIC
 from .factual65_policy import Action65View
 
 
@@ -17,6 +18,8 @@ ORDINARY_ACTIONS = INDEX["change_card"]
 PREPARE_CHOICES = 1 + HAND_SIZE
 PRIMARY_CHOICES = ORDINARY_ACTIONS + HAND_SIZE
 REJECTIONS = ("absent", "insufficient_cost", "not_selected")
+OPPONENT_HP_INDEX = 8 + FIGHTER_WIDTH + NUMERIC.index("hp")
+MASKED_OPPONENT_HP = 10000
 
 
 def cast_rejection(hand, slot):
@@ -81,7 +84,7 @@ def _hand(player):
 class TargetCardView(Action65View):
     """Pack a primary choice and a separate prepare slot into a scalar action."""
 
-    def __init__(self, *args, cast_penalties, **kwargs):
+    def __init__(self, *args, cast_penalties, mask_opponent_hp=False, **kwargs):
         super().__init__(*args, **kwargs)
         if self.frames != 4 or INDEX["use_card"] != 64:
             raise ValueError("Target-card execution requires the existing 4F Action65 executor")
@@ -89,6 +92,7 @@ class TargetCardView(Action65View):
                 math.isfinite(cost) and cost >= 0 for cost in cast_penalties.values()):
             raise ValueError("Provide finite nonnegative penalties for all three cast rejection reasons")
         self.cast_penalties = dict(cast_penalties)
+        self.mask_opponent_hp = mask_opponent_hp
         self.action_space = spaces.Discrete(PRIMARY_CHOICES * PREPARE_CHOICES)
         self.preparations = [CardPreparation() for _ in range(self.num_envs)]
         self.episode_costs = np.zeros(self.num_envs, dtype=np.float64)
@@ -97,6 +101,19 @@ class TargetCardView(Action65View):
         self.preparations = [CardPreparation() for _ in range(self.num_envs)]
         self.episode_costs.fill(0)
         return super().reset()
+
+    def _encode(self, observations):
+        rows = super()._encode(observations)
+        if self.mask_opponent_hp:
+            rows[:, OPPONENT_HP_INDEX] = MASKED_OPPONENT_HP
+            self.policy_observations[:, OPPONENT_HP_INDEX] = MASKED_OPPONENT_HP
+        return rows
+
+    def _terminal_observation(self, observation, lane):
+        row = super()._terminal_observation(observation, lane)
+        if self.mask_opponent_hp:
+            row[OPPONENT_HP_INDEX] = MASKED_OPPONENT_HP
+        return row
 
     def _start_decision(self, actions):
         primary = []
@@ -159,8 +176,11 @@ class TargetCardView(Action65View):
                 self.preparations[lane].observe(_hand(current.players[0]))
 
     def observation_contract(self):
-        return dict(super().observation_contract(), target_card_actions=dict(
+        contract = dict(super().observation_contract(), target_card_actions=dict(
             pack="primary * 6 + prepare", primary_count=PRIMARY_CHOICES,
             prepare_count=PREPARE_CHOICES, ordinary_count=ORDINARY_ACTIONS,
             slots="visible selected-first hand, zero based", prepare_zero="keep pending target",
         ))
+        if self.mask_opponent_hp:
+            contract["opponent_hp"] = dict(index=OPPONENT_HP_INDEX, constant=MASKED_OPPONENT_HP)
+        return contract
