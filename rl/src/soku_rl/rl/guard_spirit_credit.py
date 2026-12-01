@@ -273,7 +273,8 @@ class ThresholdGuardCredit:
             self.revoked += self.outstanding_count
             self.outstanding_count = 0
 
-    def step(self, *, spirit, maximum, action, opponent_action, events, learner_seat, terminal=False):
+    def step(self, *, spirit, maximum, action, opponent_action, events, learner_seat, terminal=False,
+             reward_contacts=True):
         if not 0 <= spirit <= maximum <= 1000 or learner_seat not in (0, 1):
             raise ValueError('Invalid opponent spirit or learner seat')
         level = self.previous_spirit
@@ -290,12 +291,14 @@ class ThresholdGuardCredit:
             if level is not None:
                 self.record_recovery(before-level)
             loss = before if crush_state and after > before else max(0, before-after)
-            if loss:
+            if loss and reward_contacts:
                 self.gap_recovery = 0
             level = after
+            blocked = True
+            if not reward_contacts:
+                continue
             self.block_spirit += loss
             self.contacts += 1
-            blocked = True
             instance = e.get('attack_instance')
             if instance and loss:
                 old = self.attack_losses.get(instance, 0)
@@ -304,8 +307,9 @@ class ThresholdGuardCredit:
                     self.awards += 1
                     self.outstanding_count += 1
         if crush_state and blocked:
-            self.bonus += (self.previous_max-maximum)/200 * self.config.crush_bonus
-            self.crushes += 1
+            if reward_contacts:
+                self.bonus += (self.previous_max-maximum)/200 * self.config.crush_bonus
+                self.crushes += 1
         elif level is not None:
             self.record_recovery(spirit-level)
         self.previous_spirit, self.previous_max = spirit, maximum

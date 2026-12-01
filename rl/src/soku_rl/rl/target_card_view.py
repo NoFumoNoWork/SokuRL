@@ -84,7 +84,7 @@ def _hand(player):
 class TargetCardView(Action65View):
     """Pack a primary choice and a separate prepare slot into a scalar action."""
 
-    def __init__(self, *args, cast_penalties, mask_opponent_hp=False, **kwargs):
+    def __init__(self, *args, cast_penalties, mask_opponent_hp=False, passive_corner_mask=None, **kwargs):
         super().__init__(*args, **kwargs)
         if self.frames != 4 or INDEX["use_card"] != 64:
             raise ValueError("Target-card execution requires the existing 4F Action65 executor")
@@ -93,6 +93,8 @@ class TargetCardView(Action65View):
             raise ValueError("Provide finite nonnegative penalties for all three cast rejection reasons")
         self.cast_penalties = dict(cast_penalties)
         self.mask_opponent_hp = mask_opponent_hp
+        self.passive_corner_mask = passive_corner_mask
+        self.corner_mask_rows = 0
         self.action_space = spaces.Discrete(PRIMARY_CHOICES * PREPARE_CHOICES)
         self.preparations = [CardPreparation() for _ in range(self.num_envs)]
         self.episode_costs = np.zeros(self.num_envs, dtype=np.float64)
@@ -107,11 +109,22 @@ class TargetCardView(Action65View):
         if self.mask_opponent_hp:
             rows[:, OPPONENT_HP_INDEX] = MASKED_OPPONENT_HP
             self.policy_observations[:, OPPONENT_HP_INDEX] = MASKED_OPPONENT_HP
+        elif self.passive_corner_mask is not None:
+            for lane, row in enumerate(rows):
+                if self._mask_corner(lane, row):
+                    row[OPPONENT_HP_INDEX] = MASKED_OPPONENT_HP
+                    self.policy_observations[lane, OPPONENT_HP_INDEX] = MASKED_OPPONENT_HP
+                    self.corner_mask_rows += 1
         return rows
+
+    def _mask_corner(self, lane, row, terminal=False):
+        from .passive_corner_credit import in_corner_range
+        return (self.passive_corner_mask(self.venv.slots[lane], terminal)
+                and in_corner_range(row[8 + NUMERIC.index("x")], row[8 + FIGHTER_WIDTH + NUMERIC.index("x")]))
 
     def _terminal_observation(self, observation, lane):
         row = super()._terminal_observation(observation, lane)
-        if self.mask_opponent_hp:
+        if self.mask_opponent_hp or (self.passive_corner_mask is not None and self._mask_corner(lane, row, True)):
             row[OPPONENT_HP_INDEX] = MASKED_OPPONENT_HP
         return row
 
@@ -183,4 +196,7 @@ class TargetCardView(Action65View):
         ))
         if self.mask_opponent_hp:
             contract["opponent_hp"] = dict(index=OPPONENT_HP_INDEX, constant=MASKED_OPPONENT_HP)
+        elif self.passive_corner_mask is not None:
+            contract["opponent_hp"] = dict(index=OPPONENT_HP_INDEX, constant=MASKED_OPPONENT_HP,
+                                           when="passive opponent within 100 of either wall and 160 of learner")
         return contract

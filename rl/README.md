@@ -72,6 +72,27 @@ hashes and intervention counts. The checkpoints saved by the underlying
 trainer contain the general policy weights. Replaying the combination
 requires the specialist receipt as well.
 
+To play the original Marisa God AI and the responsive passive opponent in one
+full-health BO3, use `train_target_card_bo3` with
+`--single-role MarisaGodToPassive --passive-profile responsive_keepaway --round-limit 7200`.
+Each world seed picks one integer threshold from 4000 through 6000 inclusive.
+Each round begins with God AI. Once cumulative damage to the opponent exceeds
+the threshold while both fighters are alive, the passive script takes control
+for the rest of the round. Healing preserves the damage already counted.
+The per-match `god_to_passive` record contains the threshold, each handoff,
+and the live frames controlled by each script. Add `--frozen` with an initial
+checkpoint to measure coverage with a fixed student.
+
+Training with `--passive-corner-break-credit` masks the visible opposing HP to
+10000 while the passive opponent is within 100 units of either wall and within
+160 of the learner. A blocked attack against a defender holding back earns
++0.0025 after dealing more than 200 spirit loss from the same attack instance.
+More than 50 spirit regenerated between contacts cancels the outstanding
+credit. A confirmed guard break earns +0.05 and banks the outstanding credit.
+The ordinary match clock, HP rewards and win/loss accounting still apply.
+Use `--mask-passive-corner-hp` on frozen pure-passive evaluations to reproduce
+the training observation. Pure God AI uses the original observation.
+
 The current research question is how to retain useful recorded combat skills
 while PPO learns better timing, positioning and damage exchange. Two related
 investigations remain distinct:

@@ -16,6 +16,7 @@ from soku_rl.pomg import Outcome
 from .bo3_contract import BO3Config
 from .bo3_native_adapter import NativeBO3Adapter
 from .corner_break_task import CornerBreakTask
+from .passive_corner_credit import PassiveCornerCredit
 from .bo3_result_reward import BO3ResultReward, BO3ResultRewardConfig
 from .pressure_curriculum import spirit_potential
 from .pressure_signed import signed_spirit
@@ -67,7 +68,7 @@ class BO3FrameAccounting:
     def __init__(self, seat, round_limit=7200, *, allow_terminal_double_ko=False,
                  damage_goal_hp=None, spirit_cap_recovery_loss=False, wins_required=2,
                  opponent_spirit_coefficient=0., guard_spirit_credit=False,
-                 guard_contact_credit=False):
+                 guard_contact_credit=False, passive_corner_break_credit=False):
         spirit_potential(800, opponent_spirit_coefficient, 800)
         self.seat = seat
         self.adapter = NativeBO3Adapter(seat, BO3Config(round_limit_frames=round_limit,
@@ -87,8 +88,9 @@ class BO3FrameAccounting:
         self.opponent_spirit_initial = None
         self.opponent_spirit_total = 0.
         self.round_opponent_spirit_total = 0.
-        if guard_spirit_credit and guard_contact_credit:
+        if sum(map(bool, (guard_spirit_credit, guard_contact_credit, passive_corner_break_credit))) > 1:
             raise ValueError('Choose one guard credit settlement rule')
+        self.passive_corner = PassiveCornerCredit(seat) if passive_corner_break_credit else None
         self.guard_credit = (ThresholdGuardCredit() if guard_contact_credit == 'threshold'
                              else GuardContactCredit(GuardCreditConfig()) if guard_contact_credit
                              else GuardSpiritCredit(GuardCreditConfig()) if guard_spirit_credit
@@ -96,7 +98,7 @@ class BO3FrameAccounting:
         self.guard_credit_total = self.round_guard_credit_total = 0.
 
     def observe(self, status, raw, *, synthetic=False, spirit_cap_recovered=False,
-                opponent_spirit_ready=False, combat_events=None):
+                opponent_spirit_ready=False, combat_events=None, passive_control=False):
         book = self.adapter.accounting
         previous = book.last
         active = previous is not None and book.phase == 'battle' and book.pending is None
@@ -140,7 +142,11 @@ class BO3FrameAccounting:
                 opponent_action=int(opponent.actionId),
                 events=combat_events, learner_seat=self.seat,
                 terminal='round_finished' in step.events, **guard_args)
-        reward = net/RESULT_REWARD.scale_hp + result.reward + pressure + guard_credit
+        corner = 0.
+        if (self.passive_corner is not None and active and not synthetic
+                and 'round_started' not in step.events):
+            corner = self.passive_corner.observe(raw, combat_events, passive_control)
+        reward = net/RESULT_REWARD.scale_hp + result.reward + pressure + guard_credit + corner
         self.guard_credit_total += guard_credit
         self.round_guard_credit_total += guard_credit
         self.opponent_spirit_total += pressure
@@ -158,10 +164,15 @@ class BO3FrameAccounting:
                            opponent_spirit_shaping=self.round_opponent_spirit_total,
                            guard_spirit_credit=self.round_guard_credit_total,
                            guard_spirit_audit=guard_summary)
+            if self.passive_corner is not None:
+                settled['passive_corner_credit'] = self.passive_corner.summary()
+                self.passive_corner = PassiveCornerCredit(self.seat)
             self.round_rewards.append(self.round_reward)
             self.round_reward = self.round_net_hp = 0.
             self.round_opponent_spirit_total = 0.
             self.round_guard_credit_total = 0.
+        if self.passive_corner is not None and 'round_started' in step.events:
+            self.passive_corner.prime(raw)
         if step.terminated and not np.isclose(sum(self.round_rewards), self.total, rtol=0, atol=1e-9):
             raise RuntimeError('Settled round rewards do not sum to match reward')
         return step, reward, dict(signed_net_hp=net, opponent_spirit_shaping=pressure,
@@ -169,6 +180,7 @@ class BO3FrameAccounting:
                                   guard_spirit_credit=guard_credit,
                                   guard_spirit_credit_total=self.guard_credit_total,
                                   opponent_spirit_initial=self.opponent_spirit_initial,
+                                  **({'passive_corner_credit': corner} if self.passive_corner is not None else {}),
                                   **asdict(result))
 
 
@@ -177,7 +189,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                  opponent_start_edge=False, corner_opening_distance=0, wins_required=2,
                  opponent_start_spirit_cap=None, spirit_cap_recovery_loss=False,
                  opponent_spirit_coefficient=0., guard_spirit_credit=False,
-                 guard_contact_credit=False, corner_break_task=False):
+                 guard_contact_credit=False, corner_break_task=False, passive_corner_break_credit=False):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -195,7 +207,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                 or not opponent_start_edge or corner_opening_distance != 600
                 or opponent_start_spirit_cap is not None or spirit_cap_recovery_loss
                 or damage_goal_hp is not None or opponent_spirit_coefficient
-                or guard_spirit_credit or guard_contact_credit):
+                or guard_spirit_credit or guard_contact_credit or passive_corner_break_credit):
             raise ValueError('Corner break task requires its full-health opening and exclusive accounting')
     elif opponent_start_spirit_cap not in (None, 800):
         raise ValueError('This opt-in curriculum supports only the verified 800 spirit cap')
@@ -223,6 +235,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
             self.hp_patches = []
             self.hp_patched_round = {}
             self.hp_patch_receipts = {}
+            self.passive_control = {}
             self.corner_break_task = corner_break_task
             self.corner_tasks = {}
 
@@ -238,6 +251,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
             if int(raw.frameId) == 0:
                 self.hp_patched_round.pop(slot, None)
                 self.hp_patch_receipts.pop(slot, None)
+                self.passive_control.pop(slot, None)
             if (opponent_start_hp != 10000 or corner_break_task) and status.phase == 'battle':
                 round_id = int(raw.roundId)
                 if self.hp_patched_round.get(slot) != round_id:
@@ -451,7 +465,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                                        spirit_cap_recovery_loss=spirit_cap_recovery_loss,
                                                        opponent_spirit_coefficient=opponent_spirit_coefficient,
                                                        guard_spirit_credit=guard_spirit_credit,
-                                                       guard_contact_credit=guard_contact_credit)
+                                                       guard_contact_credit=guard_contact_credit,
+                                                       passive_corner_break_credit=passive_corner_break_credit)
             book = self.books[slot]
             receipt = self.hp_patch_receipts.get(slot)
             recovered = bool(spirit_cap_recovery_loss and receipt is not None and
@@ -463,6 +478,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                   int(raw.frameId) >= receipt['opening_placed_frame'])
             step, reward, parts = book.observe(status, raw, spirit_cap_recovered=recovered,
                                                opponent_spirit_ready=pressure_ready,
+                                               passive_control=self.passive_control.get(slot, False),
                                                combat_events=result.diagnostics.get('native_combat_events'))
             if recovered and step.request_forfeit:
                 receipt['spirit_cap_recovered_frame'] = int(raw.frameId)
@@ -570,7 +586,7 @@ class BO3World:
         if lane_count not in (4, 6) or len(quotas) != lane_count or any(
                 q is not None and (type(q) is not int or not 1 <= q <= 400) for q in quotas):
             raise ValueError('Four or six explicit per-lane quotas1..400 required')
-        if any(role not in ('MarisaGod', 'MarisaPassive', 'YoumuGod', 'CirnoGod')
+        if any(role not in ('MarisaGod', 'MarisaPassive', 'MarisaGodToPassive', 'YoumuGod', 'CirnoGod')
                                   or seat not in (0,1) for role,seat in lanes):
             raise ValueError('Known role/seat bindings required')
         if paired_seeds and (lane_count != 6 or any(
@@ -596,6 +612,17 @@ class BO3World:
         self.decisions = [0]*lane_count
         self.card_counts = {}
         self.cold_inventory = {}
+        self.terminal_passive_control = {}
+
+    def passive_controls_observation(self, slot, terminal=False):
+        role = self.lanes[slot][0]
+        if role != 'MarisaGodToPassive':
+            return role == 'MarisaPassive'
+        if terminal:
+            return self.terminal_passive_control[slot]
+        accounting = self.batch.books[slot].adapter.accounting
+        return (accounting.phase == 'battle' and accounting.pending is None
+                and accounting.round_damage_dealt > self.actors[slot].threshold)
 
     def reset_slots(self, slots):
         seeds = {}
@@ -621,7 +648,9 @@ class BO3World:
             self.context[slot]['phase'] = self.phase
             if world_seed != original_world_seed:
                 self.context[slot]['original_world_seed'] = original_world_seed
-            self.actors[slot] = self.opponents[role].spawn(actor_seed)
+            opponent = self.opponents[role]
+            self.actors[slot] = (opponent.spawn_for_world(actor_seed, world_seed)
+                                 if role == 'MarisaGodToPassive' else opponent.spawn(actor_seed))
             self.decisions[slot] = 0
             seeds[slot] = world_seed
         before = {s: self.batch.processes[s].pid for s in slots if s in self.batch.processes}
@@ -655,10 +684,20 @@ class BO3World:
         commands = {}
         previous = {}
         for index, slot in enumerate(slots):
-            seat = getattr(self, 'lanes', LANES)[slot][1]
+            role, seat = getattr(self, 'lanes', LANES)[slot]
             previous[slot] = self.observations[slot]
             student = self.interface.command(int(actions[index]))
-            teacher = self.actors[slot].act(previous[slot][AGENTS[1-seat]]).command
+            actor = self.actors[slot]
+            opponent_view = previous[slot][AGENTS[1-seat]]
+            if role == 'MarisaGodToPassive':
+                accounting = self.batch.books[slot].adapter.accounting
+                if hasattr(self.batch, 'passive_control'):
+                    self.batch.passive_control[slot] = self.passive_controls_observation(slot)
+                teacher = actor.act_frame(opponent_view, len(accounting.rounds) + 1,
+                                          accounting.phase == 'battle' and accounting.pending is None,
+                                          accounting.round_damage_dealt).command
+            else:
+                teacher = actor.act(opponent_view).command
             commands[slot] = {AGENTS[seat]: student, AGENTS[1-seat]: teacher}
             self.episodes[slot].submit(commands[slot])
         # Consume the existing per-frame control queue exactly once; bypassing
@@ -764,6 +803,9 @@ class BO3Vec(VecEnv):
                 if 'corner_break_task' in info:
                     record['corner_break_task'] = info['corner_break_task']
                 actor = self.world.actors[slot]
+                if self.world.lanes[slot][0] == 'MarisaGodToPassive':
+                    record['god_to_passive'] = actor.switch_audit()
+                    self.world.terminal_passive_control[slot] = actor.rounds[-1].switch_frame is not None
                 if hasattr(actor, 'audit'):
                     record['opponent_punish_audit'] = actor.audit()
                 record.update(self.world.card_counts.get(slot, {}))

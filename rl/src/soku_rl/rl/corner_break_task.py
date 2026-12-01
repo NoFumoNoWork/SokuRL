@@ -9,6 +9,37 @@ PHASE_FRAMES = 600
 HP_SCALE = 10000
 
 
+def find_crush_block(events, learner_seat, previous_max, maximum, opponent_action):
+    if maximum >= previous_max:
+        return None
+    # A later same-frame hit can already have moved the defender out of crush.
+    blocks = []
+    crush_visible = opponent_action in CRUSH_ACTIONS
+    for index, event in enumerate(events):
+        if (event.get('attacker_seat') != learner_seat
+                or event.get('defender_seat') != 1 - learner_seat):
+            continue
+        if event['kind'] in BLOCKS and event.get('hit_or_block') == 'BLOCK':
+            blocks.append(index)
+            crush_visible |= event.get('defender_action_after') in CRUSH_ACTIONS
+        elif event['kind'] == 'HIT_RESOLUTION' and blocks:
+            crush_visible |= event.get('defender_action_before') in CRUSH_ACTIONS
+    if not crush_visible or not blocks:
+        return None
+    if len(blocks) == 1:
+        return blocks[0]
+    # The resolver can report a guard action even when the final snapshot shows
+    # crush. A refill to the new cap or signed spirit depletion identifies the
+    # triggering settlement in a multi-contact frame.
+    candidates = [i for i in blocks
+                  if events[i].get('defender_action_after') in CRUSH_ACTIONS
+                  or events[i]['spirit_after'] > events[i]['spirit_before']
+                  or events[i]['spirit_after'] <= 0]
+    if len(candidates) != 1:
+        raise ValueError('Cannot identify the breaking guard settlement within the frame')
+    return candidates[0]
+
+
 class CornerBreakTask:
     """Observe genuine battle frames, starting the two clocks at placement and first crush."""
 
@@ -34,35 +65,6 @@ class CornerBreakTask:
     def _learner_contact(self, event):
         return (event.get('attacker_seat') == self.learner_seat
                 and event.get('defender_seat') == 1 - self.learner_seat)
-
-    def _crush_block(self, events, maximum, opponent_action):
-        if maximum >= self.previous_max:
-            return None
-        # A later same-frame hit can already have moved the defender out of crush.
-        blocks = []
-        crush_visible = opponent_action in CRUSH_ACTIONS
-        for index, event in enumerate(events):
-            if not self._learner_contact(event):
-                continue
-            if event['kind'] in BLOCKS and event.get('hit_or_block') == 'BLOCK':
-                blocks.append(index)
-                crush_visible |= event.get('defender_action_after') in CRUSH_ACTIONS
-            elif event['kind'] == 'HIT_RESOLUTION' and blocks:
-                crush_visible |= event.get('defender_action_before') in CRUSH_ACTIONS
-        if not crush_visible or not blocks:
-            return None
-        if len(blocks) == 1:
-            return blocks[0]
-        # The resolver can report a guard action even when the final snapshot shows
-        # crush. A refill to the new cap or signed spirit depletion identifies the
-        # triggering settlement in a multi-contact frame.
-        candidates = [i for i in blocks
-                      if events[i].get('defender_action_after') in CRUSH_ACTIONS
-                      or events[i]['spirit_after'] > events[i]['spirit_before']
-                      or events[i]['spirit_after'] <= 0]
-        if len(candidates) != 1:
-            raise ValueError('Cannot identify the breaking guard settlement within the frame')
-        return candidates[0]
 
     def _record_first_combo(self, events):
         for event in events:
@@ -105,7 +107,7 @@ class CornerBreakTask:
         if frame != self.last_frame + 1:
             raise ValueError(f'Corner task frame discontinuity {self.last_frame} -> {frame}')
         self.last_frame = frame
-        crush = self._crush_block(events, maximum, opponent_action)
+        crush = find_crush_block(events, self.learner_seat, self.previous_max, maximum, opponent_action)
         before_damage = self.damage_hp
         guard_delta = 0.
         if self.phase == 'break':
