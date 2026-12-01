@@ -8,6 +8,13 @@ def in_corner_range(learner_x, opponent_x):
     return min(opponent_x, 1280 - opponent_x) <= 100 and abs(learner_x - opponent_x) <= 160
 
 
+def available_spirit(raw):
+    """Clamp depleted spirit from either the signed snapshot or its uint16 word."""
+    if -32768 <= raw < 0:
+        raw += 65536
+    return max(0, signed_spirit(raw))
+
+
 class PassiveCornerCredit:
     def __init__(self, learner_seat):
         self.learner_seat = learner_seat
@@ -16,7 +23,7 @@ class PassiveCornerCredit:
 
     def prime(self, raw):
         opponent = raw.p2 if self.learner_seat == 0 else raw.p1
-        self.guard.previous_spirit = max(0, signed_spirit(opponent.spirit))
+        self.guard.previous_spirit = available_spirit(opponent.spirit)
         self.guard.previous_max = int(opponent.maxSpirit)
 
     def observe(self, raw, events, passive_control):
@@ -37,7 +44,7 @@ class PassiveCornerCredit:
         contacts = events if crush is None else events[:crush + 1]
         blocks = [e for e in contacts if e['kind'] in BLOCKS]
         before = self.guard.awards - self.guard.revoked
-        self.guard.step(spirit=max(0, signed_spirit(opponent.spirit)), maximum=maximum, action=0,
+        self.guard.step(spirit=available_spirit(opponent.spirit), maximum=maximum, action=0,
                         opponent_action=CRUSH_ACTIONS[0] if crush is not None else 0,
                         events=blocks, learner_seat=self.learner_seat, reward_contacts=eligible)
         # Real recovery still claws back pending credit after leaving the corner.

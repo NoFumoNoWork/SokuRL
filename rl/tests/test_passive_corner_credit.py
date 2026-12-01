@@ -1,7 +1,7 @@
 import pytest
 
 from soku_rl.rl.bo3_training_env import BO3FrameAccounting
-from soku_rl.rl.passive_corner_credit import in_corner_range
+from soku_rl.rl.passive_corner_credit import available_spirit, in_corner_range
 from test_bo3_training_env import facts
 from test_corner_break_task import block, hit
 
@@ -60,3 +60,27 @@ def test_genuine_crush_and_same_frame_hit_vest_credit_and_keep_normal_hp_reward(
     assert (audit['guard_crushes'], audit['vested_awards'], audit['revoked_awards']) == (1, 1, 0)
     assert audit['reward_total'] == pytest.approx(.0525)
     assert book.passive_corner.summary()['reward_total'] == 0
+
+
+@pytest.mark.parametrize('value,expected', [
+    (-32768, 0), (32768, 0), (-20.0, 0), (65516, 0), (-1, 0), (65535, 0),
+    (0, 0), (1000, 1000),
+])
+def test_available_spirit_accepts_signed_or_unsigned_word(value, expected):
+    assert available_spirit(value) == expected
+
+
+@pytest.mark.parametrize('value', [-32769, -20.5, 65536, 1001])
+def test_available_spirit_rejects_invalid_value(value):
+    with pytest.raises(ValueError):
+        available_spirit(value)
+
+
+def test_signed_depletion_at_gate_and_off_gate_recovery():
+    book = BO3FrameAccounting(0, passive_corner_break_credit=True)
+    frame(book, 0, spirit=-20)
+    frame(book, 1, spirit=250, passive=False)
+    _, reward, _ = frame(book, 2, spirit=-20, events=[block(250, 65516, attack=3)])
+    assert reward == pytest.approx(.0025)
+    assert frame(book, 3, spirit=50, gap=161)[1] == 0
+    assert frame(book, 4, spirit=51, gap=161)[1] == pytest.approx(-.0025)
