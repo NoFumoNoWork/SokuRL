@@ -100,11 +100,15 @@ class TargetCardPolicy(NoAttentionPolicy):
         return actions, values, dist.log_prob(actions), RNNStates(pi, vf)
 
     def evaluate_actions(self, obs, actions, lstm_states, episode_starts):
+        values, dist = self.evaluate_actor_critic(obs, lstm_states, episode_starts)
+        return values, dist.log_prob(actions), dist.entropy()
+
+    def evaluate_actor_critic(self, obs, lstm_states, episode_starts):
         x, used, mask = self._split(obs)
         features = self.extract_features(x)
         dist, _ = self._actor(x, used, mask, features, lstm_states.pi, episode_starts)
         values, _ = self._critic(features, lstm_states.vf, episode_starts)
-        return values, dist.log_prob(actions), dist.entropy()
+        return values, dist
 
     def replay_episode_state(self, observations, initial):
         x, used, _ = self._split(observations)

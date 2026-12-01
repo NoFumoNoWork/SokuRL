@@ -42,6 +42,14 @@ rewarding actual opposing HP loss divided by 10,000. KO ends the episode.
 post-break damage and repeated breaks. Add `--frozen` for evaluation.
 Use `--resume` and the same inputs to recover an interrupted run.
 
+For phase-specific policy guidance, supply both `--before-break-reference CHECKPOINT_JSON`
+and `--after-break-reference CHECKPOINT_JSON`. Each frozen reference follows the learner's
+masked observations from episode start with its own recurrent state. Once placement is
+confirmed, the first reference guides decisions through the action that breaks guard.
+The next decision uses the second reference for the rest of the episode. PPO adds 0.1
+times the mean teacher-to-student joint-action KL for each phase represented in the
+minibatch. For autonomous evaluation, pass only `--frozen` and the student checkpoint.
+
 For a frozen full-health Marisa BO3 with a shared target-card policy and a
 trained corner specialist, run the following from the repository root.
 Choose a fresh output directory under the configured storage root's

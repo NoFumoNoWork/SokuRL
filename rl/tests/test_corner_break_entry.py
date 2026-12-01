@@ -1,3 +1,7 @@
+from pathlib import Path
+
+import pytest
+
 from train_corner_break import parse_args
 from train_target_card_bo3 import summarize_corner_break
 
@@ -9,6 +13,20 @@ def test_entry_builds_balanced_full_health_scene():
     assert (args.opponent_start_hp, args.opponent_start_spirit_cap) == (10000, None)
     assert args.passive_profile == 'corner_reactive_guard'
     assert args.round_limit is None and args.fixed_weather == 'clear'
+    assert args.corner_break_before_reference is args.corner_break_after_reference is None
+
+
+def test_both_reference_checkpoints_are_forwarded_only_for_training():
+    command = ['model', 'bridge', 'dest', '--bridge-sha', 'sha', '--matches', '600']
+    before = ['--before-break-reference', 'pre.json']
+    after = ['--after-break-reference', 'post.json']
+    args = parse_args(command + before + after)
+    assert (args.corner_break_before_reference, args.corner_break_after_reference) == (
+        Path('pre.json'), Path('post.json'))
+    assert args.corner_break_reference_coef == 0.1
+    for invalid in (before, after, before + after + ['--frozen']):
+        with pytest.raises(SystemExit):
+            parse_args(command + invalid)
 
 
 def test_summary_damage_is_conditional_on_break_including_zero_conversions():

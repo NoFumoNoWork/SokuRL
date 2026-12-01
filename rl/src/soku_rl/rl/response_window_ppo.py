@@ -16,6 +16,7 @@ from soku_rl.policy.action63 import HAS_ATTACK
 SCHEMA='response_window_actor_eligibility_v1'
 NARROW_SCHEMA='stun_only_three_decision_actor_mask_v1'
 Samples=namedtuple('ResponseSamples',RecurrentRolloutBufferSamples._fields+('actor_keep',))
+IndexedSamples=namedtuple('IndexedResponseSamples',Samples._fields+('rollout_indices',))
 
 class ResponseBuffer(RecurrentDurationBuffer):
     def reset(self):
@@ -26,7 +27,11 @@ class ResponseBuffer(RecurrentDurationBuffer):
         yield from super().get(batch_size)
     def _get_samples(self,batch_inds,env_change,env=None):
         sample=super()._get_samples(batch_inds,env_change,env)
-        return Samples(*sample,self.pad_and_flatten(self.credit_flat[batch_inds]))
+        sample=Samples(*sample,self.pad_and_flatten(self.credit_flat[batch_inds]))
+        if getattr(self, 'include_rollout_indices', False):
+            # Match the recurrent sampler's exact lane-major ordering and padding.
+            return IndexedSamples(*sample, self.pad_and_flatten(batch_inds).long())
+        return sample
 
 class ResponseWindow:
     def __init__(self,lookback=3):
@@ -148,10 +153,16 @@ class ResponsePPO(Action63RecurrentPPO):
         clip=self.clip_range(self._current_progress_remaining);clip_vf=self.clip_range_vf(self._current_progress_remaining) if self.clip_range_vf is not None else None
         entropies=[];policies=[];values_log=[];fractions=[];kls=[];losses=[];keep_training=True
         opponent_audit=getattr(self,'opponent_gradient_audit',None)
+        phase_reference_loss = getattr(self, 'corner_reference_loss', None)
         for epoch in range(self.n_epochs):
             for data in self.rollout_buffer.get(self.batch_size):
                 actions=data.actions.long().flatten();valid=data.mask>1e-8;actor=valid&(data.actor_keep>0.5)
-                values,logp,entropy=self.policy.evaluate_actions(data.observations,actions,data.lstm_states,data.episode_starts);values=values.flatten();adv=data.advantages
+                if phase_reference_loss is None:
+                    values,logp,entropy=self.policy.evaluate_actions(data.observations,actions,data.lstm_states,data.episode_starts)
+                else:
+                    values, dist = self.policy.evaluate_actor_critic(data.observations, data.lstm_states, data.episode_starts)
+                    logp, entropy = dist.log_prob(actions), dist.entropy()
+                values=values.flatten();adv=data.advantages
                 if self.normalize_advantage and int(actor.sum()) > 1:
                     selected = adv[actor]
                     if getattr(self, "preserve_advantage_sign", False):
@@ -189,6 +200,11 @@ class ResponsePPO(Action63RecurrentPPO):
                 policies.append(policy.item());entropies.append(ent.item());values_log.append(value.item());fractions.append(fraction.item());kls.append(kl);losses.append(loss.item())
                 if not torch.isfinite(loss):raise RuntimeError('Nonfinite filtered PPO loss')
                 if self.target_kl is not None and kl>1.5*self.target_kl:keep_training=False;break
+                if phase_reference_loss is not None:
+                    loss = loss + phase_reference_loss(data, dist.distribution, actor)
+                    if not torch.isfinite(loss):
+                        raise RuntimeError('Nonfinite phase-reference PPO loss')
+                    losses[-1] = loss.item()
                 audited=opponent_audit is not None and epoch==0
                 if audited:
                     opponent_audit.capture(data, actor, valid, adv, ratio, clip, entropy, logp, prediction)

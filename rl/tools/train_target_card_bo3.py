@@ -22,7 +22,7 @@ from event_bc import package, private_game
 from evaluate_target_card_bo3 import ROOT, read, sha256
 from game_runtime.startup import configure_game
 from train_bo3_cards import DEFAULT_ENV
-from train_grounded_ppo import measure_update, restore_rng, rng_state
+from train_grounded_ppo import measure_update, preserve_rng, restore_rng, rng_state
 from train_no_attention_bo3 import Audit as Action63Audit
 from soku_rl.env.hisouten_env import EpisodeConfig
 from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
@@ -527,6 +527,22 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                              if getattr(args, 'credit_assignment_audit', False) else None)
         audit = SlotAudit(world, raw, args.output / "STOP", report, credit_assignment)
         callbacks = CallbackList([history, NativeDurationCallback(), audit])
+        reference = None
+        reference_spec = report['inputs'].get('corner_break_references')
+        if reference_spec is not None:
+            from soku_rl.rl.corner_phase_reference import CornerPhaseReference
+            teachers = []
+            with preserve_rng():
+                for key in ('before', 'after'):
+                    source = reference_spec[key]
+                    if sha256(source['model']) != source['model_sha256']:
+                        raise ValueError(f'Changed {key} corner reference model')
+                    teacher = model_class.load(source['model'], device='cpu').policy
+                    if type(teacher) is not type(model.policy):
+                        raise ValueError(f'Incompatible {key} corner reference policy')
+                    teachers.append(teacher.eval().requires_grad_(False))
+            reference = CornerPhaseReference(raw, *teachers, reference_spec['coefficient'])
+            callbacks.callbacks.append(reference)
         report.update(status="RUNNING", phase=phase + 1, role=role)
         starting_updates = model._n_updates
         while raw.slots and not (args.output / "STOP").exists():
@@ -566,7 +582,10 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                     if credit_assignment is not None:
                         model.credit_assignment_audit = credit_assignment
                     try:
-                        result = original_train()
+                        treatment = (patch.object(model, 'corner_reference_loss', reference.loss, create=True)
+                                     if reference is not None else nullcontext())
+                        with treatment:
+                            result = original_train()
                     finally:
                         if credit_assignment is not None:
                             model.credit_assignment_audit = None
@@ -620,6 +639,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                          card_credit=credit))
             if lane_plan is not None:
                 report['cycles'][-1]['role_decisions'] = dict(audit.role_decisions)
+            if reference is not None:
+                report['cycles'][-1]['corner_break_reference_kl'] = reference.summary()
             if ("checkpoint" not in report or report["checkpoint"]["completed"] < len(world.games)):
                 save(model, args.output, report)
             else:
@@ -703,6 +724,25 @@ def run(args):
             threshold_over=200, recovery_over=50, gae_lambda_unit='decision',
             source_sha256={name:sha256(ROOT / 'rl/src/soku_rl/rl' / name) for name in (
                 'corner_break_task.py', 'guard_spirit_credit.py', 'target_card_view.py')})
+    before = getattr(args, 'corner_break_before_reference', None)
+    after = getattr(args, 'corner_break_after_reference', None)
+    if before is not None or after is not None:
+        coefficient = args.corner_break_reference_coef
+        if (not corner_task or before is None or after is None or args.stop_at is not None
+                or args.frozen or not np.isfinite(coefficient) or coefficient <= 0):
+            raise ValueError('Both corner reference checkpoints and a positive training KL weight are required')
+        reference_spec = dict(coefficient=coefficient,
+                              objective='KL(reference||student), packed actions, mean per active phase',
+                              source_sha256={name: sha256(ROOT / 'rl/src/soku_rl/rl' / name) for name in
+                                             ('corner_phase_reference.py', 'response_window_ppo.py')})
+        for key, pointer in (('before', before), ('after', after)):
+            receipt = read(pointer)
+            model_path = Path(receipt['model']).resolve()
+            if sha256(model_path) != receipt['model_sha256']:
+                raise ValueError(f'Invalid {key} corner reference model receipt')
+            reference_spec[key] = dict(path=str(pointer.resolve()), sha256=sha256(pointer),
+                                       model=str(model_path), model_sha256=receipt['model_sha256'])
+        hashes['corner_break_references'] = reference_spec
     if shared_actor:
         hashes.update(architecture=SHARED_TARGET_CARD_ARCHITECTURE,
                       shared_policy_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/target_card_ppo.py'),

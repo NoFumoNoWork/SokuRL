@@ -18,7 +18,16 @@ def parse_args(argv=None):
     parser.add_argument('--seed', type=int, default=2026120101)
     parser.add_argument('--frozen', action='store_true', help='Evaluate without updating the policy')
     parser.add_argument('--resume', action='store_true', help='Continue the same run from its verified checkpoint')
+    parser.add_argument('--before-break-reference', dest='corner_break_before_reference', type=Path,
+                        help='Frozen checkpoint JSON for decisions leading up to the first break')
+    parser.add_argument('--after-break-reference', dest='corner_break_after_reference', type=Path,
+                        help='Frozen checkpoint JSON for decisions following the first break')
     selected = parser.parse_args(argv)
+    refs = (selected.corner_break_before_reference, selected.corner_break_after_reference)
+    if any(refs) and not all(refs):
+        parser.error('Specify both phase reference checkpoints together')
+    if any(refs) and selected.frozen:
+        parser.error('Use phase references only during training')
     # Use the normal learner's defaults for PPO, execution and checkpoint handling.
     args = trainer.build_parser().parse_args([str(selected.named_model), str(selected.bridge),
         str(selected.output), '--bridge-sha', selected.bridge_sha, '--forward-buffer-guard',
@@ -26,6 +35,7 @@ def parse_args(argv=None):
         '--opponent-start-edge', '--corner-opening-distance', '600', '--wins-required', '1',
         '--fixed-weather', 'clear'])
     vars(args).update(vars(selected))
+    args.corner_break_reference_coef = 0.1
     args.corner_break_task = True
     return args
 
