@@ -373,6 +373,37 @@ def mask_passive_corner_hp(args):
     return masked
 
 
+def checked_reference(pointer, name):
+    receipt = read(pointer)
+    model_path = Path(receipt['model']).resolve()
+    if sha256(model_path) != receipt['model_sha256']:
+        raise ValueError(f'Invalid {name} corner reference model receipt')
+    return dict(path=str(pointer.resolve()), sha256=sha256(pointer), model=str(model_path),
+                model_sha256=receipt['model_sha256'])
+
+
+def passive_reference_spec(args):
+    pointer = getattr(args, 'passive_corner_reference', None)
+    coefficient = getattr(args, 'passive_corner_reference_coef', None)
+    if pointer is None:
+        if coefficient is not None:
+            raise ValueError('A passive corner reference coefficient requires a teacher checkpoint')
+        return None
+    coefficient = 0.1 if coefficient is None else coefficient
+    if (args.single_role != 'MarisaGodToPassive' or not args.passive_no_chip_visible_hp
+            or args.frozen or args.stop_at is not None or getattr(args, 'corner_break_task', False)
+            or not np.isfinite(coefficient) or coefficient <= 0):
+        raise ValueError('Passive corner reference requires visible-HP mixed BO3 training and a positive KL weight')
+    return dict(coefficient=coefficient, teacher=checked_reference(pointer, 'passive'),
+                objective='KL(reference||student), full packed actions, mean over eligible pressure decisions',
+                opponent_hp_mask=10000, student_opponent_hp='visible', teacher_history='all decisions',
+                wall_distance=100, separation=160, held_back=True, after_switch_only=True,
+                after_crush='disabled until a later native block against the opponent or a new round',
+                source_sha256={name:sha256(ROOT / 'rl/src/soku_rl/rl' / name) for name in (
+                    'passive_corner_reference.py', 'corner_phase_reference.py', 'response_window_ppo.py',
+                    'target_card_view.py', 'passive_corner_credit.py', 'corner_break_task.py')})
+
+
 def stage(model, args, report, phase, episode, interface, scripts, game, stop_control):
     role, budget = report.get("phase_plan", DEFAULT_PHASES)[phase]
     corner_task = getattr(args, 'corner_break_task', False)
@@ -399,6 +430,11 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
     books, terminals = {}, {}
     guard_audits, skill_audits = {}, {}
     round_profiles = {}
+    pressure_spec = report['inputs'].get('passive_corner_reference')
+    pressure_gates = {}
+    if pressure_spec:
+        from soku_rl.rl.passive_corner_reference import PassiveCornerReference, ReferenceGate
+        pressure_gates = {slot: ReferenceGate(lanes[slot][1]) for slot in slots}
 
     def account(slot, native, timestep, step):
         seat = lanes[slot][1]
@@ -416,6 +452,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             if args.stop_at is not None:
                 round_profiles[slot] = []
         details = timestep.diagnostics
+        if pressure_spec:
+            pressure_gates[slot].observe(native, details['native_combat_events'], 'round_started' in step.events)
         book = books[slot]
         book.observe(frame, details["shared_native_context"][0].players, details.get("native_combat_events"),
                      complete="native_combat_events" in details)
@@ -545,19 +583,23 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         callbacks = CallbackList([history, NativeDurationCallback(), audit])
         reference = None
         reference_spec = report['inputs'].get('corner_break_references')
-        if reference_spec is not None:
+        if reference_spec is not None or pressure_spec is not None:
             from soku_rl.rl.corner_phase_reference import CornerPhaseReference
             teachers = []
+            sources = (('teacher', pressure_spec['teacher']),) if pressure_spec else (
+                ('before', reference_spec['before']), ('after', reference_spec['after']))
             with preserve_rng():
-                for key in ('before', 'after'):
-                    source = reference_spec[key]
+                for key, source in sources:
                     if sha256(source['model']) != source['model_sha256']:
                         raise ValueError(f'Changed {key} corner reference model')
                     teacher = model_class.load(source['model'], device='cpu').policy
                     if type(teacher) is not type(model.policy):
                         raise ValueError(f'Incompatible {key} corner reference policy')
                     teachers.append(teacher.eval().requires_grad_(False))
-            reference = CornerPhaseReference(raw, *teachers, reference_spec['coefficient'])
+            if pressure_spec:
+                reference = PassiveCornerReference(raw, teachers[0], pressure_gates, pressure_spec['coefficient'])
+            else:
+                reference = CornerPhaseReference(raw, *teachers, reference_spec['coefficient'])
             callbacks.callbacks.append(reference)
         report.update(status="RUNNING", phase=phase + 1, role=role)
         starting_updates = model._n_updates
@@ -656,7 +698,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             if lane_plan is not None:
                 report['cycles'][-1]['role_decisions'] = dict(audit.role_decisions)
             if reference is not None:
-                report['cycles'][-1]['corner_break_reference_kl'] = reference.summary()
+                key = 'passive_corner_reference_kl' if pressure_spec else 'corner_break_reference_kl'
+                report['cycles'][-1][key] = reference.summary()
             if ("checkpoint" not in report or report["checkpoint"]["completed"] < len(world.games)):
                 save(model, args.output, report)
             else:
@@ -754,12 +797,7 @@ def run(args):
                               source_sha256={name: sha256(ROOT / 'rl/src/soku_rl/rl' / name) for name in
                                              ('corner_phase_reference.py', 'response_window_ppo.py')})
         for key, pointer in (('before', before), ('after', after)):
-            receipt = read(pointer)
-            model_path = Path(receipt['model']).resolve()
-            if sha256(model_path) != receipt['model_sha256']:
-                raise ValueError(f'Invalid {key} corner reference model receipt')
-            reference_spec[key] = dict(path=str(pointer.resolve()), sha256=sha256(pointer),
-                                       model=str(model_path), model_sha256=receipt['model_sha256'])
+            reference_spec[key] = checked_reference(pointer, key)
         hashes['corner_break_references'] = reference_spec
     if shared_actor:
         hashes.update(architecture=SHARED_TARGET_CARD_ARCHITECTURE,
@@ -812,6 +850,9 @@ def run(args):
             source=sha256(ROOT / 'rl/src/soku_rl/rl/god_to_passive.py'))
     mask_corner_hp = mask_passive_corner_hp(args)
     no_chip = getattr(args, 'passive_no_chip_visible_hp', False)
+    pressure_reference = passive_reference_spec(args)
+    if pressure_reference is not None:
+        hashes['passive_corner_reference'] = pressure_reference
     if mask_corner_hp or no_chip:
         if (args.single_role not in ('MarisaGodToPassive', 'MarisaPassive') or
                 args.passive_profile != 'responsive_keepaway' or
@@ -1134,6 +1175,10 @@ def build_parser():
     parser.add_argument('--passive-no-chip-visible-hp', action='store_true',
                         help='Keep true HP visible, exclude confirmed block chip across the passive phase, '
                              'and reward guard pressure at either wall.')
+    parser.add_argument('--passive-corner-reference', type=Path,
+                        help='Masked-HP teacher checkpoint for defended passive corners in mixed BO3 training.')
+    parser.add_argument('--passive-corner-reference-coef', type=float,
+                        help='KL weight for the passive corner teacher (default 0.1 with a teacher).')
     parser.add_argument('--opponent-start-hp', type=int, default=10000,
                         help='Set passive opponent HP at the beginning of each native small round')
     parser.add_argument('--opponent-start-edge', action='store_true',

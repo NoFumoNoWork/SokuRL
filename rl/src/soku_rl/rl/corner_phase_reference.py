@@ -9,18 +9,20 @@ from stable_baselines3.common.callbacks import BaseCallback
 PHASES = ('setup', 'break', 'damage')
 
 
-class CornerPhaseReference(BaseCallback):
-    def __init__(self, raw, before, after, coefficient):
+class RolloutReference(BaseCallback):
+    """Freeze targets on the actual recurrent decisions, then align them to PPO minibatches."""
+
+    def __init__(self, raw, teachers, coefficient):
         super().__init__()
         self.raw = raw
-        self.teachers = {'break': before, 'damage': after}
+        self.teachers = teachers
         self.coefficient = coefficient
         # Teacher recurrence is independent of the learner, the active phase,
         # PPO rollout boundaries and reindexing when a physical lane retires.
         self.history = {phase: {} for phase in self.teachers}
 
-    def phases(self):
-        return [self.raw.world.batch.corner_tasks[slot].phase for slot in self.raw.slots]
+    def teacher_view(self, observations):
+        return observations
 
     def _on_rollout_start(self):
         buffer = self.model.rollout_buffer
@@ -35,11 +37,12 @@ class CornerPhaseReference(BaseCallback):
     @torch.no_grad()
     def record(self, observations, starts, position):
         slots = self.raw.slots
-        routes = torch.tensor([PHASES.index(phase) for phase in self.decision_phases])
+        routes = torch.tensor([self.phase_names.index(phase) for phase in self.decision_phases])
         if (self.routes[:, position] >= 0).any():
             raise RuntimeError('Repeated phase-reference rollout position')
         self.routes[:, position] = routes
         self.sampled.update(self.decision_phases)
+        observations = self.teacher_view(observations)
         for phase, teacher in self.teachers.items():
             states = self.history[phase]
             initials = []
@@ -52,8 +55,11 @@ class CornerPhaseReference(BaseCallback):
             distribution, following = teacher.get_distribution(observations, previous, starts)
             for lane, slot in enumerate(slots):
                 states[slot] = tuple(t[:, lane:lane + 1].clone() for t in following)
-            active = routes == PHASES.index(phase)
+            active = self.teacher_rows(phase, routes)
             self.targets[active, position] = distribution.distribution.probs[active]
+
+    def teacher_rows(self, name, routes):
+        return routes == self.phase_names.index(name)
 
     def _on_step(self):
         # SB3 invokes this after env.step and before buffer.add. The saved
@@ -72,7 +78,7 @@ class CornerPhaseReference(BaseCallback):
         choices = (student.probs > 0).sum(dim=1) > 1
         loss = student.probs.new_zeros(())
         for phase in self.teachers:
-            active = actor_mask & choices & (routes == PHASES.index(phase))
+            active = actor_mask & choices & self.teacher_rows(phase, routes)
             if not active.any():
                 continue
             y = targets[active]
@@ -82,8 +88,19 @@ class CornerPhaseReference(BaseCallback):
             kl = (torch.special.xlogy(y, y) - y * log_p).sum(dim=1)
             loss = loss + self.coefficient * kl.mean()
             self.kl_sum[phase] += kl.detach().sum().item()
-            self.loss_rows[phase] += len(kl)
+            for route, count in zip(*routes[active].unique(return_counts=True)):
+                self.loss_rows[self.phase_names[int(route)]] += int(count)
         return loss
+
+
+class CornerPhaseReference(RolloutReference):
+    phase_names = PHASES
+
+    def __init__(self, raw, before, after, coefficient):
+        super().__init__(raw, {'break': before, 'damage': after}, coefficient)
+
+    def phases(self):
+        return [self.raw.world.batch.corner_tasks[slot].phase for slot in self.raw.slots]
 
     def summary(self):
         return dict(coefficient=self.coefficient,

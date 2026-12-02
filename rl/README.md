@@ -102,6 +102,17 @@ either wall. The round ledger records physical `signed_net_hp`, excluded
 `passive_block_chip_hp` and its normalized `passive_block_chip_adjustment`.
 Evaluate both pure opponents with the ordinary full-health frozen settings.
 
+For a KL warm start on this course, add `--passive-corner-reference CHECKPOINT.json`.
+The frozen teacher receives the student's decision history with opponent HP set
+to 10000. The student sees the real HP. When passive control is active and the
+opponent holds back within 100 of either wall and 160 of the student, PPO adds
+the forward KL over the complete packed action distribution, including cards.
+After a real guard break, the reference resumes on the next successful block
+or resets at the next small round. `--passive-corner-reference-coef` defaults
+to 0.1 when a checkpoint is supplied. Each cycle records the sampled gates,
+eligible training rows by wall and summed KL in `passive_corner_reference_kl`.
+An independent continuation from the saved student can omit the reference.
+
 The current research question is how to retain useful recorded combat skills
 while PPO learns better timing, positioning and damage exchange. Two related
 investigations remain distinct:
