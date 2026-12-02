@@ -7,9 +7,10 @@ from test_corner_break_task import block, hit
 
 
 def frame(book, number, *, loc=100, gap=160, back=True, passive=True, spirit=1000,
-          maximum=1000, action=0, events=(), hp=10000, **kwargs):
+          maximum=1000, action=0, events=(), hp=10000, own_hp=10000, synthetic=False, **kwargs):
     pair = [10000, 10000]
     pair[1-book.seat] = hp
+    pair[book.seat] = own_hp
     status, raw = facts(number, hp=pair, **kwargs)
     own, enemy = (raw.p1, raw.p2) if book.seat == 0 else (raw.p2, raw.p1)
     facing = 1 if loc < 640 else -1
@@ -17,7 +18,7 @@ def frame(book, number, *, loc=100, gap=160, back=True, passive=True, spirit=100
     enemy.facing = facing
     enemy.input.horizontalAxis = -3 * facing if back else facing
     enemy.spirit, enemy.maxSpirit, enemy.actionId = spirit, maximum, action
-    return book.observe(status, raw, passive_control=passive, combat_events=events)
+    return book.observe(status, raw, passive_control=passive, combat_events=events, synthetic=synthetic)
 
 
 @pytest.mark.parametrize('seat,loc', [(0, 100), (0, 1180), (1, 100), (1, 1180)])
@@ -84,3 +85,57 @@ def test_signed_depletion_at_gate_and_off_gate_recovery():
     assert reward == pytest.approx(.0025)
     assert frame(book, 3, spirit=50, gap=161)[1] == 0
     assert frame(book, 4, spirit=51, gap=161)[1] == pytest.approx(-.0025)
+
+
+@pytest.mark.parametrize('seat', [0, 1])
+def test_no_chip_only_deducts_outgoing_native_blocks_after_switch(seat):
+    book = BO3FrameAccounting(seat, passive_no_chip_visible_hp=True)
+    frame(book, 0)
+    def contact(before, after, **kw):
+        return dict(block(1000, 1000, seat, hp_after=after), hp_before=before, **kw)
+
+    # The block crossing the damage threshold was still delivered by God AI.
+    _, reward, parts = frame(book, 1, hp=5000, passive=False, events=[contact(10000, 5000)])
+    assert reward == .5 and parts['passive_block_chip_hp'] == 0
+    contacts = [contact(5000, 4900), contact(4900, 4870, kind='BLOCK_HIGH_RESOLUTION'),
+                hit(4870, 4570, 1, action=143, seat=seat),
+                dict(hit(4570, 4500, 2, action=143, seat=seat), hit_or_block='ARMOR'),
+                contact(10000, 9800, attacker_seat=1-seat, defender_seat=seat),
+                contact(5000, 4900, kind='ATTACK_ISSUED')]
+    _, reward, parts = frame(book, 2, loc=640, hp=4500, own_hp=9800, events=contacts)
+    assert parts['signed_net_hp'] == 300
+    assert parts['passive_block_chip_hp'] == 130
+    assert parts['passive_block_chip_adjustment'] == pytest.approx(-.013)
+    assert reward == pytest.approx(.017)
+    assert frame(book, 3, hp=4550, own_hp=9900)[1] == pytest.approx(.005)
+
+    win = (1, 0) if seat == 0 else (0, 1)
+    frame(book, 4, hp=0, own_hp=9900, scores=win, round=1)
+    row, = book.adapter.accounting.rounds
+    assert row['signed_net_hp'] == 9900
+    assert row['passive_block_chip_hp'] == 130
+    assert row['reward'] == pytest.approx(.99 + row['passive_block_chip_adjustment'])
+    assert frame(book, 5, scores=win, round=1, events=contacts)[1] == 0
+    second_win = tuple(2*n for n in win)
+    _, reward, _ = frame(book, 6, hp=0, scores=second_win, final=True, round=2)
+    assert reward == 2 and book.adapter.accounting.rounds[1]['passive_block_chip_hp'] == 0
+
+
+def test_no_chip_preserves_corner_credit_true_hit_and_timeout():
+    book = BO3FrameAccounting(0, 10, wins_required=1, passive_no_chip_visible_hp=True)
+    frame(book, 0, hp=700)
+    block1 = dict(block(1000, 750, hp_after=600), hp_before=700)
+    assert frame(book, 1, hp=600, spirit=750, events=[block1])[1] == pytest.approx(.0025)
+    assert frame(book, 2, hp=600, spirit=801)[1] == pytest.approx(-.0025)
+    crush = dict(block(200, 800, attack=2, hp_after=501), hp_before=600)
+    _, reward, parts = frame(book, 3, hp=1, spirit=800, maximum=800, action=71,
+                             events=[crush, hit(501, 1, 1, action=143)])
+    assert parts['passive_block_chip_hp'] == 99
+    assert reward == pytest.approx(.05 + .05)
+    assert frame(book, 10, hp=1, events=[dict(crush, hp_before=1, hp_after=1)])[0].request_forfeit
+    assert frame(book, 10, hp=1, own_hp=0, synthetic=True, events=[crush])[1] == 0
+    _, reward, _ = frame(book, 11, hp=1, own_hp=0, scores=(0, 1), round=1)
+    assert reward == -2
+    row, = book.adapter.accounting.rounds
+    assert (row['passive_block_chip_hp'], row['signed_net_hp']) == (199, 699)
+    assert row['reward'] == pytest.approx(-1.90)

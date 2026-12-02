@@ -4,6 +4,16 @@ from .guard_spirit_credit import ThresholdGuardCredit
 from .pressure_signed import signed_spirit
 
 
+def block_chip_hp(events, learner_seat):
+    """Return HP removed by resolved blocks against the learner's opponent."""
+    return sum(
+        max(0, max(0, event['hp_before']) - max(0, event['hp_after']))
+        for event in events
+        if event['kind'] in BLOCKS and event.get('hit_or_block') == 'BLOCK'
+        and event['attacker_seat'] == learner_seat and event['defender_seat'] == 1 - learner_seat
+    )
+
+
 def in_corner_range(learner_x, opponent_x):
     return min(opponent_x, 1280 - opponent_x) <= 100 and abs(learner_x - opponent_x) <= 160
 

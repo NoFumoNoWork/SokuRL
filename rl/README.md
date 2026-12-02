@@ -93,6 +93,15 @@ The ordinary match clock, HP rewards and win/loss accounting still apply.
 Use `--mask-passive-corner-hp` on frozen pure-passive evaluations to reproduce
 the training observation. Pure God AI uses the original observation.
 
+For the same mixed BO3 course with visible HP, train with
+`--passive-no-chip-visible-hp`. During passive control, actual HP lost on a
+confirmed block anywhere on the stage gives zero HP reward. True hits, armor
+hits, learner damage taken, timeouts and BO3 win/loss keep their ordinary
+values. The local spirit, recovery and guard-break rewards still apply at
+either wall. The round ledger records physical `signed_net_hp`, excluded
+`passive_block_chip_hp` and its normalized `passive_block_chip_adjustment`.
+Evaluate both pure opponents with the ordinary full-health frozen settings.
+
 The current research question is how to retain useful recorded combat skills
 while PPO learns better timing, positioning and damage exchange. Two related
 investigations remain distinct:

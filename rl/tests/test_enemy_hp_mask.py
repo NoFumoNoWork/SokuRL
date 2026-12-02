@@ -11,7 +11,7 @@ from soku_rl.env.observation.shared_native import (
 )
 from soku_rl.rl.danger_contract import NUMERIC
 from soku_rl.rl.target_card_view import OPPONENT_HP_INDEX, REJECTIONS, TargetCardView
-from train_target_card_bo3 import SlotHistoryView
+from train_target_card_bo3 import SlotHistoryView, build_parser, mask_passive_corner_hp
 from test_command_panel import compiler
 from test_teacher_shared_native import native_example, public_example
 
@@ -75,7 +75,12 @@ def test_enemy_hp_across_packed_and_terminal_observations(seat, masked):
 
 
 @pytest.mark.parametrize("seat", (0, 1))
-def test_corner_mask_uses_current_seat_phase_and_geometry(seat):
+@pytest.mark.parametrize("flag,expected_at_corner", [
+    ("--passive-corner-break-credit", 10000), ("--mask-passive-corner-hp", 10000),
+    ("--passive-no-chip-visible-hp", 4342),
+])
+def test_corner_mask_uses_current_seat_phase_and_geometry(seat, flag, expected_at_corner):
+    args = build_parser().parse_args(["named", "bridge", "output", "--bridge-sha", "sha", flag])
     env = DummyVecEnv([lambda: SeatFixture(seat)])
     env.slots = [3]
     passive = {False: True, True: False}
@@ -84,10 +89,11 @@ def test_corner_mask_uses_current_seat_phase_and_geometry(seat):
         return passive[terminal]
 
     commands = TargetCardView(env, None, compiler().package,
-                              cast_penalties=dict.fromkeys(REJECTIONS, 0.), passive_corner_mask=phase)
+                              cast_penalties=dict.fromkeys(REJECTIONS, 0.),
+                              passive_corner_mask=phase if mask_passive_corner_hp(args) else None)
     try:
         commands.reset()
-        for positions, expected in (((200, 100), 10000), ((1020, 1180), 10000),
+        for positions, expected in (((200, 100), expected_at_corner), ((1020, 1180), expected_at_corner),
                                     ((261, 100), 4342), ((600, 700), 4342)):
             current = observation(seat, 4342, positions)
             row, = commands._encode([current])
@@ -98,6 +104,14 @@ def test_corner_mask_uses_current_seat_phase_and_geometry(seat):
         assert commands._terminal_observation(corner, 0)[OPPONENT_HP_INDEX] == 4342
         passive.update({False: False, True: True})
         assert commands._encode([corner])[0, OPPONENT_HP_INDEX] == 4342
-        assert commands._terminal_observation(corner, 0)[OPPONENT_HP_INDEX] == 10000
+        assert commands._terminal_observation(corner, 0)[OPPONENT_HP_INDEX] == expected_at_corner
     finally:
         commands.close()
+
+
+@pytest.mark.parametrize('masked_flag', ['--passive-corner-break-credit', '--mask-passive-corner-hp'])
+def test_no_chip_visible_hp_rejects_masked_presets(masked_flag):
+    args = build_parser().parse_args(['named', 'bridge', 'output', '--bridge-sha', 'sha',
+                                      '--passive-no-chip-visible-hp', masked_flag])
+    with pytest.raises(ValueError, match='conflicts'):
+        mask_passive_corner_hp(args)

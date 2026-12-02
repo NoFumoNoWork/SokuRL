@@ -366,6 +366,13 @@ def summarize_corner_break(games):
                 episodes_with_second_break=sum(row['additional_crushes'] > 0 for row in successes))
 
 
+def mask_passive_corner_hp(args):
+    masked = getattr(args, 'passive_corner_break_credit', False) or getattr(args, 'mask_passive_corner_hp', False)
+    if masked and getattr(args, 'passive_no_chip_visible_hp', False):
+        raise ValueError('Visible-HP no-chip training conflicts with passive corner HP masking')
+    return masked
+
+
 def stage(model, args, report, phase, episode, interface, scripts, game, stop_control):
     role, budget = report.get("phase_plan", DEFAULT_PHASES)[phase]
     corner_task = getattr(args, 'corner_break_task', False)
@@ -456,6 +463,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          guard_spirit_credit=getattr(args, 'guard_spirit_credit', False),
                          guard_contact_credit=getattr(args, 'guard_contact_credit', False),
                          passive_corner_break_credit=getattr(args, 'passive_corner_break_credit', False),
+                         passive_no_chip_visible_hp=getattr(args, 'passive_no_chip_visible_hp', False),
                          corner_break_task=corner_task)
     batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = (
@@ -495,9 +503,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         commands = TargetCardView(raw, interface, scripts,
                                   cast_penalties=dict.fromkeys(REJECTIONS, 0. if corner_task else CAST_COST),
                                   mask_opponent_hp=corner_task,
-                                  passive_corner_mask=(world.passive_controls_observation if
-                                      getattr(args, 'passive_corner_break_credit', False) or
-                                      getattr(args, 'mask_passive_corner_hp', False) else None),
+                                  passive_corner_mask=world.passive_controls_observation if mask_passive_corner_hp(args) else None,
                                   forward_buffer_guard=getattr(args, 'forward_buffer_guard', False))
         view = SlotHistoryView(commands, books, terminals)
         shared_actor = report['inputs'].get('architecture') == SHARED_TARGET_CARD_ARCHITECTURE
@@ -804,15 +810,20 @@ def run(args):
         hashes['god_to_passive'] = dict(damage_threshold=[4000, 6000], seed='world_seed',
             trigger='round_damage_dealt > threshold', passive='responsive_keepaway',
             source=sha256(ROOT / 'rl/src/soku_rl/rl/god_to_passive.py'))
-    if getattr(args, 'passive_corner_break_credit', False) or getattr(args, 'mask_passive_corner_hp', False):
+    mask_corner_hp = mask_passive_corner_hp(args)
+    no_chip = getattr(args, 'passive_no_chip_visible_hp', False)
+    if mask_corner_hp or no_chip:
         if (args.single_role not in ('MarisaGodToPassive', 'MarisaPassive') or
                 args.passive_profile != 'responsive_keepaway' or
                 (args.round_limit, wins_required, opponent_start_hp, opponent_start_edge) != (7200, 2, 10000, False)):
-            raise ValueError('Passive corner masking requires a full-health responsive BO3')
-        credit = getattr(args, 'passive_corner_break_credit', False)
+            raise ValueError('Passive corner training and evaluation require a full-health responsive BO3')
+        credit = getattr(args, 'passive_corner_break_credit', False) or no_chip
         if credit and (args.frozen or args.single_role != 'MarisaGodToPassive'):
             raise ValueError('Local guard credit requires the God to passive training role')
-        hashes['passive_corner_hp_mask'] = dict(constant=10000, wall_distance=100, separation=160)
+        if mask_corner_hp:
+            hashes['passive_corner_hp_mask'] = dict(constant=10000, wall_distance=100, separation=160)
+        if no_chip:
+            hashes['passive_no_chip_visible_hp'] = True
         hashes['passive_corner_break_credit'] = credit
         hashes['passive_corner_source'] = {name:sha256(ROOT / 'rl/src/soku_rl/rl' / name)
             for name in ('passive_corner_credit.py', 'guard_spirit_credit.py', 'corner_break_task.py',
@@ -1120,6 +1131,9 @@ def build_parser():
                         help='Use masked opponent HP and local guard credit in the passive phase at either wall.')
     parser.add_argument('--mask-passive-corner-hp', action='store_true',
                         help='Apply the same local opponent HP observation mask without changing rewards.')
+    parser.add_argument('--passive-no-chip-visible-hp', action='store_true',
+                        help='Keep true HP visible, exclude confirmed block chip across the passive phase, '
+                             'and reward guard pressure at either wall.')
     parser.add_argument('--opponent-start-hp', type=int, default=10000,
                         help='Set passive opponent HP at the beginning of each native small round')
     parser.add_argument('--opponent-start-edge', action='store_true',
