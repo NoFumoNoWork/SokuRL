@@ -113,6 +113,15 @@ to 0.1 when a checkpoint is supplied. Each cycle records the sampled gates,
 eligible training rows by wall and summed KL in `passive_corner_reference_kl`.
 An independent continuation from the saved student can omit the reference.
 
+To finish a partially played six-lane course, start a new no-reference output
+with the original seed and total quota. Pass the
+stopped run's `report.json` to `--fixture-prefix-report` and its exact
+checkpoint to `--initial-checkpoint`. The new game ledger includes the
+inherited matches and continues each lane's actual match ordinal. The
+new cycle and reset logs cover only the continuation. The `fixture_prefix`
+receipt identifies the source run, its teacher configuration, the starting
+student, the model and RNG at the boundary, and all six inherited lane counts.
+
 The current research question is how to retain useful recorded combat skills
 while PPO learns better timing, positioning and damage exchange. Two related
 investigations remain distinct:

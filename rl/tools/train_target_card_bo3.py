@@ -26,7 +26,7 @@ from train_grounded_ppo import measure_update, preserve_rng, restore_rng, rng_st
 from train_no_attention_bo3 import Audit as Action63Audit
 from soku_rl.env.hisouten_env import EpisodeConfig
 from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
-from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, RoleMatchGoal, native_batch, retire_lanes
+from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, RoleMatchGoal, bo3_seeds, native_batch, retire_lanes
 from soku_rl.rl.card_hand_residual import HAND_START, confirmed_card_history
 from soku_rl.rl.card_use_accounting import CardUseAccounting
 from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
@@ -195,6 +195,87 @@ def validate_curriculum(games, phases, lane_count=4, lane_plans=None, lane_quota
             raise ValueError("Checkpoint games do not match the selected curriculum")
     if passive_match_goal is not None and sum(row["role"] == "MarisaPassive" for row in games) > passive_match_goal:
         raise ValueError("Checkpoint exceeds the passive match goal")
+
+
+def paired_mixed_progress(games, seed, budget):
+    """Verify every played fixture in its recorded lane order, including both seats."""
+    counts = [0]*6
+    for index, game in enumerate(games, 1):
+        lane = game['lane_id']
+        ctx = game['context']
+        if not 0 <= lane < len(counts) or counts[lane] >= budget // 6:
+            raise ValueError('Invalid fixture prefix lane or lane quota')
+        ordinal = counts[lane]
+        identity = (game['index'], game['phase'], game['role'], game['learner_seat'],
+                    ctx['lane_id'], ctx['phase'], ctx['role'], ctx['player'], ctx['match_ordinal'],
+                    ctx['world_seed'], ctx['opponent_seed'])
+        role = 'MarisaGodToPassive'
+        expected = (index, 0, role, lane % 2, lane, 0, role, lane % 2, ordinal,
+                    *bo3_seeds(seed, lane, ordinal, paired=True))
+        if identity != expected:
+            raise ValueError('Fixture ledger differs from the original paired mixed course')
+        counts[lane] += 1
+    return counts
+
+
+def read_fixture_prefix(path, initial, inputs, args):
+    """Bind a fresh no-KL output to the stopped KL run and its exact checkpoint."""
+    source = read(path)
+    original = source['inputs']
+    games = source['games']
+    boundary = len(games)
+    budget = source['quota']
+    if (path.resolve().parent == args.output.resolve() or path.name != 'report.json' or initial is None
+            or source['status'] != 'STOPPED' or not source['bridge_verified'] or not source['native_closed']
+            or not original.get('passive_corner_reference') or 'passive_corner_reference' in inputs
+            or inputs.get('frozen') is not False or not inputs.get('passive_no_chip_visible_hp')
+            or inputs.get('phase_plan') != [['MarisaGodToPassive', budget]]
+            or inputs.get('lane_count') != 6 or not inputs.get('paired_seeds') or budget % 6
+            or not 0 < boundary < budget or source.get('external_stop_at') != boundary or args.stop_at is not None
+            or source.get('world_seed_overrides') or args.world_seed_override
+            or source['safety_frames'] != (args.safety_frames or OBSERVATION_HORIZON)):
+        raise ValueError('Expected an independently stopped KL prefix for the same visible-HP course')
+    settings = dict(original)
+    settings.pop('passive_corner_reference')
+    original_student = source['initial_checkpoint']
+    if (settings['initial_checkpoint'] != original_student['sha256']
+            or sha256(original_student['path']) != original_student['sha256']):
+        raise ValueError('KL prefix starting student receipt changed')
+    student = read(Path(original_student['path']))
+    if sha256(student['model']) != student['model_sha256']:
+        raise ValueError('KL prefix original student weights changed')
+    settings['initial_checkpoint'] = inputs['initial_checkpoint']
+    if settings != inputs:
+        raise ValueError('KL prefix course settings differ beyond reference removal and starting checkpoint')
+    if not any(c.get('passive_corner_reference_kl', {}).get('actor_loss_rows', 0) > 0
+               for c in source['cycles']):
+        raise ValueError('KL prefix has no recorded teacher updates')
+    checkpoint = source['checkpoint']
+    pointer = initial.resolve()
+    if (Path(checkpoint['path']).resolve() != pointer or pointer.parent != path.resolve().parent
+            or checkpoint['completed'] != boundary or inputs['initial_checkpoint'] != checkpoint['sha256']
+            or sha256(pointer) != checkpoint['sha256']):
+        raise ValueError('Fixture prefix requires the exact final checkpoint from the stopped KL run')
+    saved = read(pointer)
+    if saved['games'] != games:
+        raise ValueError('KL prefix report games differ from its checkpoint')
+    for key in ('model', 'rng'):
+        if sha256(saved[key]) != saved[key+'_sha256']:
+            raise ValueError(f'KL prefix {key} differs from its checkpoint')
+    manifest = dict(boundary=boundary, lane_counts=paired_mixed_progress(games, inputs['seed'], source['quota']),
+                    source_report=dict(path=str(path.resolve()), sha256=sha256(path)),
+                    source_checkpoint={**checkpoint, **{key:saved[key] for key in
+                        ('model', 'model_sha256', 'rng', 'rng_sha256', 'transitions', 'updates')}},
+                    source_initial_checkpoint={**original_student, 'model':student['model'],
+                                               'model_sha256':student['model_sha256']}, previous_inputs=original)
+    return manifest, games
+
+
+def validate_continuation_games(checkpoint, persisted, reported, prefix, seed, budget):
+    if (persisted[:len(prefix)] != prefix or len(persisted) != checkpoint['completed']
+            or reported[:len(persisted)] != persisted):
+        raise ValueError('Saved continuation games disagree with the verified prefix and ledger')
+    paired_mixed_progress(persisted, seed, budget)
 
 
 def world_seed_overrides(saved, requested, phases, games, lane_count=4):
@@ -1046,6 +1127,14 @@ def run(args):
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
                   quota=total_matches, oge=artifact is not None,
                   card_credit_audit=getattr(args, 'card_credit_audit', False))
+    prefix_path = getattr(args, 'fixture_prefix_report', None)
+    if prefix_path is not None:
+        prefix, prefix_games = read_fixture_prefix(prefix_path, initial, hashes, args)
+        report['fixture_prefix'] = hashes['fixture_prefix'] = prefix
+        report['games'] = prefix_games.copy()
+        # Until a new game settles, the unchanged external checkpoint is a
+        # complete recovery point even if the first new rollout is interrupted.
+        report['checkpoint'] = {key:prefix['source_checkpoint'][key] for key in ('path','sha256','completed')}
     if lane_plans is not None:
         report['phase_lane_plan'] = hashes['phase_lane_plan']
         if passive_match_goal is None:
@@ -1067,6 +1156,13 @@ def run(args):
         if not can_resume or not prior.get("native_closed") or prior["inputs"] != hashes:
             raise ValueError("Resume requires a matching stopped or failed run")
         checkpoint = prior.get("checkpoint")
+        if prefix_path is not None:
+            if (prior.get('fixture_prefix') != prefix or prior['games'][:prefix['boundary']] != prefix_games
+                    or checkpoint is None or checkpoint['completed'] < prefix['boundary']):
+                raise ValueError('Continuation changed the inherited KL fixture prefix')
+            if (Path(checkpoint['path']).resolve().parent != out
+                    and checkpoint != report['checkpoint']):
+                raise ValueError('Continuation points outside its checkpoint directory and verified KL boundary')
         if checkpoint is None:
             if prior["games"] or (not initial and not shared_actor) or (initial and "initial_checkpoint" not in prior):
                 raise ValueError("Zero-game resume requires an unchanged initial checkpoint")
@@ -1085,12 +1181,20 @@ def run(args):
             validate_curriculum(saved["games"], phases, lane_count, lane_plans, lane_quotas, passive_match_goal)
             if sha256(saved["model"]) != saved["model_sha256"] or sha256(saved["rng"]) != saved["rng_sha256"]:
                 raise ValueError("Model or RNG checkpoint changed")
+            if prefix_path is not None:
+                validate_continuation_games(checkpoint, saved['games'], prior['games'], prefix_games,
+                                            hashes['seed'], total_matches)
         report.update(games=prior["games"] if checkpoint is None else saved["games"],
                       cycles=prior["cycles"], reset_receipts=prior["reset_receipts"],
                       opponent_hp_patches=prior.get('opponent_hp_patches', []),
                       prior_errors=prior.get("prior_errors", []) + ([prior["error"]] if "error" in prior else []))
         if checkpoint is not None:
             report["checkpoint"] = checkpoint
+        if prefix_path is not None:
+            # PPO can update between settled matches; only persisted updates
+            # belong to the recovered student's optimization history.
+            report['cycles'] = [c for c in report['cycles'] if c['transitions'] <= saved['transitions']
+                                and c['updates'] <= saved['updates']]
         if 'initial_checkpoint' in prior:
             report['initial_checkpoint'] = prior['initial_checkpoint']
         target = stop_control.read()
@@ -1167,6 +1271,8 @@ def build_parser():
     parser.add_argument("--safety-frames", type=int, help="Outer episode safety horizon; resumes inherit the saved setting")
     parser.add_argument("--expanded-roster", action="store_true", help="Use Youmu and Cirno blocks after the first 200 matches")
     parser.add_argument('--initial-checkpoint', type=Path, help='Verified packed checkpoint JSON for an independent trial')
+    parser.add_argument('--fixture-prefix-report', type=Path,
+                        help='Finish a stopped paired KL course with its original fixtures and no teacher.')
     parser.add_argument('--single-role', choices=(*GOD_OPPONENTS, 'MarisaPassive', 'MarisaGodToPassive'))
     parser.add_argument('--passive-corner-break-credit', action='store_true',
                         help='Use masked opponent HP and local guard credit in the passive phase at either wall.')
