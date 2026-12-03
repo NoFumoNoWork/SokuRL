@@ -24,18 +24,19 @@ def frame(book, number, *, loc=100, gap=160, back=True, passive=True, spirit=100
 @pytest.mark.parametrize('seat,loc', [(0, 100), (0, 1180), (1, 100), (1, 1180)])
 def test_natural_corner_gate_and_off_gate_recovery(seat, loc):
     book = BO3FrameAccounting(seat, passive_corner_break_credit=True)
-    def tick(n, **kw):
+    def tick(n, loc=loc, **kw):
         return frame(book, n, loc=loc, **kw)[2]['passive_corner_credit']
     tick(0, passive=False)
     assert tick(1, passive=False, spirit=780, events=[block(1000, 780, seat)]) == 0
-    assert tick(2, gap=161, spirit=560, events=[block(780, 560, seat)]) == 0
+    outside = 101 if loc == 100 else 1179
+    assert tick(2, loc=outside, spirit=560, events=[block(780, 560, seat)]) == 0
     assert tick(3, back=False, spirit=340, events=[block(560, 340, seat)]) == 0
     assert tick(4, spirit=350) == 0
     assert tick(5, spirit=150, events=[block(350, 150, seat, attack=2)]) == 0
     assert tick(6, spirit=149, events=[block(150, 149, seat, attack=2)]) == pytest.approx(.0025)
     assert tick(7, spirit=90, events=[block(149, 90, seat, attack=2)]) == 0
-    assert tick(8, gap=161, spirit=140) == 0
-    assert tick(9, gap=161, spirit=129, events=[block(141, 129, seat, attack=3)]) == pytest.approx(-.0025)
+    assert tick(8, loc=outside, spirit=140) == 0
+    assert tick(9, loc=outside, spirit=129, events=[block(141, 129, seat, attack=3)]) == pytest.approx(-.0025)
     audit = book.passive_corner.summary()
     assert audit['qualifying_attacks'] == audit['revoked_awards'] == 1
     assert audit['reward_total'] == 0
@@ -43,13 +44,29 @@ def test_natural_corner_gate_and_off_gate_recovery(seat, loc):
     assert not in_corner_range(261, 101) and not in_corner_range(1019, 1179)
 
 
-def test_genuine_crush_and_same_frame_hit_vest_credit_and_keep_normal_hp_reward():
+@pytest.mark.parametrize('seat,loc', [(0, 100), (0, 1180), (1, 100), (1, 1180)])
+@pytest.mark.parametrize('preset', ['passive_corner_break_credit', 'passive_no_chip_visible_hp'])
+def test_projectile_credit_follows_defender_across_separation_changes(seat, loc, preset):
+    book = BO3FrameAccounting(seat, **{preset: True})
+    frame(book, 0, loc=loc)
+    for n, (gap, before, after) in enumerate([(220, 1000, 910), (120, 910, 840), (161, 840, 770)], 1):
+        event = dict(block(before, after, seat), hp_before=10000)
+        _, reward, _ = frame(book, n, loc=loc, gap=gap, spirit=after, events=[event])
+        assert reward == pytest.approx(.0025 if n == 3 else 0)
+    assert book.passive_corner.summary()['confirmed_block_spirit'] == 230
+    assert not in_corner_range(loc + (161 if loc == 100 else -161), loc)
+    assert frame(book, 4, loc=loc, gap=600, spirit=820)[1] == 0
+    assert frame(book, 5, loc=loc, gap=600, spirit=821)[1] == pytest.approx(-.0025)
+
+
+@pytest.mark.parametrize('gap', [160, 600])
+def test_genuine_crush_and_same_frame_hit_vest_credit_and_keep_normal_hp_reward(gap):
     book = BO3FrameAccounting(0, passive_corner_break_credit=True)
     frame(book, 0)
     frame(book, 1, spirit=750, events=[block(1000, 750)])
     breaking = block(200, 800, hp_after=7900)
     first_hit = hit(7900, 7400, 1, action=143)
-    _, reward, parts = frame(book, 2, hp=7400, spirit=800, maximum=800, action=71,
+    _, reward, parts = frame(book, 2, gap=gap, hp=7400, spirit=800, maximum=800, action=71,
                              events=[breaking, first_hit])
     assert parts['passive_corner_credit'] == pytest.approx(.05)
     assert reward == pytest.approx(.26 + .05)
@@ -83,8 +100,8 @@ def test_signed_depletion_at_gate_and_off_gate_recovery():
     frame(book, 1, spirit=250, passive=False)
     _, reward, _ = frame(book, 2, spirit=-20, events=[block(250, 65516, attack=3)])
     assert reward == pytest.approx(.0025)
-    assert frame(book, 3, spirit=50, gap=161)[1] == 0
-    assert frame(book, 4, spirit=51, gap=161)[1] == pytest.approx(-.0025)
+    assert frame(book, 3, spirit=50, loc=101)[1] == 0
+    assert frame(book, 4, spirit=51, loc=101)[1] == pytest.approx(-.0025)
 
 
 @pytest.mark.parametrize('seat', [0, 1])

@@ -85,7 +85,9 @@ checkpoint to measure coverage with a fixed student.
 
 Training with `--passive-corner-break-credit` masks the visible opposing HP to
 10000 while the passive opponent is within 100 units of either wall and within
-160 of the learner. A blocked attack against a defender holding back earns
+160 of the learner. For spirit and guard-break rewards, the passive defender
+must hold back within 100 units of either wall. The learner can be at any
+distance when the attack connects. A blocked attack earns
 +0.0025 after dealing more than 200 spirit loss from the same attack instance.
 More than 50 spirit regenerated between contacts cancels the outstanding
 credit. A confirmed guard break earns +0.05 and banks the outstanding credit.

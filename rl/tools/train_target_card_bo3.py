@@ -976,6 +976,8 @@ def run_owned(args, cohort):
         if no_chip:
             hashes['passive_no_chip_visible_hp'] = True
         hashes['passive_corner_break_credit'] = credit
+        if credit:
+            hashes['passive_corner_reward_gate'] = dict(wall_distance=100, held_back=True, separation=None)
         hashes['passive_corner_source'] = {name:sha256(ROOT / 'rl/src/soku_rl/rl' / name)
             for name in ('passive_corner_credit.py', 'guard_spirit_credit.py', 'corner_break_task.py',
                          'target_card_view.py', 'bo3_training_env.py')}

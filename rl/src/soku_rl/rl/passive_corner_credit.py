@@ -14,8 +14,13 @@ def block_chip_hp(events, learner_seat):
     )
 
 
+def opponent_at_wall(opponent_x):
+    return min(opponent_x, 1280 - opponent_x) <= 100
+
+
 def in_corner_range(learner_x, opponent_x):
-    return min(opponent_x, 1280 - opponent_x) <= 100 and abs(learner_x - opponent_x) <= 160
+    """Close-range condition for the teacher and opponent HP mask."""
+    return opponent_at_wall(opponent_x) and abs(learner_x - opponent_x) <= 160
 
 
 def available_spirit(raw):
@@ -39,14 +44,14 @@ class PassiveCornerCredit:
     def observe(self, raw, events, passive_control):
         if events is None:
             raise ValueError('Local corner credit requires the native combat event stream')
-        learner, opponent = (raw.p1, raw.p2) if self.learner_seat == 0 else (raw.p2, raw.p1)
+        opponent = raw.p2 if self.learner_seat == 0 else raw.p1
         if not passive_control:
             self.prime(raw)
             return 0.
         self.passive_frames += 1
         horizontal = int(opponent.input.horizontalAxis)
         held_back = horizontal * int(opponent.facing) < 0
-        eligible = in_corner_range(float(learner.x), float(opponent.x)) and held_back
+        eligible = opponent_at_wall(float(opponent.x)) and held_back
         self.gate_frames += int(eligible)
         maximum, action = int(opponent.maxSpirit), int(opponent.actionId)
         crush = (find_crush_block(events, self.learner_seat, self.guard.previous_max, maximum, action)
