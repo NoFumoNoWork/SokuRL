@@ -17,6 +17,7 @@ from .bo3_contract import BO3Config
 from .bo3_native_adapter import NativeBO3Adapter
 from .corner_break_task import CornerBreakTask
 from .passive_corner_credit import PassiveCornerCredit, block_chip_hp
+from .pressure_chain import PressureChain
 from .bo3_result_reward import BO3ResultReward, BO3ResultRewardConfig
 from .pressure_curriculum import spirit_potential
 from .pressure_signed import signed_spirit
@@ -69,7 +70,7 @@ class BO3FrameAccounting:
                  damage_goal_hp=None, spirit_cap_recovery_loss=False, wins_required=2,
                  opponent_spirit_coefficient=0., guard_spirit_credit=False,
                  guard_contact_credit=False, passive_corner_break_credit=False,
-                 passive_no_chip_visible_hp=False):
+                 passive_no_chip_visible_hp=False, pressure_chain_credit=None):
         spirit_potential(800, opponent_spirit_coefficient, 800)
         self.seat = seat
         self.adapter = NativeBO3Adapter(seat, BO3Config(round_limit_frames=round_limit,
@@ -90,9 +91,13 @@ class BO3FrameAccounting:
         self.opponent_spirit_total = 0.
         self.round_opponent_spirit_total = 0.
         local_credit = passive_corner_break_credit or passive_no_chip_visible_hp
-        if sum(map(bool, (guard_spirit_credit, guard_contact_credit, local_credit))) > 1:
+        if sum(map(bool, (guard_spirit_credit, guard_contact_credit, local_credit or pressure_chain_credit))) > 1:
             raise ValueError('Choose one guard credit settlement rule')
-        self.passive_corner = PassiveCornerCredit(seat) if local_credit else None
+        if pressure_chain_credit not in (None, 'passive', 'all'):
+            raise ValueError('Unknown pressure chain scope')
+        self.pressure_chain_credit = pressure_chain_credit
+        self.passive_corner = (PressureChain(seat) if pressure_chain_credit else
+                               PassiveCornerCredit(seat) if local_credit else None)
         self.passive_no_chip_visible_hp = passive_no_chip_visible_hp
         self.round_chip_hp = 0
         self.guard_credit = (ThresholdGuardCredit() if guard_contact_credit == 'threshold'
@@ -147,10 +152,14 @@ class BO3FrameAccounting:
                 events=combat_events, learner_seat=self.seat,
                 terminal='round_finished' in step.events, **guard_args)
         corner = 0.
+        chain_trace = None
         chip_hp = 0
         if (self.passive_corner is not None and active and not synthetic
                 and 'round_started' not in step.events):
-            corner = self.passive_corner.observe(raw, combat_events, passive_control)
+            enabled = passive_control or self.pressure_chain_credit == 'all'
+            corner = self.passive_corner.observe(raw, combat_events, enabled)
+            if self.pressure_chain_credit and enabled:
+                chain_trace = self.passive_corner.trace
             if self.passive_no_chip_visible_hp and passive_control:
                 chip_hp = block_chip_hp(combat_events, self.seat)
                 self.round_chip_hp += chip_hp
@@ -174,7 +183,7 @@ class BO3FrameAccounting:
                            guard_spirit_audit=guard_summary)
             if self.passive_corner is not None:
                 settled['passive_corner_credit'] = self.passive_corner.summary()
-                self.passive_corner = PassiveCornerCredit(self.seat)
+                self.passive_corner = type(self.passive_corner)(self.seat)
             if self.passive_no_chip_visible_hp:
                 settled['passive_block_chip_hp'] = self.round_chip_hp
                 settled['passive_block_chip_adjustment'] = -self.round_chip_hp / RESULT_REWARD.scale_hp
@@ -193,6 +202,7 @@ class BO3FrameAccounting:
                                   guard_spirit_credit_total=self.guard_credit_total,
                                   opponent_spirit_initial=self.opponent_spirit_initial,
                                   **({'passive_corner_credit': corner} if self.passive_corner is not None else {}),
+                                  **({'pressure_chain': chain_trace} if self.pressure_chain_credit else {}),
                                   **(dict(passive_block_chip_hp=chip_hp,
                                           passive_block_chip_adjustment=-chip_hp / RESULT_REWARD.scale_hp)
                                      if self.passive_no_chip_visible_hp else {}),
@@ -205,7 +215,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                  opponent_start_spirit_cap=None, spirit_cap_recovery_loss=False,
                  opponent_spirit_coefficient=0., guard_spirit_credit=False,
                  guard_contact_credit=False, corner_break_task=False, passive_corner_break_credit=False,
-                 passive_no_chip_visible_hp=False):
+                 passive_no_chip_visible_hp=False, pressure_chain_credit=None):
     """Construct an unlaunched local batch, reusing original native APIs.
 
     frame_hook(slot, raw, timestep, bo3step) receives observed frames only.
@@ -224,7 +234,7 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                 or opponent_start_spirit_cap is not None or spirit_cap_recovery_loss
                 or damage_goal_hp is not None or opponent_spirit_coefficient
                 or guard_spirit_credit or guard_contact_credit or passive_corner_break_credit
-                or passive_no_chip_visible_hp):
+                or passive_no_chip_visible_hp or pressure_chain_credit):
             raise ValueError('Corner break task requires its full-health opening and exclusive accounting')
     elif opponent_start_spirit_cap not in (None, 800):
         raise ValueError('This opt-in curriculum supports only the verified 800 spirit cap')
@@ -484,7 +494,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                                        guard_spirit_credit=guard_spirit_credit,
                                                        guard_contact_credit=guard_contact_credit,
                                                        passive_corner_break_credit=passive_corner_break_credit,
-                                                       passive_no_chip_visible_hp=passive_no_chip_visible_hp)
+                                                       passive_no_chip_visible_hp=passive_no_chip_visible_hp,
+                                                       pressure_chain_credit=pressure_chain_credit)
             book = self.books[slot]
             receipt = self.hp_patch_receipts.get(slot)
             recovered = bool(spirit_cap_recovery_loss and receipt is not None and
@@ -496,7 +507,8 @@ def native_batch(round_limit, *, timeout=45., frame_hook=None, lanes=LANES, comp
                                   int(raw.frameId) >= receipt['opening_placed_frame'])
             step, reward, parts = book.observe(status, raw, spirit_cap_recovered=recovered,
                                                opponent_spirit_ready=pressure_ready,
-                                               passive_control=self.passive_control.get(slot, False),
+                                               passive_control=self.passive_control.get(
+                                                   slot, lanes[slot][0] == 'MarisaPassive'),
                                                combat_events=result.diagnostics.get('native_combat_events'))
             if recovered and step.request_forfeit:
                 receipt['spirit_cap_recovered_frame'] = int(raw.frameId)

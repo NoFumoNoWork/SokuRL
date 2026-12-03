@@ -48,6 +48,7 @@ from soku_rl.rl.target_card_view import PREPARE_CHOICES, REJECTIONS, TargetCardV
 from soku_rl.rl.ppo_gradient_audit import audit_gradients
 from soku_rl.rl.card_credit_audit import record_card_credit
 from soku_rl.rl.credit_assignment_audit import CreditAssignmentAudit
+from soku_rl.rl.pressure_trajectory import PressureTrajectory
 from soku_rl.rl.danger_contract import CATEGORIES, NUMERIC
 from sokurl_platform.bridge_shared import WEATHER_CLEAR
 
@@ -343,17 +344,27 @@ class SlotAudit(Action63Audit):
         self.oge_observations, self.oge_actions = [], []
         self.card_credit = []
         self.credit_assignment = credit_assignment
+        self.pressure = None
         self.role_decisions = Counter()
 
     def _on_rollout_start(self):
         super()._on_rollout_start()
         self.role_decisions.clear()
+        if self.pressure is not None:
+            self.pressure.start(self.model.rollout_buffer)
         if self.credit_assignment is not None:
             self.credit_assignment.start_rollout()
+
+    def _on_rollout_end(self):
+        super()._on_rollout_end()
+        if self.pressure is not None:
+            self.pressure.apply(self.model.rollout_buffer)
 
     def _on_step(self):
         seen = self.seen
         keep_running = super()._on_step()
+        if self.pressure is not None:
+            self.pressure.record(self.model.rollout_buffer, self.raw.slots, self.locals['infos'])
         if self.report.get('phase_lane_plan'):
             self.role_decisions.update(self.world.lanes[slot][0] for slot in self.raw.slots)
         if self.credit_assignment is not None:
@@ -583,6 +594,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                          guard_contact_credit=getattr(args, 'guard_contact_credit', False),
                          passive_corner_break_credit=getattr(args, 'passive_corner_break_credit', False),
                          passive_no_chip_visible_hp=getattr(args, 'passive_no_chip_visible_hp', False),
+                         pressure_chain_credit=getattr(args, 'pressure_chain_credit', None),
                          corner_break_task=corner_task)
     batch.hp_patches = list(report.setdefault('opponent_hp_patches', []))
     batch.fresh_reset, batch.cards_disabled, batch.fixed_weather = (
@@ -665,6 +677,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         credit_assignment = (CreditAssignmentAudit(args.output)
                              if getattr(args, 'credit_assignment_audit', False) else None)
         audit = SlotAudit(world, raw, args.output / "STOP", report, credit_assignment)
+        if getattr(args, 'pressure_chain_credit', None):
+            audit.pressure = PressureTrajectory(args.output / f'pressure-chains-{phase+1}.jsonl')
         callbacks = CallbackList([history, NativeDurationCallback(), audit])
         reference = None
         reference_spec = report['inputs'].get('corner_break_references')
@@ -742,6 +756,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                     model.learn(model.n_steps * view.num_envs, callback=callbacks, reset_num_timesteps=False,
                                 log_interval=None)
             full = model.rollout_buffer.full
+            if audit.pressure is not None and not full:
+                audit.pressure.write(False)
             if (not frozen and full != (model._n_updates > before)) or (frozen and model._n_updates != before):
                 raise RuntimeError("Rollout/update counters disagree")
             oge_audit = {}
@@ -780,6 +796,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                          transitions=model.num_timesteps, updates=model._n_updates,
                                          frame_profile=dict(profile), gradients=gradients, oge_audit=oge_audit,
                                          card_credit=credit))
+            if audit.pressure is not None:
+                report['cycles'][-1]['pressure_chains'] = dict(audit.pressure.stats, updated=bool(full))
             if isinstance(history, FrozenSharedRecurrentHistory):
                 report['cycles'][-1]['frozen_recurrent_refresh'] = 'shared_actor_exact_512_prefix_v1'
             if lane_plan is not None:
@@ -960,6 +978,19 @@ def run_owned(args, cohort):
             source=sha256(ROOT / 'rl/src/soku_rl/rl/god_to_passive.py'))
     mask_corner_hp = mask_passive_corner_hp(args)
     no_chip = getattr(args, 'passive_no_chip_visible_hp', False)
+    chain = getattr(args, 'pressure_chain_credit', None)
+    if chain:
+        if (args.frozen or corner_task or getattr(args, 'guard_contact_credit', False)
+                or getattr(args, 'guard_spirit_credit', False) or getattr(args, 'opponent_spirit_coefficient', 0.)):
+            raise ValueError('Pressure chains require BO3 training without other spirit shaping')
+        if chain == 'passive' and args.single_role not in ('MarisaGodToPassive', 'MarisaPassive'):
+            raise ValueError('Passive chains require a passive or switching opponent')
+        hashes['pressure_chain_credit'] = dict(
+            scope=chain, break_bonus=.05, finish_share=.5, recovery_over=50,
+            cumulative_loss_over=200, gap_penalty=.0025, actor_only=True,
+            source={name:sha256(ROOT / 'rl/src/soku_rl/rl' / name) for name in (
+                'pressure_chain.py', 'pressure_trajectory.py', 'bo3_training_env.py',
+                'passive_corner_credit.py', 'corner_break_task.py', 'frame_decisions.py')})
     pressure_reference = passive_reference_spec(args)
     if pressure_reference is not None:
         hashes['passive_corner_reference'] = pressure_reference
@@ -979,7 +1010,7 @@ def run_owned(args, cohort):
         if credit:
             hashes['passive_corner_reward_gate'] = dict(
                 wall_distance=None, held_back=False, separation=None, contact='native_block',
-                settlement='crush_only_with_recovery_penalty')
+                settlement='pressure_chain' if chain else 'crush_only_with_recovery_penalty')
         hashes['passive_corner_source'] = {name:sha256(ROOT / 'rl/src/soku_rl/rl' / name)
             for name in ('passive_corner_credit.py', 'guard_spirit_credit.py', 'corner_break_task.py',
                          'target_card_view.py', 'bo3_training_env.py')}
@@ -1314,6 +1345,9 @@ def build_parser():
     parser.add_argument('--single-role', choices=(*GOD_OPPONENTS, 'MarisaPassive', 'MarisaGodToPassive'))
     parser.add_argument('--passive-corner-break-credit', action='store_true',
                         help='Mask opponent HP near corners and score passive guard pressure anywhere.')
+    parser.add_argument('--pressure-chain-credit', choices=('passive', 'all'),
+                        help='Assign break credit to pressure decisions and gap penalties to follow-ups '
+                             'during passive control or throughout ordinary BO3 training.')
     parser.add_argument('--mask-passive-corner-hp', action='store_true',
                         help='Apply the same local opponent HP observation mask without changing rewards.')
     parser.add_argument('--passive-no-chip-visible-hp', action='store_true',

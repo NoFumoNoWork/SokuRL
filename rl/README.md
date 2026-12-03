@@ -105,6 +105,35 @@ The round ledger records physical `signed_net_hp`, excluded
 `passive_block_chip_hp` and its normalized `passive_block_chip_adjustment`.
 Evaluate both pure opponents with the ordinary full-health frozen settings.
 
+### Pressure trajectories
+
+Add `--pressure-chain-credit passive` to `train_target_card_bo3` for the
+passive part of MarisaGodToPassive or for MarisaPassive. Use
+`--pressure-chain-credit all` for the entire BO3, including normal opponents.
+Omit the flag for existing training behavior. This option replaces the guard
+reward in either passive preset and leaves its HP and observation settings
+unchanged. Keep it off during frozen evaluation.
+
+Confirmed blocking starts a chain at the first positive spirit loss. A break
+pays 0.05 once. More than 50 spirit regenerated between effective contacts
+ends the chain and costs 0.0025 once if cumulative loss exceeded 200.
+A damaging unblocked hit or round end closes open pressure without a bonus
+or penalty. Normal HP and match rewards remain separate.
+
+For the actor, half the break reward goes to the finishing attack and half
+is shared across eligible decisions, including linked starters and movement.
+A gap penalty is shared only after the last effective attack was started.
+The guard trace propagates within those decision windows. Forced primary
+continuations receive no share. Value targets retain the actual settlements.
+At a rollout boundary only the current suffix is writable. The cycle report
+counts clipped prefixes and cases without a writable action.
+
+Each phase writes `pressure-chains-N.jsonl` with sampled actions, accepted
+transitions, attack instances, contacts, allocation weights and pre-normalization
+advantages. An attack maps to the latest free decision at its accepted launch,
+or to its first observed contact if no launch is linked. This is a temporal
+estimate. The log does not establish causal responsibility for each input.
+
 To evaluate independent six-match batches concurrently on Windows, start a
 separate trainer process for each batch. Use `--frozen --lane-count 6 --matches 6`
 with its original checkpoint, opponent and master seed. Add
