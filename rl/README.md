@@ -85,12 +85,13 @@ checkpoint to measure coverage with a fixed student.
 
 Training with `--passive-corner-break-credit` masks the visible opposing HP to
 10000 while the passive opponent is within 100 units of either wall and within
-160 of the learner. For spirit and guard-break rewards, the passive defender
-must hold back within 100 units of either wall. The learner can be at any
-distance when the attack connects. A blocked attack earns
-+0.0025 after dealing more than 200 spirit loss from the same attack instance.
-More than 50 spirit regenerated between contacts cancels the outstanding
-credit. A confirmed guard break earns +0.05 and banks the outstanding credit.
+160 of the learner. Both passive reward presets count confirmed blocks
+anywhere on the stage, regardless of the current directional input.
+An attack instance that removes more than 200 spirit registers one pending
+entry with zero immediate reward. Regenerating more than 50 spirit between
+positive spirit losses costs 0.0025 per pending entry and clears the entries.
+A confirmed guard break pays +0.05 plus 0.0025 per pending entry and clears
+them. Unresolved entries expire at round end without a payout.
 The ordinary match clock, HP rewards and win/loss accounting still apply.
 Use `--mask-passive-corner-hp` on frozen pure-passive evaluations to reproduce
 the training observation. Pure God AI uses the original observation.
@@ -99,8 +100,8 @@ For the same mixed BO3 course with visible HP, train with
 `--passive-no-chip-visible-hp`. During passive control, actual HP lost on a
 confirmed block anywhere on the stage gives zero HP reward. True hits, armor
 hits, learner damage taken, timeouts and BO3 win/loss keep their ordinary
-values. The local spirit, recovery and guard-break rewards still apply at
-either wall. The round ledger records physical `signed_net_hp`, excluded
+values. The same stage-wide guard rules apply during passive control.
+The round ledger records physical `signed_net_hp`, excluded
 `passive_block_chip_hp` and its normalized `passive_block_chip_adjustment`.
 Evaluate both pure opponents with the ordinary full-health frozen settings.
 

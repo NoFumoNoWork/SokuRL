@@ -970,14 +970,16 @@ def run_owned(args, cohort):
             raise ValueError('Passive corner training and evaluation require a full-health responsive BO3')
         credit = getattr(args, 'passive_corner_break_credit', False) or no_chip
         if credit and (args.frozen or args.single_role != 'MarisaGodToPassive'):
-            raise ValueError('Local guard credit requires the God to passive training role')
+            raise ValueError('Passive guard credit requires the God to passive training role')
         if mask_corner_hp:
             hashes['passive_corner_hp_mask'] = dict(constant=10000, wall_distance=100, separation=160)
         if no_chip:
             hashes['passive_no_chip_visible_hp'] = True
         hashes['passive_corner_break_credit'] = credit
         if credit:
-            hashes['passive_corner_reward_gate'] = dict(wall_distance=100, held_back=True, separation=None)
+            hashes['passive_corner_reward_gate'] = dict(
+                wall_distance=None, held_back=False, separation=None, contact='native_block',
+                settlement='crush_only_with_recovery_penalty')
         hashes['passive_corner_source'] = {name:sha256(ROOT / 'rl/src/soku_rl/rl' / name)
             for name in ('passive_corner_credit.py', 'guard_spirit_credit.py', 'corner_break_task.py',
                          'target_card_view.py', 'bo3_training_env.py')}
@@ -1311,12 +1313,12 @@ def build_parser():
                         help='Finish a stopped paired KL course with its original fixtures and no teacher.')
     parser.add_argument('--single-role', choices=(*GOD_OPPONENTS, 'MarisaPassive', 'MarisaGodToPassive'))
     parser.add_argument('--passive-corner-break-credit', action='store_true',
-                        help='Use masked opponent HP and local guard credit in the passive phase at either wall.')
+                        help='Mask opponent HP near corners and score passive guard pressure anywhere.')
     parser.add_argument('--mask-passive-corner-hp', action='store_true',
                         help='Apply the same local opponent HP observation mask without changing rewards.')
     parser.add_argument('--passive-no-chip-visible-hp', action='store_true',
                         help='Keep true HP visible, exclude confirmed block chip across the passive phase, '
-                             'and reward guard pressure at either wall.')
+                             'and score passive guard pressure anywhere.')
     parser.add_argument('--passive-corner-reference', type=Path,
                         help='Masked-HP teacher checkpoint for defended passive corners in mixed BO3 training.')
     parser.add_argument('--passive-corner-reference-coef', type=float,

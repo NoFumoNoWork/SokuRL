@@ -22,7 +22,7 @@ def frame(book, number, *, loc=100, gap=160, back=True, passive=True, spirit=100
 
 
 @pytest.mark.parametrize('seat,loc', [(0, 100), (0, 1180), (1, 100), (1, 1180)])
-def test_natural_corner_gate_and_off_gate_recovery(seat, loc):
+def test_only_native_passive_blocks_count_and_recovery_penalizes_whole_chain(seat, loc):
     book = BO3FrameAccounting(seat, passive_corner_break_credit=True)
     def tick(n, loc=loc, **kw):
         return frame(book, n, loc=loc, **kw)[2]['passive_corner_credit']
@@ -30,17 +30,19 @@ def test_natural_corner_gate_and_off_gate_recovery(seat, loc):
     assert tick(1, passive=False, spirit=780, events=[block(1000, 780, seat)]) == 0
     outside = 101 if loc == 100 else 1179
     assert tick(2, loc=outside, spirit=560, events=[block(780, 560, seat)]) == 0
-    assert tick(3, back=False, spirit=340, events=[block(560, 340, seat)]) == 0
+    assert tick(3, loc=640, back=False, spirit=340, events=[block(560, 340, seat)]) == 0
     assert tick(4, spirit=350) == 0
     assert tick(5, spirit=150, events=[block(350, 150, seat, attack=2)]) == 0
-    assert tick(6, spirit=149, events=[block(150, 149, seat, attack=2)]) == pytest.approx(.0025)
+    assert book.passive_corner.summary()['outstanding_awards'] == 1
+    assert tick(6, spirit=149, events=[block(150, 149, seat, attack=2)]) == 0
     assert tick(7, spirit=90, events=[block(149, 90, seat, attack=2)]) == 0
-    assert tick(8, loc=outside, spirit=140) == 0
-    assert tick(9, loc=outside, spirit=129, events=[block(141, 129, seat, attack=3)]) == pytest.approx(-.0025)
+    assert tick(8, loc=outside, spirit=140, events=[block(140, 140, seat, attack=3)]) == 0
+    assert tick(9, loc=outside, spirit=129, events=[block(141, 129, seat, attack=4)]) == pytest.approx(-.005)
+    assert tick(10, spirit=250) == 0
     audit = book.passive_corner.summary()
-    assert audit['qualifying_attacks'] == audit['revoked_awards'] == 1
-    assert audit['reward_total'] == 0
-    assert audit['passive_frames'] == 8 and audit['gate_frames'] == 4
+    assert audit['qualifying_attacks'] == audit['revoked_awards'] == 2
+    assert audit['reward_total'] == pytest.approx(-.005)
+    assert audit['passive_frames'] == audit['gate_frames'] == 9
     assert not in_corner_range(261, 101) and not in_corner_range(1019, 1179)
 
 
@@ -52,7 +54,7 @@ def test_projectile_credit_follows_defender_across_separation_changes(seat, loc,
     for n, (gap, before, after) in enumerate([(220, 1000, 910), (120, 910, 840), (161, 840, 770)], 1):
         event = dict(block(before, after, seat), hp_before=10000)
         _, reward, _ = frame(book, n, loc=loc, gap=gap, spirit=after, events=[event])
-        assert reward == pytest.approx(.0025 if n == 3 else 0)
+        assert reward == 0
     assert book.passive_corner.summary()['confirmed_block_spirit'] == 230
     assert not in_corner_range(loc + (161 if loc == 100 else -161), loc)
     assert frame(book, 4, loc=loc, gap=600, spirit=820)[1] == 0
@@ -68,8 +70,8 @@ def test_genuine_crush_and_same_frame_hit_vest_credit_and_keep_normal_hp_reward(
     first_hit = hit(7900, 7400, 1, action=143)
     _, reward, parts = frame(book, 2, gap=gap, hp=7400, spirit=800, maximum=800, action=71,
                              events=[breaking, first_hit])
-    assert parts['passive_corner_credit'] == pytest.approx(.05)
-    assert reward == pytest.approx(.26 + .05)
+    assert parts['passive_corner_credit'] == pytest.approx(.0525)
+    assert reward == pytest.approx(.26 + .0525)
     assert frame(book, 3, hp=7400, spirit=750, maximum=800)[1] == 0
     assert frame(book, 4, hp=7400, spirit=800, maximum=800)[1] == 0
     assert frame(book, 5, hp=0, spirit=801, maximum=1000, action=143)[2]['passive_corner_credit'] == 0
@@ -94,12 +96,12 @@ def test_available_spirit_rejects_invalid_value(value):
         available_spirit(value)
 
 
-def test_signed_depletion_at_gate_and_off_gate_recovery():
+def test_signed_depletion_and_recovery():
     book = BO3FrameAccounting(0, passive_corner_break_credit=True)
     frame(book, 0, spirit=-20)
     frame(book, 1, spirit=250, passive=False)
     _, reward, _ = frame(book, 2, spirit=-20, events=[block(250, 65516, attack=3)])
-    assert reward == pytest.approx(.0025)
+    assert reward == 0
     assert frame(book, 3, spirit=50, loc=101)[1] == 0
     assert frame(book, 4, spirit=51, loc=101)[1] == pytest.approx(-.0025)
 
@@ -142,7 +144,7 @@ def test_no_chip_preserves_corner_credit_true_hit_and_timeout():
     book = BO3FrameAccounting(0, 10, wins_required=1, passive_no_chip_visible_hp=True)
     frame(book, 0, hp=700)
     block1 = dict(block(1000, 750, hp_after=600), hp_before=700)
-    assert frame(book, 1, hp=600, spirit=750, events=[block1])[1] == pytest.approx(.0025)
+    assert frame(book, 1, hp=600, spirit=750, events=[block1])[1] == 0
     assert frame(book, 2, hp=600, spirit=801)[1] == pytest.approx(-.0025)
     crush = dict(block(200, 800, attack=2, hp_after=501), hp_before=600)
     _, reward, parts = frame(book, 3, hp=1, spirit=800, maximum=800, action=71,
@@ -155,4 +157,31 @@ def test_no_chip_preserves_corner_credit_true_hit_and_timeout():
     assert reward == -2
     row, = book.adapter.accounting.rounds
     assert (row['passive_block_chip_hp'], row['signed_net_hp']) == (199, 699)
-    assert row['reward'] == pytest.approx(-1.90)
+    assert row['reward'] == pytest.approx(-1.9025)
+
+
+def test_midscreen_break_pays_multiple_entries_once_without_backward_input():
+    book = BO3FrameAccounting(0, passive_corner_break_credit=True)
+    frame(book, 0)
+    attacks = [block(1000, 770), block(770, 540, attack=2)]
+    assert frame(book, 1, loc=640, back=False, spirit=540, events=attacks)[1] == 0
+    assert frame(book, 2, loc=640, back=False, spirit=590)[1] == 0
+    reward = frame(book, 3, loc=640, back=False, spirit=800, maximum=800, action=143,
+                   events=[block(100, 800, attack=3)])[1]
+    assert reward == pytest.approx(.055)
+    assert frame(book, 4, spirit=800, maximum=800)[1] == 0
+    summary = book.passive_corner.summary()
+    assert summary['vested_awards'] == 2
+    assert summary['reward_total'] == pytest.approx(.055)
+
+
+def test_round_end_without_crush_does_not_pay_or_carry_pending_entries():
+    book = BO3FrameAccounting(0, passive_corner_break_credit=True)
+    frame(book, 0)
+    assert frame(book, 1, spirit=750, events=[block(1000, 750)])[1] == 0
+    frame(book, 2, hp=0, spirit=750)
+    frame(book, 3, hp=0, scores=(1, 0), round=1)
+    audit = book.adapter.accounting.rounds[-1]['passive_corner_credit']
+    assert audit['outstanding_awards'] == 1
+    assert audit['reward_total'] == audit['provisional_credit'] == 0
+    assert book.passive_corner.summary()['outstanding_awards'] == 0
