@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
@@ -39,11 +40,16 @@ def test_cohort_accepts_only_explicit_fixture_and_is_off_by_default(tmp_path):
     assert cohort.FrozenEvaluationCohort.from_options(args, tmp_path) is None
 
 
-def test_cohort_peer_requires_live_parent_receipts_and_closes_its_own_game(tmp_path, monkeypatch):
+@pytest.mark.parametrize('dynamic', [False, True])
+def test_cohort_peer_requires_live_parent_receipts_and_closes_its_own_game(tmp_path, monkeypatch, dynamic):
     args, jobs = make_request(tmp_path)
+    if dynamic:
+        args.frozen_cohort_manifest.write_text(json.dumps(dict(schema='frozen_evaluation_pool_v2',
+            outputs=[j['output'] for j in jobs], games=[j['game'] for j in jobs])))
+        # Both real leases cross the original v1 pairing.
+        args.frozen_cohort_scope = Path(jobs[1]['game'])
     spec = cohort.FrozenEvaluationCohort.from_options(args, tmp_path)
-    from pathlib import Path
-    game = Path(jobs[1]['game'])
+    game = Path(jobs[0 if dynamic else 1]['game'])
     game.mkdir(parents=True)
     parent = psutil.Process(os.getpid())
     owner = dict(pid=parent.pid, created=parent.create_time())
@@ -66,6 +72,9 @@ def test_cohort_peer_requires_live_parent_receipts_and_closes_its_own_game(tmp_p
         with pytest.raises(RuntimeError, match='already leased'):
             with other_output.claim():
                 pass
+        with pytest.raises(RuntimeError, match='already leased'):
+            with replace(spec, game=game).claim():
+                pass
     for patch in (dict(manifest_sha256='other'), dict(output=jobs[0]['output']),
                   dict(owner=dict(pid=parent.pid, created=owner['created']-1))):
         cohort._lease_path(game).write_text(json.dumps(lease | patch))
@@ -86,3 +95,20 @@ def test_cohort_peer_requires_live_parent_receipts_and_closes_its_own_game(tmp_p
     assert not spec.native_closed()
     p.info['exe'] = None
     assert not spec.native_closed()
+
+
+def test_pool_requires_both_members_and_unique_independent_legal_paths(tmp_path):
+    args, jobs = make_request(tmp_path)
+    args.frozen_cohort_scope = Path(jobs[1]['game'])
+    with pytest.raises(ValueError, match='not paired'):
+        cohort.FrozenEvaluationCohort.from_options(args, tmp_path)
+    outputs = [j['output'] for j in jobs]
+    games = [j['game'] for j in jobs]
+    pool = dict(schema='frozen_evaluation_pool_v2', outputs=outputs, games=games)
+    for invalid in (dict(outputs=outputs[:1]*2), dict(games=games[:1]*2), dict(games=[]),
+                    dict(outputs=[outputs[1]]), dict(games=[games[0]]),
+                    dict(games=['relative/game']), dict(outputs=[str(tmp_path/'other')]),
+                    dict(games=[str(Path(outputs[0])/'game'),games[1]])):
+        args.frozen_cohort_manifest.write_text(json.dumps(pool | invalid))
+        with pytest.raises(ValueError):
+            cohort.FrozenEvaluationCohort.from_options(args, tmp_path)

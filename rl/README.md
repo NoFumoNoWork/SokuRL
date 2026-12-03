@@ -114,6 +114,12 @@ can be reused. Keep all six lanes of a batch together to preserve its action
 sampling sequence. Each process verifies the ownership of other active games,
 records the manifest digest, and checks that its own native games closed.
 
+For a pool that assigns the next batch to whichever slot finishes first,
+use schema `frozen_evaluation_pool_v2`. Its `outputs` array lists the
+individual batch output directories and its `games` array lists the private
+runtime directories. When dispatching a batch, pass the available directory
+as `--frozen-cohort-scope`. Resuming a started batch reuses its recorded slot.
+
 For a KL warm start on this course, add `--passive-corner-reference CHECKPOINT.json`.
 The frozen teacher receives the student's decision history with opponent HP set
 to 10000. The student sees the real HP. When passive control is active and the
