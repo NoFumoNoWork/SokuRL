@@ -102,6 +102,18 @@ either wall. The round ledger records physical `signed_net_hp`, excluded
 `passive_block_chip_hp` and its normalized `passive_block_chip_adjustment`.
 Evaluate both pure opponents with the ordinary full-health frozen settings.
 
+To evaluate independent six-match batches concurrently on Windows, start a
+separate trainer process for each batch. Use `--frozen --lane-count 6 --matches 6`
+with its original checkpoint, opponent and master seed. Add
+`--frozen-cohort-scope GAME_PATH --frozen-cohort-manifest MANIFEST.json`.
+All processes use the same manifest with schema `frozen_evaluation_cohort_v1`
+and a `jobs` array. Each job pairs an absolute `output` directory directly
+under the storage root's `runs` directory with an absolute private `game`
+directory. Concurrent batches need distinct game directories. Finished slots
+can be reused. Keep all six lanes of a batch together to preserve its action
+sampling sequence. Each process verifies the ownership of other active games,
+records the manifest digest, and checks that its own native games closed.
+
 For a KL warm start on this course, add `--passive-corner-reference CHECKPOINT.json`.
 The frozen teacher receives the student's decision history with opponent HP set
 to 10000. The student sees the real HP. When passive control is active and the

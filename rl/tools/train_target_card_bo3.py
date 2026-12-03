@@ -815,6 +815,16 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
 
 
 def run_stages(model, args, report, episode, interface, scripts, game, stop_control):
+    scope = getattr(args, 'frozen_cohort_scope', None)
+    if scope is not None:
+        scope = Path(scope).resolve()
+        alias = args.output / 'game'
+        if game != alias and game.resolve() != scope:
+            raise ValueError('Frozen evaluation wrapper selected a game outside its cohort scope')
+        if os.path.lexists(alias) and alias.resolve() != scope:
+            raise ValueError('Frozen evaluation output points to a different private game')
+        game = scope
+        report['game_runtime'] = os.environ['SOKURL_GAME_DIR'] = str(game)
     prepared = False
     phases = report.get("phase_plan", DEFAULT_PHASES)
     for phase, (_, budget) in enumerate(phases[:1] if args.stop_at is not None else phases):
@@ -832,6 +842,9 @@ def run_stages(model, args, report, episode, interface, scripts, game, stop_cont
                 template = Path(os.environ.get(
                     "SOKURL_GAME_TEMPLATE", ROOT / "rl/runs/post-reboot-startup-20261101/game"))
                 private_game(template, game, bridge=args.bridge)
+            if scope is not None and not os.path.lexists(alias):
+                from runtime_storage import link_directory
+                link_directory(alias, game)
             if getattr(args, 'corner_break_task', False):
                 (game / 'replay').mkdir(exist_ok=True)
             configure_game(str(game))
@@ -849,12 +862,22 @@ def run_stages(model, args, report, episode, interface, scripts, game, stop_cont
 
 
 def run(args):
+    from frozen_eval_cohort import FrozenEvaluationCohort
+    from runtime_storage import STORAGE_ROOT
+    cohort = FrozenEvaluationCohort.from_options(args, STORAGE_ROOT)
+    if cohort is None:
+        return run_owned(args, None)
+    with cohort.claim():
+        return run_owned(args, cohort)
+
+
+def run_owned(args, cohort):
     out = args.output = args.output.resolve()
     corner_task = getattr(args, 'corner_break_task', False)
     from runtime_storage import STORAGE_ROOT
     if not out.is_relative_to((STORAGE_ROOT / "runs").resolve()) or out.exists() != args.resume:
         raise ValueError("Use an isolated output under the configured storage root, or --resume it")
-    if any((p.info["name"] or "").lower() == "th123.exe" for p in psutil.process_iter(["name"])):
+    if cohort is None and any((p.info["name"] or "").lower() == "th123.exe" for p in psutil.process_iter(["name"])):
         raise RuntimeError("Native resources are occupied")
     named = read(args.named_model / "manifest.json")
     shared_actor = named.get('architecture') == SHARED_TARGET_CARD_ARCHITECTURE
@@ -1133,6 +1156,8 @@ def run(args):
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
                   quota=total_matches, oge=artifact is not None,
                   card_credit_audit=getattr(args, 'card_credit_audit', False))
+    if cohort is not None:
+        report['frozen_cohort'] = cohort.metadata()
     prefix_path = getattr(args, 'fixture_prefix_report', None)
     if prefix_path is not None:
         prefix, prefix_games = read_fixture_prefix(prefix_path, initial, hashes, args)
@@ -1153,6 +1178,8 @@ def run(args):
     model = None
     if args.resume:
         prior = read(out / "report.json")
+        if prior.get('frozen_cohort') is not None and prior['frozen_cohort'] != report.get('frozen_cohort'):
+            raise ValueError('Frozen evaluation resume requires the original private game and cohort')
         seed_overrides = prior.get("world_seed_overrides", [])
         if not args.expanded_roster and "phase_plan" in prior:
             phases = tuple(tuple(row) for row in prior["phase_plan"])
@@ -1257,8 +1284,9 @@ def run(args):
     finally:
         dll = game / "modules/SokuRLBridge/SokuRLBridge.dll"
         report["bridge_verified"] = dll.exists() and sha256(dll) == args.bridge_sha
-        report["native_closed"] = not any((p.info["name"] or "").lower() == "th123.exe"
-                                          for p in psutil.process_iter(["name"]))
+        report["native_closed"] = (cohort.native_closed() if cohort is not None else
+                                   not any((p.info["name"] or "").lower() == "th123.exe"
+                                           for p in psutil.process_iter(["name"])))
         atomic_json(out / "report.json", report)
 
 
@@ -1326,6 +1354,10 @@ def build_parser():
     parser.add_argument('--credit-assignment-audit', action='store_true',
                         help='Opt-in per-rollout decision/native-event and PPO 623B credit trace')
     parser.add_argument('--frozen', action='store_true', help='No optimizer updates and all hints disabled')
+    parser.add_argument('--frozen-cohort-scope', type=Path, metavar='GAME_PATH',
+                        help='Use this fixed private runtime for a member of an explicit evaluation cohort')
+    parser.add_argument('--frozen-cohort-manifest', type=Path, metavar='JSON',
+                        help='Immutable list of frozen evaluation outputs and their private runtimes')
     parser.add_argument('--fixed-weather', choices=('clear',),
                         help='Lock native weather to Clear for this entire child run')
     parser.add_argument('--lane-count', type=int, choices=(4, 6), default=4)
