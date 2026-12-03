@@ -986,7 +986,8 @@ def run_owned(args, cohort):
         if chain == 'passive' and args.single_role not in ('MarisaGodToPassive', 'MarisaPassive'):
             raise ValueError('Passive chains require a passive or switching opponent')
         hashes['pressure_chain_credit'] = dict(
-            scope=chain, break_bonus=.05, finish_share=.5, recovery_over=50,
+            scope=chain, allocation='confirmed_contact_windows_v2',
+            break_bonus=.05, finish_share=.5, recovery_over=50,
             cumulative_loss_over=200, gap_penalty=.0025, actor_only=True,
             source={name:sha256(ROOT / 'rl/src/soku_rl/rl' / name) for name in (
                 'pressure_chain.py', 'pressure_trajectory.py', 'bo3_training_env.py',

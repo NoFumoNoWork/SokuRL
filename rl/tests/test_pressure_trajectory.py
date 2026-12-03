@@ -70,10 +70,9 @@ def test_slot_callback_replaces_only_guard_advantage_and_skips_forced_rows(tmp_p
     expected[4, 0] += d * expected[5, 0]
     expected[2, 0] += d**2 * expected[4, 0]
     expected[1, 0] += d * expected[2, 0]
-    expected[4, 1] += d * expected[5, 1]
     np.testing.assert_allclose(b.advantages-other, expected, atol=2e-8)
     np.testing.assert_allclose(p.assigned[:, 0], [0, .00625, .00625, 0, .00625, .03125])
-    np.testing.assert_allclose(p.assigned[:, 1], [0, 0, 0, 0, -.00125, -.00125])
+    np.testing.assert_allclose(p.assigned[:, 1], [0, 0, 0, 0, 0, -.0025])
     success, failure = map(json.loads, p.output.read_text().splitlines())
     assert success['slot'] == 5 and success['contacts'][0]['root'] == 1
     assert failure['slot'] == 3 and failure['decisions'][2]['forced']
@@ -102,6 +101,52 @@ def test_same_step_without_followup_does_not_blame_opener(tmp_path):
     p.apply(b)
     assert b.advantages.item() == 0 and b.returns.item() == pytest.approx(-.0025)
     assert p.stats['no_writable_action'] == 1
+
+
+def test_delayed_launch_is_not_debited_or_rewarded_for_unrelated_recovery(tmp_path):
+    p = PressureTrajectory(tmp_path/'pressure.jsonl')
+    b = buffer(10)
+    steps = [info(1, transition=(321, 410, 2)), info(5, transition=(410, 209, 3)),
+             info(9, [LOSS]), info(13, [LOSS]), info(17), info(21, [GAP]),
+             info(25, transition=(209, 414, 4), forced=True), info(29),
+             info(33, [dict(LOSS, instance=4)]), info(37, [dict(LOSS, instance=4), BREAK])]
+    collect(p, b, [0], [[i] for i in steps])
+    b.actor_keep[6] = 0
+    p.apply(b)
+    np.testing.assert_allclose(p.assigned[:, 0], [0, 0, 0, 0, -.0025, .05, 0, 0, 0, 0])
+    np.testing.assert_allclose(b.advantages, p.assigned, atol=1e-8)
+    gap, success = map(json.loads, p.output.read_text().splitlines())
+    assert gap['weights'] == {'4': -.0025} and success['weights'] == {'5': .05}
+
+
+def test_old_finisher_or_missing_launch_never_pays_a_later_action(tmp_path):
+    p = PressureTrajectory(tmp_path/'pressure.jsonl')
+    first = buffer(1)
+    collect(p, first, [0], [[info(1, transition=(0, 410, 2))]])
+    p.apply(first)
+    b = buffer(3)
+    collect(p, b, [0], [[info(5)], [info(9, [LOSS, BREAK])],
+                        [info(13, [dict(LOSS, instance=None), BREAK])]])
+    returns = b.returns.copy()
+    p.apply(b)
+    np.testing.assert_allclose(b.advantages, 0, atol=1e-8)
+    np.testing.assert_array_equal(b.returns, returns)
+    assert p.stats['unassigned_break'] == 2
+
+
+def test_successful_followup_movement_excluded_from_earlier_gap(tmp_path):
+    p = PressureTrajectory(tmp_path/'pressure.jsonl')
+    b = buffer(7)
+    steps = [info(1, [LOSS], (0, 410, 2)), info(5),
+             info(9, transition=(410, 414, 3)), info(13, [GAP]),
+             info(17, [dict(LOSS, instance=3)]),
+             info(21, transition=(414, 308, 4)), info(25, [dict(LOSS, instance=4), BREAK])]
+    collect(p, b, [0], [[i] for i in steps])
+    p.apply(b)
+    gap, success = map(json.loads, p.output.read_text().splitlines())
+    assert gap['weights'] == {'1': -.0025}
+    assert success['weights']['3'] > 0 and sum(success['weights'].values()) == pytest.approx(.05)
+    assert not set(gap['weights']).intersection(success['weights'])
 
 
 @pytest.mark.parametrize('scope,passive,expected', [('all', False, -.0025), ('passive', False, 0.),

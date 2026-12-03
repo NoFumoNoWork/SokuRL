@@ -7,6 +7,49 @@ import numpy as np
 from .frame_decisions import duration_advantages
 
 
+def pressure_weights(segment, protected=()):
+    """Return direct actor shares indexed by step within the settling rollout."""
+    reward = segment['reward']
+    if not reward:
+        return {}
+    rows, contacts = segment['decisions'], segment['contacts']
+    success = segment['kind'] == 'break'
+    if success:
+        # A projectile can break guard long after the last contributing input.
+        # Never substitute a later movement for an unavailable finisher.
+        last = max((e['root'] for e in contacts if e.get('linked', True)), default=-1)
+        candidates = rows[:last+1]
+    else:
+        # A decision containing the final contact was made before observing it.
+        # A subsequent launch can already belong to the next pressure sequence.
+        contact = contacts[-1]['frame']
+        last = max(e['root'] for e in contacts)
+        candidates = [r for r in rows[last+1:] if r['frame'] > contact
+                      and not r.get('launched_attack') and r['step'] not in protected]
+    usable = [r['step'] for r in candidates if r['batch'] == segment['batch'] and not r['forced']]
+    if not usable:
+        return {}
+    finish = rows[contacts[-1]['root']]
+    reserve = (reward * .5 if success and finish['batch'] == segment['batch']
+               and not finish['forced'] and contacts[-1].get('linked', True) else 0.)
+    weights = dict.fromkeys(usable, (reward - reserve) / len(usable))
+    if reserve:
+        weights[finish['step']] += reserve
+    return weights
+
+
+def allocate_segments(segments):
+    """Within a rollout, reserve confirmed break decisions before assigning gaps."""
+    protected = {}
+    for s in segments:
+        if s['kind'] == 'break':
+            s['weights'] = pressure_weights(s)
+            protected.setdefault((s['batch'], s['slot']), set()).update(s['weights'])
+    for s in segments:
+        if s['kind'] != 'break':
+            s['weights'] = pressure_weights(s, protected.get((s['batch'], s['slot']), ()))
+
+
 class PressureTrajectory:
     """Keep round history by physical slot, with writable rows local to one rollout."""
 
@@ -37,7 +80,8 @@ class PressureTrajectory:
                     continue
                 if slot not in self.slots:
                     self.slots[slot] = dict(rows=[], roots={}, losses=[], last_free=None,
-                                            previous=None, prefix=None, seat=int(info['learner_seat']),
+                                            previous=None, prefix=None, prefix_floor=0,
+                                            seat=int(info['learner_seat']),
                                             episode=str(f.get('episode_id', '')), segment=f.get('segment'))
                 state = self.slots[slot]
                 rows = state['rows']
@@ -55,13 +99,15 @@ class PressureTrajectory:
                     action = int(ev['action_after'])
                     rows[-1]['executed'].append([int(f['frame']), int(ev['action_before']), action])
                     instance = ev.get('attack_instance')
-                    if instance and 300 <= action < 700:
+                    if 300 <= action < 700:
                         root = state['last_free']
                         root = len(rows)-1 if root is None else root
+                        rows[root]['launched_attack'] = True
                         # Include directly chained starters such as 5A -> 5AA -> 5AAA -> 5C.
                         if state['previous'] != ev['action_before']:
                             state['prefix'] = root
-                        state['roots'].setdefault(instance, (root, state['prefix']))
+                        if instance:
+                            state['roots'].setdefault(instance, (root, state['prefix']))
                         state['previous'] = action
                     else:
                         state['previous'] = None
@@ -72,17 +118,24 @@ class PressureTrajectory:
                 for event in trace:
                     if event['kind'] == 'loss':
                         source = state['roots'].get(event['instance'])
+                        linked = source is not None
                         if source is None:
                             self.stats['unlinked_contacts'] += 1
                             source = (len(rows)-1, len(rows)-1)
                         root, prefix = source
+                        # A delayed projectile may have launched before the previous
+                        # settlement. Its old cancel prefix can belong to that chain.
+                        if prefix < state['prefix_floor']:
+                            prefix = next((i for i in range(state['prefix_floor'], root)
+                                           if rows[i].get('launched_attack')), root)
                         state['losses'].append(dict(frame=int(f['frame']), root=root,
-                                                    prefix=prefix, instance=event['instance'], loss=event['loss']))
+                                                    prefix=prefix, instance=event['instance'], loss=event['loss'],
+                                                    linked=linked))
                     else:
                         if event['kind'] == 'break' and not state['losses']:
                             # A confirmed break can have no remaining spirit to debit.
                             state['losses'].append(dict(frame=int(f['frame']), root=len(rows)-1,
-                                                        prefix=len(rows)-1, instance=None, loss=0))
+                                                        prefix=len(rows)-1, instance=None, loss=0, linked=False))
                         self._close(slot, lane, event['kind'], event['reward'])
                 if 'round_finished' in f['bo3']['events']:
                     self._close(slot, lane, 'boundary', 0.)
@@ -97,44 +150,36 @@ class PressureTrajectory:
         rows, losses = state['rows'], state['losses']
         state['losses'] = []
         state['previous'] = None
+        state['prefix_floor'] = max(state['prefix_floor'], max(e['root'] for e in losses)+1)
         start = min(e['prefix'] for e in losses)
-        last = losses[-1]['root'] if kind == 'break' else max(e['root'] for e in losses)
-        # The last successful attack can still be in flight when a cancel is
-        # chosen. Include choices after its launch, even before final contact.
-        first = start if kind == 'break' else last+1
-        usable = [r['step'] for r in rows[first:] if r['batch'] == self.batch and not r['forced']]
         self.stats[kind] += 1
         if rows[start]['batch'] != self.batch:
             self.stats['clipped_prefix'] += 1
-        weights = {}
-        if reward and usable:
-            finish = rows[last]
-            target = (finish['step'] if finish['batch'] == self.batch and not finish['forced']
-                      else usable[-1])
-            share = reward * (.5 if kind == 'break' else 1.) / len(usable)
-            weights = {s: share for s in usable}
-            if kind == 'break':
-                weights[target] += reward * .5
-        elif reward:
-            # No eligible primary decision here. Preserve the critic's ledger
-            # without blaming a forced command or the preceding good attack.
-            self.stats['no_writable_action'] += 1
-        if weights:
-            if not np.isclose(sum(weights.values()), reward, atol=1e-10):
-                raise RuntimeError('Pressure allocation changed settlement value')
-            for step, value in weights.items():
-                self.assigned[step, lane] += value
         self.segments.append(dict(slot=int(slot), lane=lane, kind=kind, reward=reward,
                                   episode=state['episode'], seat=state['seat'],
                                   segment=int(state['segment']) if state['segment'] is not None else None,
                                   decisions=rows[start:], contacts=[
                                       dict(e, root=e['root']-start, prefix=e['prefix']-start) for e in losses],
-                                  weights=weights, batch=self.batch))
+                                  weights={}, batch=self.batch))
 
     def apply(self, buffer):
         """Replace just the sparse reward term in actor GAE. Keep value targets intact."""
         if not buffer.full or buffer.gamma != 1 or self.sparse.shape != buffer.rewards.shape:
             raise RuntimeError('Pressure credit requires a complete undiscounted rollout')
+        # Wait for the rest of the decision and forced input continuations.
+        # Their accepted launch can mark a row shared with an earlier segment.
+        allocate_segments(self.segments)
+        for segment in self.segments:
+            weights = segment['weights']
+            if not weights:
+                if segment['reward']:
+                    self.stats['no_writable_action'] += 1
+                    self.stats['unassigned_' + segment['kind']] += 1
+                continue
+            if not np.isclose(sum(weights.values()), segment['reward'], atol=1e-10):
+                raise RuntimeError('Pressure allocation changed settlement value')
+            for step, value in weights.items():
+                self.assigned[step, segment['lane']] += value
         if np.any((self.assigned != 0) & (buffer.actor_keep == 0)):
             raise RuntimeError('Pressure credit assigned to masked action')
         zeros = np.zeros_like(buffer.values)

@@ -17,6 +17,7 @@ from soku_rl.policy.god.command_intents import IntentSourceTeacher, intent_catal
 from soku_rl.rl.event_dataset import candidates, native_target_matches
 
 SCHEMA = 'source_operation_native_receipts_action63_v3'
+HIGH_JUMP_COMMANDS = {208: '8D', 209: '9D', 210: '7D'}
 
 
 @lru_cache(maxsize=1)
@@ -116,6 +117,34 @@ def command_compatible(action, node, entry, records, seat):
     return True
 
 
+def high_jump_matches(action, node, entry, receipt, records, seat):
+    """An approach direction alone cannot own a high jump in the same input buffer."""
+    expected = HIGH_JUMP_COMMANDS[node['action_id']]
+    if ACTIONS[action] != expected:
+        return False
+    event = node.get('native_event') or {}
+    if (event.get('kind') != 'ACTION_TRANSITION' or event.get('accepted') is not True
+            or event.get('lineage') != 'DIRECT' or not event.get('native_input_scope')
+            or event.get('attacker_seat') != seat or event.get('action_after') != node['action_id']
+            or event.get('frame') != node['native_frame']):
+        return False
+    facing = entry['facing']
+    origin = records[entry['frame']]['states'][seat]
+    target = records[node['frame']]['states'][seat]
+    if (facing not in (-1, 1) or origin['segment'] != target['segment']
+            or origin['facing'] != facing or target['facing'] != facing):
+        return False
+    dx, dy = DIRECTIONS[int(expected[0])]
+    # The verified helper may span several frames. Only its consumed prefix
+    # through the decision that caused the native transition is evidence.
+    stop = min(receipt['end_frame'], node['frame'] + 1)
+    for frame in range(receipt['start_frame'], stop):
+        keys = records[frame]['consumed'][seat]
+        if (keys[0] * facing, keys[1]) == (dx, dy) and keys[5] > 0:
+            return True
+    return False
+
+
 def convert_game(game, compiler, *, tolerance=2):
     if type(tolerance) is not int or not 0<=tolerance<=2:
         raise ValueError('Explicit bounded0..2F receipt tolerance required')
@@ -166,6 +195,9 @@ def convert_game(game, compiler, *, tolerance=2):
                         if matches and name in ('66','44'):
                             targets=(200,202) if name=='66' else (201,203)
                             matches=[d for d in matches if d['action_id'] in targets]
+                        if len(matches) == 1 and matches[0]['action_id'] in HIGH_JUMP_COMMANDS:
+                            if not high_jump_matches(action, matches[0], entry, receipt, records, seat):
+                                continue
                     if '_' in ACTIONS[action]:
                         # Do not infer24/48 charge from a one-frame key_on event.
                         # The original held duration must itself be established.

@@ -120,9 +120,13 @@ ends the chain and costs 0.0025 once if cumulative loss exceeded 200.
 A damaging unblocked hit or round end closes open pressure without a bonus
 or penalty. Normal HP and match rewards remain separate.
 
-For the actor, half the break reward goes to the finishing attack and half
-is shared across eligible decisions, including linked starters and movement.
-A gap penalty is shared only after the last effective attack was started.
+For the actor, the break window ends at the last contributing attack launch.
+Half the reward goes to the finishing launch when writable. The rest is
+shared across eligible decisions, including linked starters and movement.
+A gap penalty applies only to decisions made after the last confirmed
+loss. Decisions that launch another attack are excluded, including launches
+accepted during a forced continuation in the same rollout. When windows
+overlap in one rollout, decisions credited for a break are exempt from gap penalties.
 The guard trace propagates within those decision windows. Forced primary
 continuations receive no share. Value targets retain the actual settlements.
 At a rollout boundary only the current suffix is writable. The cycle report
@@ -131,8 +135,17 @@ counts clipped prefixes and cases without a writable action.
 Each phase writes `pressure-chains-N.jsonl` with sampled actions, accepted
 transitions, attack instances, contacts, allocation weights and pre-normalization
 advantages. An attack maps to the latest free decision at its accepted launch,
-or to its first observed contact if no launch is linked. This is a temporal
+with unlinked contacts marked separately and ineligible as finishers. This is a temporal
 estimate. The log does not establish causal responsibility for each input.
+
+For archived single-round Lua teachers, run
+`./.venv/python.exe -B rl/run.py extract_guard_demonstrations <archive> <new-output.json>`.
+The output indexes the original 4-frame observation history. Use the complete
+history for recurrent inference and score only the paired `steps` and `targets`
+in each episode. The first successful pressure chain supplies targets.
+Earlier gaps remain in the segment list for audit. A high jump can resolve
+a conflicting movement label only with the corresponding native transition
+and a matching directional D command at submission.
 
 To evaluate independent six-match batches concurrently on Windows, start a
 separate trainer process for each batch. Use `--frozen --lane-count 6 --matches 6`
