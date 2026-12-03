@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import pytest
 import runtime_storage as storage
 
@@ -37,8 +38,8 @@ def test_owner_still_running_preserves_archives(tmp_path,monkeypatch):
 
 def test_active_game_preserves_archives(tmp_path,monkeypatch):
     game,marker,_=fixture_game(tmp_path,monkeypatch)
-    from types import SimpleNamespace
-    monkeypatch.setattr(storage.psutil,'process_iter',lambda _:[SimpleNamespace(info=dict(name='th123.exe',exe=str(game/'th123.exe')))])
+    monkeypatch.setattr(storage.psutil,'process_iter',lambda _:[
+        SimpleNamespace(info=dict(name='th123.exe'),exe=lambda:str(game/'th123.exe'))])
     assert storage.cleanup_archives(marker)=='GAME_RUNNING'
     assert (game/'th123a.dat').exists()
 
@@ -48,6 +49,16 @@ def test_unrestored_dll_blocks_cleanup(tmp_path,monkeypatch):
     (game/'modules/SokuRLBridge/SokuRLBridge.dll').write_bytes(b'not restored')
     with pytest.raises(RuntimeError,match='restoration'):storage.cleanup_archives(marker)
     assert (game/'th123a.dat').exists()
+
+
+def test_private_game_scan_only_opens_matching_processes_and_keeps_unreadable_games(tmp_path, monkeypatch):
+    def denied():
+        raise storage.psutil.AccessDenied(17)
+    def processes(attrs):
+        assert attrs == ['name']
+        return [SimpleNamespace(info={'name':'system.exe'}), SimpleNamespace(info={'name':'TH123.EXE'},exe=denied)]
+    monkeypatch.setattr(storage.psutil, 'process_iter', processes)
+    assert storage.private_game_running(tmp_path)
 
 
 def test_cannot_delete_arbitrary_dat(tmp_path,monkeypatch):

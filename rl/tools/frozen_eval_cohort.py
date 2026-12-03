@@ -17,7 +17,7 @@ def _read(path):
 
 
 def _games():
-    return (p for p in psutil.process_iter(['name', 'exe', 'ppid'])
+    return (p for p in psutil.process_iter(['name'])
             if (p.info['name'] or '').lower() == 'th123.exe')
 
 
@@ -93,7 +93,7 @@ class FrozenEvaluationCohort:
         return dict(manifest=str(self.manifest), manifest_sha256=self.digest, game=str(self.game))
 
     def _check_peer(self, process):
-        executable = process.info['exe']
+        executable = process.exe()
         if not executable:
             raise RuntimeError(f'Cannot identify native game PID {process.pid}')
         exe = Path(executable).resolve()
@@ -106,7 +106,7 @@ class FrozenEvaluationCohort:
         if not (lease['manifest_sha256'] == self.digest and Path(lease['game']).resolve() == game
                 and self.jobs.get(Path(lease['output']).resolve()) == game and marker['schema'] == 'private_game_archives_v1'
                 and Path(marker['game']).resolve() == game and marker['bridge_sha256'].lower() == self.bridge_sha
-                and not marker['owner_completed'] and owner == lease['owner'] and owner['pid'] == process.info['ppid']
+                and not marker['owner_completed'] and owner == lease['owner'] and owner['pid'] == process.ppid()
                 and owner_alive(owner)):
             raise RuntimeError(f'Native game PID {process.pid} lacks a live matching cohort owner: {game}')
 
@@ -118,6 +118,8 @@ class FrozenEvaluationCohort:
             for p in _games():
                 try:
                     self._check_peer(p)
+                except psutil.NoSuchProcess:
+                    continue
                 except (OSError, ValueError, KeyError, RuntimeError):
                     if p.is_running():
                         raise
@@ -131,4 +133,13 @@ class FrozenEvaluationCohort:
 
     def native_closed(self):
         target = self.game / 'th123.exe'
-        return not any(not p.info['exe'] or Path(p.info['exe']).resolve() == target for p in _games())
+        for process in _games():
+            try:
+                exe = process.exe()
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                return False
+            if not exe or Path(exe).resolve() == target:
+                return False
+        return True

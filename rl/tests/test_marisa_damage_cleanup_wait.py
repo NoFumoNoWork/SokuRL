@@ -56,12 +56,14 @@ def test_reopen_archives_prior_receipt_before_new_owner(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_storage, 'owner_alive', lambda _: False)
     monkeypatch.setattr(runtime_storage, 'ARCHIVES', ('th123a.dat',))
     monkeypatch.setattr(runtime_storage, 'bind_private_th105', lambda _: None)
-    monkeypatch.setattr(runtime_storage, 'register_cleanup',
-                        lambda _: marker.write_text('new owner'))
+    monkeypatch.setattr(runtime_storage, 'STORAGE_ROOT', tmp_path)
+    monkeypatch.setattr(runtime_storage.subprocess, 'Popen', lambda *args, **kwargs: None)
     monkeypatch.setattr(psutil, 'process_iter', lambda _: [])
 
     bo3_native_smoke.reopen_private_game(game, evidence)
 
     assert not receipt.exists()
-    assert marker.read_text() == 'new owner'
+    registered = json.loads(marker.read_bytes())
+    assert registered['owner']['pid'] == psutil.Process().pid
+    assert registered['archives'] == {'th123a.dat': digest(archive)}
     assert len(list(evidence.glob('previous-private-archive-cleanup-*.json'))) == 1

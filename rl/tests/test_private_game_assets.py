@@ -9,7 +9,7 @@ def test_private_game_keeps_bytes_external_and_shares_only_immutable_archives(tm
     monkeypatch.setattr(event_bc,'ROOT',tmp_path)
     external=tmp_path/'external'
     monkeypatch.setattr(runtime_storage,'STORAGE_ROOT',external)
-    monkeypatch.setattr(runtime_storage,'register_cleanup',lambda game: None)
+    monkeypatch.setattr(runtime_storage.subprocess,'Popen',lambda *a, **kw: None)
     build=tmp_path/'platform/build/bridge/Release/SokuRLBridge.dll';build.parent.mkdir(parents=True);build.write_bytes(b'current bridge')
     source=tmp_path/'template';source.mkdir();(source/'th123.exe').write_bytes(b'fixture, never executed')
     files={'th123a.dat':b'a','th123b.dat':b'b','th123c.dat':b'c','config123.dat':b'configuration','score123.dat':b'score','custom.dat':b'other','nested/th123a.dat':b'nested archive','configex123.ini':b'config'}

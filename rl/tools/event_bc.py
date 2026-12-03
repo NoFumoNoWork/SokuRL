@@ -96,7 +96,8 @@ def index(args):
 
 def private_game(template,target,*,bridge=None):
     """Keep private game bytes in the configured store; local callers get a junction."""
-    from runtime_storage import STORAGE_ROOT, game_destination, link_directory, register_cleanup, bind_private_th105
+    from runtime_storage import (ARCHIVES, STORAGE_ROOT, game_destination, link_directory, register_cleanup,
+                                 bind_private_th105, link_template_archive)
     template=Path(template).resolve()
     if not any(template.is_relative_to(p.resolve()) for p in (ROOT,STORAGE_ROOT)) or not (template/'th123.exe').is_file():
         raise ValueError('Existing project or configured-storage game template required')
@@ -107,28 +108,20 @@ def private_game(template,target,*,bridge=None):
         raise ValueError('Fresh private game directory required')
     target.parent.mkdir(parents=True,exist_ok=True)
     if shutil.disk_usage(target.parent).free<8*1024**3:raise RuntimeError('Storage reserve below 8 GiB')
+    expected_archives = {}
     def copy_asset(src,dst):
         source=Path(src)
-        immutable=(source.parent==template and source.name.lower() in {'th123a.dat','th123b.dat','th123c.dat'}) or (
-            source.parent==template/'th105' and source.name.lower() in {'th105a.dat','th105b.dat','th105c.dat'})
-        if immutable:
-            digest=sha256(source)
-            cache=STORAGE_ROOT/'runtime-assets'/digest/source.name
-            cache.parent.mkdir(parents=True,exist_ok=True)
-            if not cache.exists():
-                temporary=cache.with_name(cache.name+f'.{os.getpid()}.tmp')
-                shutil.copy2(source,temporary)
-                if sha256(temporary)!=digest:raise RuntimeError('Private immutable asset copy mismatch')
-                os.replace(temporary,cache)
-            if sha256(cache)!=digest:raise RuntimeError('Private immutable asset cache mismatch')
-            os.link(cache,dst);return dst
+        name = source.relative_to(template).as_posix().lower()
+        if name in ARCHIVES:
+            expected_archives[name] = link_template_archive(source, dst, name)
+            return dst
         return shutil.copy2(src,dst)
     shutil.copytree(template,target,copy_function=copy_asset,ignore=shutil.ignore_patterns(
         'replay','private-runtime-owner.json','private-archive-cleanup*'))
     bridge = ROOT/'platform/build/bridge/Release/SokuRLBridge.dll' if bridge is None else Path(bridge).resolve()
     shutil.copy2(bridge,target/'modules/SokuRLBridge/SokuRLBridge.dll')
     bind_private_th105(target)
-    register_cleanup(target)
+    register_cleanup(target, expected_archives=expected_archives)
     if alias is not None:link_directory(alias,target)
 
 

@@ -53,6 +53,8 @@ def test_cohort_peer_requires_live_parent_receipts_and_closes_its_own_game(tmp_p
     lease = dict(manifest_sha256=spec.digest, game=str(game), output=jobs[1]['output'], owner=owner)
     cohort._lease_path(game).write_text(json.dumps(lease))
     p = SimpleNamespace(pid=123, info=dict(exe=str(game / 'th123.exe'), ppid=parent.pid), is_running=lambda:True)
+    p.exe = lambda:p.info['exe']
+    p.ppid = lambda:p.info['ppid']
     monkeypatch.setattr(cohort, '_games', lambda:[p])
     with spec.claim():
         assert spec.native_closed()

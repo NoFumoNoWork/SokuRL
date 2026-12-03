@@ -20,41 +20,50 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def reopen_private_game(game, evidence):
     """Restore only hash-identified immutable archives of a finished private run."""
-    import psutil
-    from runtime_storage import ARCHIVES, STORAGE_ROOT, owner_alive, file_hash, register_cleanup, bind_private_th105
+    from runtime_storage import (STORAGE_ROOT, owner_alive, file_hash, register_cleanup,
+                                 bind_private_th105, archive_cache_path, checked_game_root, private_game_running)
+    game = checked_game_root(game)
+    if game.is_relative_to((STORAGE_ROOT/'runtime-templates').resolve()):
+        raise ValueError('Cannot reopen the reusable template as a disposable game')
     marker = game/'private-runtime-owner.json'
-    spec = json.loads(marker.read_text())
+    old_marker = marker.read_bytes()
+    spec = json.loads(old_marker)
     if owner_alive(spec['owner']):
         raise RuntimeError('Prior private game owner is still alive')
-    for p in psutil.process_iter(['name','exe']):
-        if (p.info['name'] or '').lower()=='th123.exe' and p.info['exe'] and Path(p.info['exe']).resolve()==game/'th123.exe':
-            raise RuntimeError('Private game is already running')
+    if private_game_running(game):
+        raise RuntimeError('Private game is already running or cannot be identified')
     if Path(spec['game']).resolve()!=game or spec['bridge_sha256']!=file_hash(game/'modules/SokuRLBridge/SokuRLBridge.dll'):
         raise RuntimeError('Private identity changed')
-    for name,digest in spec['archives'].items():
-        if name not in ARCHIVES: raise ValueError('Unexpected archive path')
-        target=game/name
-        cache=STORAGE_ROOT/'runtime-assets'/digest/Path(name).name
-        if not target.exists():
-            if file_hash(cache)!=digest: raise RuntimeError('Immutable cache hash differs')
-            os.link(cache,target)
-        elif file_hash(target)!=digest: raise RuntimeError('Private archive hash differs')
-    bind_private_th105(game)
-    (evidence/'previous-runtime-owner.json').write_text(json.dumps(spec,indent=2))
     receipt = game/'private-archive-cleanup.json'
+    old_receipt = None
     if receipt.exists():
-        prior_receipt = json.loads(receipt.read_text(encoding='utf-8'))
+        old_receipt = receipt.read_bytes()
+        prior_receipt = json.loads(old_receipt)
         if (prior_receipt.get('status') != 'REMOVED_PRIVATE_ARCHIVES'
                 or prior_receipt.get('source_game_modified') is not False):
             raise RuntimeError('Prior private cleanup receipt is invalid')
-        data = receipt.read_bytes()
-        previous = evidence/f'previous-private-archive-cleanup-{hashlib.sha256(data).hexdigest()[:12]}.json'
-        if previous.exists() and previous.read_bytes() != data:
+        previous = evidence/f'previous-private-archive-cleanup-{hashlib.sha256(old_receipt).hexdigest()[:12]}.json'
+        if previous.exists() and previous.read_bytes() != old_receipt:
             raise RuntimeError('Prior private cleanup evidence differs')
-        previous.write_bytes(data)
-        receipt.unlink()
-    marker.unlink()
-    register_cleanup(game)
+        previous.write_bytes(old_receipt)
+    (evidence/'previous-runtime-owner.json').write_bytes(old_marker)
+    linked = []
+    try:
+        for name, digest in spec['archives'].items():
+            cache = archive_cache_path(name, digest)
+            target = game / name
+            if not target.resolve().is_relative_to(game):
+                raise ValueError('Archive escaped private game')
+            if not target.exists():
+                os.link(cache, target)
+                linked.append((target, cache))
+        bind_private_th105(game)
+        register_cleanup(game, expected_archives=spec['archives'], previous_marker=old_marker, previous_receipt=old_receipt)
+    except BaseException:
+        for target, cache in linked:
+            if target.exists() and cache.exists() and target.samefile(cache):
+                target.unlink()
+        raise
 
 
 def main():
