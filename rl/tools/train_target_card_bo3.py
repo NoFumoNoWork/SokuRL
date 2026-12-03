@@ -29,7 +29,7 @@ from soku_rl.env.wrappers.learning import LearningConfig, LearningInterface
 from soku_rl.rl.bo3_training_env import BO3Vec, BO3World, RoleMatchGoal, bo3_seeds, native_batch, retire_lanes
 from soku_rl.rl.card_hand_residual import HAND_START, confirmed_card_history
 from soku_rl.rl.card_use_accounting import CardUseAccounting
-from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory
+from soku_rl.rl.combat_branch_bc import ActualRecurrentHistory, FrozenSharedRecurrentHistory
 from soku_rl.rl.cross_teaching import OriginalGodPolicy
 from soku_rl.rl.danger_contract import FIGHTER_WIDTH
 from soku_rl.rl.factual_history_ppo import FactualHistoryPPO, FactualHistoryView
@@ -657,7 +657,11 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         if corner_task or getattr(args, 'guard_contact_credit', False):
             model.rollout_buffer.gae_per_decision = True
         model.set_logger(configure(str(args.output / f"scalars-{phase+1}"), ["csv"]))
-        history = ActualRecurrentHistory(replay_episode_state=type(model.policy).replay_episode_state)
+        replay = type(model.policy).replay_episode_state
+        if getattr(args, 'frozen', False) and shared_actor:
+            history = FrozenSharedRecurrentHistory(raw, replay_episode_state=replay)
+        else:
+            history = ActualRecurrentHistory(replay_episode_state=replay)
         credit_assignment = (CreditAssignmentAudit(args.output)
                              if getattr(args, 'credit_assignment_audit', False) else None)
         audit = SlotAudit(world, raw, args.output / "STOP", report, credit_assignment)
@@ -776,6 +780,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                          transitions=model.num_timesteps, updates=model._n_updates,
                                          frame_profile=dict(profile), gradients=gradients, oge_audit=oge_audit,
                                          card_credit=credit))
+            if isinstance(history, FrozenSharedRecurrentHistory):
+                report['cycles'][-1]['frozen_recurrent_refresh'] = 'shared_actor_exact_512_prefix_v1'
             if lane_plan is not None:
                 report['cycles'][-1]['role_decisions'] = dict(audit.role_decisions)
             if reference is not None:

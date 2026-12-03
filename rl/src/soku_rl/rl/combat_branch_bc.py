@@ -103,6 +103,18 @@ class ActualRecurrentHistory(BaseCallback):
             if self.locals['dones'][lane]:self.histories[lane]=[]
         return True
 
+    def _lane_state(self, policy, lane, history, initial):
+        if not history:
+            return initial
+        device = initial.pi[0].device
+        x = torch.as_tensor(np.stack(history), device=device)
+        if self.replay_episode_state is not None:
+            return self.replay_episode_state(policy, x, initial)
+        starts = torch.zeros(len(x), device=device)
+        starts[0] = 1
+        _, _, state = policy._latents(x, initial, starts)
+        return state
+
     def refresh(self,model):
         if self.histories is None:raise ValueError('No actual student history recorded')
         policy=model.policy;policy.set_training_mode(False)
@@ -112,15 +124,38 @@ class ActualRecurrentHistory(BaseCallback):
         vf=tuple(torch.zeros(shape,device=model.device) for _ in range(2))
         with torch.no_grad():
             for lane,history in enumerate(self.histories):
-                if not history:continue
-                x=torch.as_tensor(np.stack(history),device=model.device)
                 zero=tuple(torch.zeros(layers,1,width,device=model.device) for _ in range(2))
                 initial = RNNStates(zero, tuple(z.clone() for z in zero))
-                if self.replay_episode_state is None:
-                    starts=torch.zeros(len(x),device=model.device);starts[0]=1
-                    _,_,state=policy._latents(x,initial,starts)
-                else:
-                    state = self.replay_episode_state(policy, x, initial)
+                state = self._lane_state(policy, lane, history, initial)
                 for target,value in zip(pi,state.pi):target[:,lane:lane+1]=value
                 for target,value in zip(vf,state.vf):target[:,lane:lane+1]=value
         model._last_lstm_states=RNNStates(pi,vf)
+
+
+class FrozenSharedRecurrentHistory(ActualRecurrentHistory):
+    """Reuse the exact completed 512-observation blocks of the frozen shared actor."""
+
+    def __init__(self, raw, *, replay_episode_state):
+        super().__init__(replay_episode_state=replay_episode_state)
+        self.raw = raw
+        self.prefix_states = {}
+
+    def _on_step(self):
+        result = super()._on_step()
+        for slot, done in zip(self.raw.slots, self.locals['dones'], strict=True):
+            if done:
+                self.prefix_states.pop(slot, None)
+        return result
+
+    def _lane_state(self, policy, lane, history, initial):
+        # SharedTargetCardPolicy.replay_episode_state evaluates each lane in
+        # chunks of 512. Reusing only whole chunks preserves the old tensor
+        # shapes and accumulation order for both feature encoding and LSTMs.
+        slot = self.raw.slots[lane]
+        state = self.prefix_states.get(slot, initial)
+        complete = len(history) // 512 * 512
+        if complete:
+            state = super()._lane_state(policy, lane, history[:complete], state)
+            self.prefix_states[slot] = state
+            del history[:complete]
+        return super()._lane_state(policy, lane, history, state)
