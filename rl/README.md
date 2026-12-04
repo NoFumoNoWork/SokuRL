@@ -138,6 +138,9 @@ using `sample_seconds + update_seconds + refresh_seconds` in `report.json`.
 
 ### b2PPO sampling
 
+See the [six-lane sampling report and experimental runner](../analysis/b2ppo-sampling-20261204/README.md)
+for the local-policy and dual-process benchmarks. The runner is isolated from the training defaults.
+
 The original BC4200 policy trained through PPO5000. Two successive card
 behavior-cloning architectures produced aBC and then bBC. bPPO descends
 from bBC. b2PPO keeps the bPPO policy and loss and changes scheduling.
