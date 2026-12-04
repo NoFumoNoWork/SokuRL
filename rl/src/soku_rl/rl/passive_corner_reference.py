@@ -47,6 +47,7 @@ class PassiveCornerReference(RolloutReference):
     def __init__(self, raw, teacher, sites, coefficient):
         super().__init__(raw, {'pressure': teacher}, coefficient)
         self.sites = sites
+        self.passive_control = raw.world.passive_controls_observation
 
     def _on_rollout_start(self):
         self.mask_changed_rows = 0
@@ -56,7 +57,7 @@ class PassiveCornerReference(RolloutReference):
         # Snapshot alongside the upcoming student observation. The next callback
         # runs after env.step, when some lanes may already be in a new BO3.
         self.decision_frames = [self.sites[slot].frame for slot in self.raw.slots]
-        return [self.sites[slot].site if self.raw.world.passive_controls_observation(slot) else 'god'
+        return [self.sites[slot].site if self.passive_control(slot) else 'god'
                 for slot in self.raw.slots]
 
     def teacher_view(self, observations):

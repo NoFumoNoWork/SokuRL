@@ -105,6 +105,26 @@ The round ledger records physical `signed_net_hp`, excluded
 `passive_block_chip_hp` and its normalized `passive_block_chip_adjustment`.
 Evaluate both pure opponents with the ordinary full-health frozen settings.
 
+### Synchronous CPU sampling
+
+For six full-health `MarisaGodToPassive` training lanes with visible opponent
+HP, add `--sampler-workers 6 --learner-threads 4` to `train_target_card_bo3`.
+Each worker handles one lane. The workers synchronize after every native frame
+so any terminal shortens the current decision for all lanes. One learner
+runs batched inference, recurrent teacher targets and PPO updates in slot
+order. For four lanes use `--lane-count 4 --sampler-workers 4`.
+The sampler count can be 0 (the default in-process path), 2, 3, 4 or 6,
+up to the number of lanes.
+Each worker adds startup time and consumes memory.
+
+`--learner-threads` controls PyTorch intra-op parallelism during optimization
+and recurrent history refresh. Sampling uses one thread per process.
+Changing this value can change floating-point results. For a bounded trial,
+`--max-cycles 3` stops after three rollouts and saves a checkpoint. The
+default of zero runs to the match quota. Resume checks the execution
+settings and source hashes. Compare equal-sized rollouts after startup
+using `sample_seconds + update_seconds + refresh_seconds` in `report.json`.
+
 ### Pressure trajectories
 
 Add `--pressure-chain-credit passive` to `train_target_card_bo3` for the

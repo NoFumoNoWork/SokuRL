@@ -67,7 +67,7 @@ class FrameDecisionView(VecEnvWrapper):
             per_frame_rewards.append(np.array(reward, copy=True))
             # All lanes return early at the first terminal. Never repeat the
             # previous episode's action into its auto-reset successor.
-            if np.any(done):
+            if np.any(done) or getattr(self.venv, 'global_done', False):
                 break
         self.last_durations[:] = duration
         self.native_frames += duration

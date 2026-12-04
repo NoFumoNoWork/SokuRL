@@ -36,6 +36,7 @@ from soku_rl.rl.factual_history_ppo import FactualHistoryPPO, FactualHistoryView
 from soku_rl.rl.factual65_policy import FORWARD_BUFFER_GAP, FORWARD_BUFFER_VERSION
 from soku_rl.rl.factual_no_attention import NoAttentionPPO
 from soku_rl.rl.fast_rollout import fast_runtime
+from soku_rl.rl.learner_threads import learner_threads
 from soku_rl.rl.frame_decisions import NativeDurationCallback
 from soku_rl.rl.passive_opponents import PassiveOpponent
 from soku_rl.rl.pressure_curriculum import HoldBackPolicy, CornerPunishPolicy
@@ -496,7 +497,7 @@ def passive_reference_spec(args):
                     'target_card_view.py', 'passive_corner_credit.py', 'corner_break_task.py')})
 
 
-def stage(model, args, report, phase, episode, interface, scripts, game, stop_control):
+def stage(model, args, report, phase, episode, interface, scripts, game, stop_control, *, sampler=None):
     role, budget = report.get("phase_plan", DEFAULT_PHASES)[phase]
     corner_task = getattr(args, 'corner_break_task', False)
     lane_count = getattr(args, "lane_count", 4)
@@ -516,7 +517,10 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         if any(counts[slot] > quotas[slot] for slot in range(lane_count)):
             raise ValueError('Completed lane count exceeds its full-match comparison quota')
         slots = [lane for lane in range(lane_count) if counts[lane] < quotas[lane]]
-        slots = slots[:stop_control.admit(len(report["games"]), 0, len(slots))]
+        if sampler is not None:
+            slots = sampler[1]
+        else:
+            slots = slots[:stop_control.admit(len(report["games"]), 0, len(slots))]
     if not slots:
         return model, stop_control.target is not None and len(report["games"]) >= stop_control.target
     books, terminals = {}, {}
@@ -579,6 +583,10 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 ]
 
     damage_goal = getattr(args, 'damage_goal_hp', None) if role == 'MarisaPassive' else None
+    parallel = None
+    threads = getattr(args, "learner_threads", 1)
+    cycle_limit = getattr(args, "max_cycles", 0)
+    first_cycle = len(report["cycles"])
     batch = native_batch(getattr(args, "round_limit", None), lanes=lanes,
                          timeout=120. if len(lanes) == 6 else 45.,
                          allow_terminal_double_ko=getattr(args, 'wins_required', 2) == 2,
@@ -629,7 +637,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         world.corner_opening_distance = getattr(args, 'corner_opening_distance', 0)
         world.games = report["games"]
         world.counts = [counts[slot] for slot in range(lane_count)]
-        raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit if role_goal is None else None,
+        raw = BO3Vec(world, slots=slots, restart_budget=stop_control.admit if role_goal is None and sampler is None else None,
                      role_goal=role_goal)
         commands = TargetCardView(raw, interface, scripts,
                                   cast_penalties=dict.fromkeys(REJECTIONS, 0. if corner_task else CAST_COST),
@@ -637,6 +645,13 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                   passive_corner_mask=world.passive_controls_observation if mask_passive_corner_hp(args) else None,
                                   forward_buffer_guard=getattr(args, 'forward_buffer_guard', False))
         view = SlotHistoryView(commands, books, terminals)
+        if sampler is not None:
+            from parallel_bo3 import serve
+            return serve(sampler[0], view, pressure_gates, sampler[2])
+        if getattr(args, "sampler_workers", 0):
+            from parallel_bo3 import ParallelBO3
+            parallel = view = ParallelBO3(view, pressure_gates, args, report, phase, game, stop_control)
+            report["execution"]["groups"] = [w.slots.copy() for w in parallel.workers]
         shared_actor = report['inputs'].get('architecture') == SHARED_TARGET_CARD_ARCHITECTURE
         model_class = SharedTargetCardPPO if shared_actor else TargetCardPPO
         if isinstance(model, Path):
@@ -697,6 +712,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                     teachers.append(teacher.eval().requires_grad_(False))
             if pressure_spec:
                 reference = PassiveCornerReference(raw, teachers[0], pressure_gates, pressure_spec['coefficient'])
+                if parallel is not None:
+                    reference.passive_control = parallel.passive.__getitem__
             else:
                 reference = CornerPhaseReference(raw, *teachers, reference_spec['coefficient'])
             callbacks.callbacks.append(reference)
@@ -741,7 +758,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                     try:
                         treatment = (patch.object(model, 'corner_reference_loss', reference.loss, create=True)
                                      if reference is not None else nullcontext())
-                        with treatment:
+                        with treatment, learner_threads(threads):
                             result = original_train()
                     finally:
                         if credit_assignment is not None:
@@ -774,10 +791,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             retained = None
             all_retired = len(raw.retire) == len(raw.slots)
             if raw.retire:
-                keep = [i for i, slot in enumerate(raw.slots) if slot not in raw.retire]
-                commands.preparations = [commands.preparations[i] for i in keep]
-                commands.episode_costs = commands.episode_costs[keep]
-                retained = retire_lanes(view, history, model, audit.last_obs, audit.last_dones)
+                retained = (parallel.retire(history, audit.last_obs, audit.last_dones) if parallel is not None
+                            else retire_lanes(view, history, model, audit.last_obs, audit.last_dones))
             refreshed = time.perf_counter()
             if retained is not None:
                 model.n_envs = view.num_envs
@@ -786,9 +801,9 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 if corner_task or getattr(args, 'guard_contact_credit', False):
                     model.rollout_buffer.gae_per_decision = True
                 model._last_obs, model._last_episode_starts = retained
-                history.refresh(model)
-            elif full:
-                history.refresh(model)
+            if retained is not None or full:
+                with learner_threads(threads):
+                    history.refresh(model)
             report['opponent_hp_patches'] = completed_start_hp_patches(world.games, batch.hp_patches)
             report["cycles"].append(dict(phase=phase + 1, matches=len(world.games), time=wall,
                                          sample_seconds=wall - timing["seconds"], update_seconds=timing["seconds"],
@@ -812,8 +827,11 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             model.logger.dump(model.num_timesteps)
             if all_retired or world.counts == quotas:
                 break
+            if cycle_limit and len(report["cycles"]) - first_cycle >= cycle_limit:
+                report["cycle_limit_reached"] = True
+                break
         external_stop = stop_control.target is not None and len(world.games) >= stop_control.target
-        stopped = (args.output / "STOP").exists() or external_stop
+        stopped = (args.output / "STOP").exists() or external_stop or report.get("cycle_limit_reached", False)
         goal_reached = role_goal.reached(world.counts) if role_goal is not None else world.counts == quotas
         if (any(row["student_card_uses"] is None for row in world.games if row["phase"] == phase)
                 or (not stopped and (not goal_reached
@@ -829,7 +847,11 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         save(model, args.output, report)
         return model, stopped
     finally:
-        batch.close()
+        try:
+            if parallel is not None:
+                parallel.close()
+        finally:
+            batch.close()
 
 
 def run_stages(model, args, report, episode, interface, scripts, game, stop_control):
@@ -940,6 +962,16 @@ def run_owned(args, cohort):
     phases = EXPANDED_PHASES if args.expanded_roster else DEFAULT_PHASES
     lane_count = getattr(args, "lane_count", 4)
     full_mix_arm = getattr(args, 'full_mix_arm', None)
+    workers = getattr(args, 'sampler_workers', 0)
+    threads = getattr(args, 'learner_threads', 1)
+    max_cycles = getattr(args, 'max_cycles', 0)
+    if workers not in (0, 2, 3, 4, 6) or workers > lane_count or not 1 <= threads <= (os.cpu_count() or 1) or max_cycles < 0:
+        raise ValueError('Invalid sampler, learner or cycle budget')
+    if (workers or threads != 1 or max_cycles) and (
+            getattr(args, 'single_role', None) != 'MarisaGodToPassive' or lane_count not in (4, 6)
+            or args.stop_at is not None or args.frozen or full_mix_arm or args.fixed_weather
+            or mask_passive_corner_hp(args)):
+        raise ValueError('Parallel runs require four or six full-health God-to-passive training lanes with visible HP')
     passive_match_goal = getattr(args, 'passive_match_goal', None)
     if passive_match_goal is not None and (
             full_mix_arm != 'passive4' or args.matches is not None
@@ -1099,7 +1131,7 @@ def run_owned(args, cohort):
                         or bindings[i+1][1:] != (1,) or bindings[i][0] != bindings[i+1][0]
                         for i in range(0, lane_count, 2))):
                 raise ValueError('Full-match comparison requires balanced paired seats and quotas')
-    if getattr(args, "passive_god_two_cycle", False) or lane_count != 4 or damage_goal is not None:
+    if getattr(args, "passive_god_two_cycle", False) or lane_count != 4 or damage_goal is not None or workers:
         hashes.update(lane_count=lane_count, round_limit=args.round_limit,
                       paired_seeds=lane_count == 6,
                       passive_profile=args.passive_profile,
@@ -1192,6 +1224,12 @@ def run_owned(args, cohort):
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
                   quota=total_matches, oge=artifact is not None,
                   card_credit_audit=getattr(args, 'card_credit_audit', False))
+    if workers or threads != 1 or max_cycles:
+        report['execution'] = dict(sampler_workers=workers, learner_threads=threads, max_cycles=max_cycles)
+    if workers or threads != 1:
+        hashes['cpu_execution'] = dict(sampler_workers=workers, learner_threads=threads,
+            sampler_sha256=sha256(ROOT / 'rl/tools/parallel_bo3.py') if workers else None,
+            learner_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/learner_threads.py'))
     if cohort is not None:
         report['frozen_cohort'] = cohort.metadata()
     prefix_path = getattr(args, 'fixture_prefix_report', None)
@@ -1337,6 +1375,12 @@ def build_parser():
     parser.add_argument("--bridge-sha", required=True)
     parser.add_argument("--seed", type=int, default=2026111767)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--sampler-workers", type=int, choices=(0, 2, 3, 4, 6), default=0,
+                        help="Split God-to-passive lanes across synchronous sampler processes")
+    parser.add_argument("--learner-threads", type=int, default=1,
+                        help="CPU threads during PPO updates and recurrent history refresh")
+    parser.add_argument("--max-cycles", type=int, default=0,
+                        help="Stop a performance trial after this many new rollouts (0 for full course)")
     parser.add_argument("--stop-at", type=int, choices=range(4, 100), metavar="FIRST_STAGE_BO3")
     parser.add_argument("--safety-frames", type=int, help="Outer episode safety horizon; resumes inherit the saved setting")
     parser.add_argument("--expanded-roster", action="store_true", help="Use Youmu and Cirno blocks after the first 200 matches")

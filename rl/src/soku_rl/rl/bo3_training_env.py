@@ -771,10 +771,13 @@ class RoleMatchGoal:
 
 class BO3Vec(VecEnv):
     """Primitive1F learner view. Student macro decisions remain above this view."""
-    def __init__(self, world, slots=(0, 1, 2, 3), *, restart_budget=None, role_goal=None):
+    def __init__(self, world, slots=(0, 1, 2, 3), *, restart_budget=None, role_goal=None,
+                 coordinate_frame=None):
         self.world, self.slots = world, list(slots)
         self.restart_budget = restart_budget
         self.role_goal = role_goal
+        self.coordinate_frame = coordinate_frame
+        self.global_done = False
         self.render_mode = None
         self.pending = None
         self.retire = set()
@@ -803,6 +806,9 @@ class BO3Vec(VecEnv):
     def step_wait(self):
         if self.pending is None:
             raise RuntimeError('step_async required')
+        coordinator = getattr(self, 'coordinate_frame', None)
+        if coordinator is not None and (self.role_goal is not None or self.restart_budget is not None):
+            raise ValueError('Frame coordinator owns restart decisions exclusively')
         actions, self.pending = self.pending, None
         rows = self.world.step(self.slots, actions)
         rewards, dones, infos, reset = [], [], [], []
@@ -854,6 +860,15 @@ class BO3Vec(VecEnv):
             rewards.append(reward[AGENTS[seat]])
             dones.append(done)
             infos.append(info)
+        self.global_done = False
+        if coordinator is not None:
+            # All groups rendezvous even when only a remote slot has finished.
+            finished = tuple(slot for slot, done in zip(self.slots, dones, strict=True) if done)
+            self.global_done, allowed = coordinator(finished, tuple(reset))
+            if type(allowed) is not int or not 0 <= allowed <= len(reset):
+                raise ValueError('Invalid coordinated restart count')
+            self.retire.update(reset[allowed:])
+            reset = reset[:allowed]
         if self.role_goal is not None and reset:
             if self.role_goal.reached(self.world.counts):
                 # Close the run at the goal, including any God AI games still in progress.
@@ -891,19 +906,15 @@ class BO3Vec(VecEnv):
         return [False for _ in self._get_indices(indices)]
 
 
-def retire_lanes(view, history, model, new_obs, dones):
-    """Shrink only finished lanes, retaining every unfinished native match.
-
-    Caller reloads the same checkpoint with the smaller env, assigns returned
-    observations/episode starts, then history.refresh restores causal LSTM state.
-    No partial PPO buffer is retained or claimed resumable.
-    """
+def retire_view(view):
+    """Close retired games and compact the remaining environment state in slot order."""
     base, raw = view.venv, view.venv.venv
     keep = [i for i, slot in enumerate(raw.slots) if slot not in raw.retire]
     retired = set(raw.retire)
     raw.world.batch._close_slots(retired)
     if not keep:
-        return None
+        return []
+    previous_size = len(raw.slots)
     raw.slots = [raw.slots[i] for i in keep]
     raw.retire.clear()
     for obj in (raw, base, view):
@@ -913,6 +924,12 @@ def retire_lanes(view, history, model, new_obs, dones):
         obj.reset_infos = [obj.reset_infos[i] for i in keep]
     for name in ('controllers', 'builders'):
         setattr(base, name, [getattr(base, name)[i] for i in keep])
+    if getattr(base, 'attack_entry_ledgers', None):
+        base.attack_entry_ledgers = [base.attack_entry_ledgers[i] for i in keep]
+    # Earlier evaluation callers already compacted the card state before retirement.
+    if hasattr(base, 'preparations') and len(base.preparations) == previous_size:
+        base.preparations = [base.preparations[i] for i in keep]
+        base.episode_costs = base.episode_costs[keep]
     base.current = [base.current[i] for i in keep]
     base.policy_observations = base.policy_observations[keep]
     base.last_durations = base.last_durations[keep]
@@ -920,5 +937,13 @@ def retire_lanes(view, history, model, new_obs, dones):
     base.terminal_context.clear()
     view.rings = [view.rings[i] for i in keep]
     view.terminals.clear()
+    return keep
+
+
+def retire_lanes(view, history, model, new_obs, dones):
+    """Keep learner histories aligned with the surviving native matches."""
+    keep = retire_view(view)
+    if not keep:
+        return None
     history.histories = [history.histories[i] for i in keep]
     return np.asarray(new_obs)[keep].copy(), np.asarray(dones)[keep].copy()
