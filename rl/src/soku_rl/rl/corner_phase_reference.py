@@ -73,6 +73,15 @@ class RolloutReference(BaseCallback):
         self.decision_phases = self.phases()
         return True
 
+    def prepare_loss(self, device):
+        """Move a completed rollout once, after any pending teacher work has drained.
+
+        Teacher history remains on the sampling device. The next rollout allocates
+        fresh CPU targets and routes in _on_rollout_start.
+        """
+        self.targets = self.targets.to(device)
+        self.routes = self.routes.to(device)
+
     def loss(self, sample, student, actor_mask):
         ids = sample.rollout_indices
         routes = self.routes.flatten()[ids]

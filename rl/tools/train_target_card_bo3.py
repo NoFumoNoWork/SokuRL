@@ -726,6 +726,10 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             callbacks.callbacks.append(reference)
         report.update(status="RUNNING", phase=phase + 1, role=role)
         starting_updates = model._n_updates
+        learner = None
+        if getattr(args, 'learner_device', 'cpu') == 'cuda':
+            from soku_rl.rl.b2ppo_learner import CudaLearner
+            learner = CudaLearner(model.policy)
         scheduler = None
         if b2ppo:
             from b2ppo import ReadySampler
@@ -771,7 +775,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                     try:
                         treatment = (patch.object(model, 'corner_reference_loss', reference.loss, create=True)
                                      if reference is not None else nullcontext())
-                        with treatment, learner_threads(threads):
+                        update_device = learner.updating(model, reference) if learner is not None else nullcontext()
+                        with treatment, learner_threads(threads), update_device:
                             result = original_train()
                     finally:
                         if credit_assignment is not None:
@@ -781,7 +786,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                             credit_assignment.after_update())
                     return result
                 freeze_context = patch.object(model, 'train', (lambda: None) if frozen else captured_train)
-                gradient_context = audit_gradients(model) if getattr(args, 'gradient_audit', False) else nullcontext({})
+                gradient_context = (audit_gradients(learner or model)
+                                    if getattr(args, 'gradient_audit', False) else nullcontext({}))
                 from contextlib import ExitStack
                 with freeze_context, gradient_context as gradients, measure_update(model) as timing, ExitStack() as stack:
                     if parallel is not None and parallel.profile:
@@ -836,7 +842,10 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                 model._last_obs, model._last_episode_starts = retained
             if retained is not None or full:
                 with learner_threads(threads):
-                    history.refresh(model)
+                    if learner is None:
+                        history.refresh(model)
+                    else:
+                        learner.refresh(model, history)
             report['opponent_hp_patches'] = completed_start_hp_patches(world.games, batch.hp_patches)
             report["cycles"].append(dict(phase=phase + 1, matches=len(world.games), time=wall,
                                          sample_seconds=wall - timing["seconds"], update_seconds=timing["seconds"],
@@ -846,6 +855,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                          card_credit=credit))
             if audit.pressure is not None:
                 report['cycles'][-1]['pressure_chains'] = dict(audit.pressure.stats, updated=bool(full))
+            if learner is not None and full:
+                report['cycles'][-1]['cuda_update'] = learner.metrics
             if parallel is not None and parallel.profile:
                 if scheduler is None:
                     starts, ends = np.asarray(parallel.samples).transpose(2, 0, 1)
@@ -970,6 +981,12 @@ def cpu_execution_plan(args):
     max_cycles = getattr(args, 'max_cycles', 0)
     split = getattr(args, 'split_seat_readers', False)
     b2ppo = getattr(args, 'b2ppo_stage', 0)
+    device = getattr(args, 'learner_device', 'cpu')
+    if device == 'cuda':
+        if not b2ppo:
+            raise ValueError('--learner-device cuda requires b2PPO')
+        if not torch.cuda.is_available():
+            raise RuntimeError('CUDA learner requested but PyTorch cannot access CUDA')
     if b2ppo and (lanes not in (4, 6) or workers != lanes or b2ppo not in (1, 2)):
         raise ValueError('b2PPO requires four or six lanes with one sampler per lane')
     if b2ppo == 2 and not getattr(args, 'passive_corner_reference', None):
@@ -1001,6 +1018,12 @@ def cpu_execution_plan(args):
             identity.update(readers)
         if b2ppo:
             execution.update(algorithm='b2PPO', b2ppo_stage=b2ppo)
+            if device == 'cuda':
+                execution.update(learner_device=device, gpu=torch.cuda.get_device_name(),
+                                 torch_version=str(torch.__version__), cuda_version=torch.version.cuda)
+                identity.update(learner_device=device, cuda_sources={
+                    name: sha256(ROOT / 'rl/src/soku_rl/rl' / name)
+                    for name in ('b2ppo_learner.py', 'b2ppo_sequences.py')})
             identity.update(algorithm='b2PPO', b2ppo_stage=b2ppo, scheduler_sha256=sha256(ROOT / 'rl/tools/b2ppo.py'))
             if b2ppo == 2:
                 identity['teacher_scheduler_sha256'] = sha256(ROOT / 'rl/src/soku_rl/rl/b2ppo_teacher.py')
@@ -1470,6 +1493,8 @@ def build_parser():
                         help="Split God-to-passive lanes across synchronous sampler processes")
     parser.add_argument("--split-seat-readers", action="store_true",
                         help="Use one extra seat reader per sampler for four MarisaGodToPassive lanes with four workers")
+    parser.add_argument("--learner-device", choices=("cpu", "cuda"), default="cpu",
+                        help="b2PPO optimizer and recurrent replay device. Sampling stays on CPU.")
     parser.add_argument("--learner-threads", type=int, default=1,
                         help="CPU threads during PPO updates and recurrent history refresh")
     parser.add_argument("--max-cycles", type=int, default=0,

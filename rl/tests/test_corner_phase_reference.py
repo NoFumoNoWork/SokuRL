@@ -2,11 +2,15 @@ from types import SimpleNamespace
 
 from gymnasium import spaces
 import numpy as np
+import pytest
 import torch
 from torch.distributions import Categorical
 
 from soku_rl.rl.corner_phase_reference import CornerPhaseReference
 from soku_rl.rl.response_window_ppo import ResponseBuffer
+
+
+DEVICES = ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable'))]
 
 
 class CountingTeacher:
@@ -21,7 +25,8 @@ class CountingTeacher:
         return SimpleNamespace(distribution=Categorical(logits=logits)), (h, h)
 
 
-def test_onset_recurrence_reset_and_retirement():
+@pytest.mark.parametrize('device', DEVICES)
+def test_onset_recurrence_reset_and_retirement(device):
     tasks = {4: SimpleNamespace(phase='setup'), 2: SimpleNamespace(phase='break')}
     raw = SimpleNamespace(slots=[4, 2], world=SimpleNamespace(batch=SimpleNamespace(corner_tasks=tasks)))
     ref = CornerPhaseReference(raw, CountingTeacher(1), CountingTeacher(-1), .1)
@@ -46,14 +51,19 @@ def test_onset_recurrence_reset_and_retirement():
     for lane, position, logit in [(1, 0, 2.), (0, 1, 4.), (1, 1, -6.), (0, 2, -9.)]:
         torch.testing.assert_close(ref.targets[lane, position], torch.tensor([logit, 0.]).softmax(0))
 
+    ref.prepare_loss(device)
+    assert ref.targets.device.type == ref.routes.device.type == device
+    assert all(t.device.type == 'cpu' for states in ref.history.values() for pair in states.values() for t in pair)
     raw.slots = [2]
     buffer.n_envs = 1
     ref._on_rollout_start()
+    assert ref.targets.device.type == ref.routes.device.type == 'cpu'
     step(0, [1], [0], ['break'])
     torch.testing.assert_close(ref.targets[0, 0], torch.tensor([7., 0.]).softmax(0))
 
 
-def test_two_stage_full_packed_kl_and_gradient_only_on_eligible_rows():
+@pytest.mark.parametrize('device', DEVICES)
+def test_two_stage_full_packed_kl_and_gradient_only_on_eligible_rows(device):
     ref = CornerPhaseReference(None, None, None, .1)
     ref.loss_rows, ref.kl_sum = dict.fromkeys(ref.teachers, 0), dict.fromkeys(ref.teachers, 0.)
     ref.routes = torch.tensor([[1, 2, 1], [2, 0, 1]])
@@ -61,22 +71,28 @@ def test_two_stage_full_packed_kl_and_gradient_only_on_eligible_rows():
                                 [[.2, .8], [0., 0.], [1., 0.]]])
     # Nontrivial recurrent ordering plus padding, a forced choice and a
     # single-legal-action sample. Only three rows should contribute a KL.
-    ids = torch.tensor([5, 1, 3, 2, 4, 0, 0])
-    valid = torch.tensor([1, 1, 1, 1, 1, 1, 0], dtype=torch.bool)
+    ref.prepare_loss(device)
+    targets, routes = ref.targets, ref.routes
+    ref.prepare_loss(device)
+    assert ref.targets is targets and ref.routes is routes
+    ids = torch.tensor([5, 1, 3, 2, 4, 0, 0], device=device)
+    valid = torch.tensor([1, 1, 1, 1, 1, 1, 0], dtype=torch.bool, device=device)
     actor = valid.clone()
     actor[3] = False
-    finite = torch.zeros(7, 2, requires_grad=True)
+    finite = torch.zeros(7, 2, requires_grad=True, device=device)
     mask = torch.zeros_like(finite, dtype=torch.bool)
     mask[5, 1] = True
     distribution = Categorical(logits=finite.masked_fill(mask, -torch.inf))
     loss = ref.loss(SimpleNamespace(rollout_indices=ids, mask=valid), distribution, actor)
     y = torch.tensor([.2, .8])
     expected = .1 * (torch.tensor(2.).log() + (y * (2 * y).log()).sum())
-    torch.testing.assert_close(loss, expected)
+    assert loss.device.type == device
+    torch.testing.assert_close(loss.cpu(), expected)
     loss.backward()
     assert ref.loss_rows == {'break': 1, 'damage': 2}
-    assert torch.equal(finite.grad.abs().sum(dim=1) > 0,
-                       torch.tensor([True, True, True, False, False, False, False]))
+    expected_grad = torch.zeros(7, 2)
+    expected_grad[:3] = torch.tensor([[-.05, .05], [.015, -.015], [.015, -.015]])
+    torch.testing.assert_close(finite.grad.cpu(), expected_grad)
 
 
 def test_rollout_indices_match_actual_shuffled_recurrent_minibatches():

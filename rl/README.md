@@ -161,6 +161,23 @@ Stage 0 (default) uses synchronous sampling. Keep the stage when resuming.
 baseline or batch counts and queue depths for b2PPO. Stage 2 also reports
 teacher work and waiting time. Overlapping times are included in sampling.
 
+For a six-lane CUDA learner add
+`--lane-count 6 --sampler-workers 6 --b2ppo-stage 2 --learner-device cuda`
+to a mixed training command with a passive corner reference. The default
+learner device is `cpu`. Keep the same learner device for a resume. CUDA
+requires a compatible PyTorch build and an accessible GPU. There is no
+automatic fallback.
+
+The sampler and frozen teacher stay on CPU. Each completed rollout transfers
+teacher targets once. PPO updates and recurrent history replay run on CUDA.
+The learner resets only the initial states flagged by each recurrent sequence.
+An internal reset uses the standard recurrent loop. Updated weights and Adam
+state return to CPU before checkpointing or the next rollout. Checkpoints
+retain the existing CPU model format. Floating-point and sampling differences
+can change trajectories. The cycle's `update_seconds` includes publication.
+`cuda_update` records publication time and peak PyTorch allocation for the
+update. The initial CUDA setup contributes to process wall time.
+
 ### Pressure trajectories
 
 Add `--pressure-chain-credit passive` to `train_target_card_bo3` for the
