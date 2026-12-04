@@ -584,6 +584,8 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
 
     damage_goal = getattr(args, 'damage_goal_hp', None) if role == 'MarisaPassive' else None
     parallel = None
+    async_teacher = None
+    b2ppo = getattr(args, 'b2ppo_stage', 0)
     threads = getattr(args, "learner_threads", 1)
     cycle_limit = getattr(args, "max_cycles", 0)
     first_cycle = len(report["cycles"])
@@ -647,7 +649,7 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         view = SlotHistoryView(commands, books, terminals)
         if sampler is not None:
             from parallel_bo3 import serve
-            return serve(sampler[0], view, pressure_gates, sampler[2])
+            return serve(sampler[0], view, pressure_gates, sampler[2], getattr(args, 'profile_sampling', False))
         if getattr(args, "sampler_workers", 0):
             from parallel_bo3 import ParallelBO3
             parallel = view = ParallelBO3(view, pressure_gates, args, report, phase, game, stop_control)
@@ -711,7 +713,12 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                         raise ValueError(f'Incompatible {key} corner reference policy')
                     teachers.append(teacher.eval().requires_grad_(False))
             if pressure_spec:
-                reference = PassiveCornerReference(raw, teachers[0], pressure_gates, pressure_spec['coefficient'])
+                if b2ppo == 2:
+                    from soku_rl.rl.b2ppo_teacher import AsyncPassiveCornerReference
+                    reference = async_teacher = AsyncPassiveCornerReference(
+                        raw, teachers[0], pressure_gates, pressure_spec['coefficient'])
+                else:
+                    reference = PassiveCornerReference(raw, teachers[0], pressure_gates, pressure_spec['coefficient'])
                 if parallel is not None:
                     reference.passive_control = parallel.passive.__getitem__
             else:
@@ -719,6 +726,12 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
             callbacks.callbacks.append(reference)
         report.update(status="RUNNING", phase=phase + 1, role=role)
         starting_updates = model._n_updates
+        scheduler = None
+        if b2ppo:
+            from b2ppo import ReadySampler
+            if model.policy.oge is not None:
+                raise ValueError('b2PPO requires a fixed behavior policy between updates. OGE may change at retirement')
+            scheduler = ReadySampler(parallel, model)
         while raw.slots and not (args.output / "STOP").exists():
             before = model._n_updates
             begin = time.perf_counter()
@@ -769,7 +782,27 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                     return result
                 freeze_context = patch.object(model, 'train', (lambda: None) if frozen else captured_train)
                 gradient_context = audit_gradients(model) if getattr(args, 'gradient_audit', False) else nullcontext({})
-                with freeze_context, gradient_context as gradients, measure_update(model) as timing:
+                from contextlib import ExitStack
+                with freeze_context, gradient_context as gradients, measure_update(model) as timing, ExitStack() as stack:
+                    if parallel is not None and parallel.profile:
+                        parallel.samples.clear()
+                        stack.enter_context(patch.object(model.policy, 'forward',
+                            timer(model.policy.forward, profile, 'policy_forward')))
+                        if reference is not None:
+                            stack.enter_context(patch.object(reference, 'record',
+                                timer(reference.record, profile, 'teacher_record')))
+                    if scheduler is not None:
+                        collect = model.collect_rollouts
+
+                        def collect_ready(*args, **kwargs):
+                            with scheduler.collecting():
+                                try:
+                                    return collect(*args, **kwargs)
+                                finally:
+                                    if async_teacher is not None:
+                                        async_teacher.drain()
+
+                        stack.enter_context(patch.object(model, 'collect_rollouts', collect_ready))
                     model.learn(model.n_steps * view.num_envs, callback=callbacks, reset_num_timesteps=False,
                                 log_interval=None)
             full = model.rollout_buffer.full
@@ -813,6 +846,20 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
                                          card_credit=credit))
             if audit.pressure is not None:
                 report['cycles'][-1]['pressure_chains'] = dict(audit.pressure.stats, updated=bool(full))
+            if parallel is not None and parallel.profile:
+                if scheduler is None:
+                    starts, ends = np.asarray(parallel.samples).transpose(2, 0, 1)
+                    busy = ends - starts
+                    idle = ends.max(axis=1, keepdims=True) - ends
+                    metrics = dict(worker_seconds=busy.sum(axis=0).tolist(),
+                                   mean_step_ms=float(busy.mean()*1000), p95_step_ms=float(np.percentile(busy,95)*1000),
+                                   barrier_seconds=idle.sum(axis=0).tolist(),
+                                   ideal_saving_seconds=float(busy.max(axis=1).sum()-busy.sum(axis=0).max()))
+                else:
+                    metrics = scheduler.metrics()
+                if async_teacher is not None:
+                    metrics['teacher'] = async_teacher.metrics()
+                report['cycles'][-1]['sampling_profile'] = metrics
             if isinstance(history, FrozenSharedRecurrentHistory):
                 report['cycles'][-1]['frozen_recurrent_refresh'] = 'shared_actor_exact_512_prefix_v1'
             if lane_plan is not None:
@@ -848,8 +895,12 @@ def stage(model, args, report, phase, episode, interface, scripts, game, stop_co
         return model, stopped
     finally:
         try:
-            if parallel is not None:
-                parallel.close()
+            try:
+                if async_teacher is not None:
+                    async_teacher.close()
+            finally:
+                if parallel is not None:
+                    parallel.close()
         finally:
             batch.close()
 
@@ -918,6 +969,13 @@ def cpu_execution_plan(args):
     threads = getattr(args, 'learner_threads', 1)
     max_cycles = getattr(args, 'max_cycles', 0)
     split = getattr(args, 'split_seat_readers', False)
+    b2ppo = getattr(args, 'b2ppo_stage', 0)
+    if b2ppo and (lanes != 4 or workers != 4 or b2ppo not in (1, 2)):
+        raise ValueError('b2PPO requires four lanes with one sampler per lane')
+    if b2ppo == 2 and not getattr(args, 'passive_corner_reference', None):
+        raise ValueError('b2PPO stage 2 requires a frozen passive corner reference')
+    if getattr(args, 'profile_sampling', False) and not workers:
+        raise ValueError('--profile-sampling requires sampler workers')
     if split and (lanes != 4 or workers != 4 or getattr(args, 'single_role', None) != 'MarisaGodToPassive'):
         raise ValueError('--split-seat-readers requires four lanes and four sampler workers with MarisaGodToPassive')
     if split and os.environ.get('SOKURL_COMPACT_OBSERVATION', '0') != '0':
@@ -941,6 +999,11 @@ def cpu_execution_plan(args):
                         learner_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/learner_threads.py'))
         if split:
             identity.update(readers)
+        if b2ppo:
+            execution.update(algorithm='b2PPO', b2ppo_stage=b2ppo)
+            identity.update(algorithm='b2PPO', b2ppo_stage=b2ppo, scheduler_sha256=sha256(ROOT / 'rl/tools/b2ppo.py'))
+            if b2ppo == 2:
+                identity['teacher_scheduler_sha256'] = sha256(ROOT / 'rl/src/soku_rl/rl/b2ppo_teacher.py')
     return execution, identity
 
 
@@ -1400,6 +1463,9 @@ def build_parser():
     parser.add_argument("--bridge-sha", required=True)
     parser.add_argument("--seed", type=int, default=2026111767)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--b2ppo-stage", type=int, choices=(0, 1, 2), default=0,
+                        help="1 independent lanes, 2 also overlap frozen teacher inference")
+    parser.add_argument("--profile-sampling", action="store_true")
     parser.add_argument("--sampler-workers", type=int, choices=(0, 2, 3, 4, 6), default=0,
                         help="Split God-to-passive lanes across synchronous sampler processes")
     parser.add_argument("--split-seat-readers", action="store_true",

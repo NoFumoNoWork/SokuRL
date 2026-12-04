@@ -136,6 +136,30 @@ default of zero runs to the match quota. Resume checks the execution
 settings and source hashes. Compare equal-sized rollouts after startup
 using `sample_seconds + update_seconds + refresh_seconds` in `report.json`.
 
+### b2PPO sampling
+
+The original BC4200 policy trained through PPO5000. Two successive card
+behavior-cloning architectures produced aBC and then bBC. bPPO descends
+from bBC. b2PPO keeps the bPPO policy and loss and changes scheduling.
+
+For four full-health `MarisaGodToPassive` lanes with visible opponent HP, use
+`--lane-count 4 --sampler-workers 4 --b2ppo-stage 1` to batch whichever lanes
+are ready. Each lane runs its own four-frame decisions. The learner commits
+results in logical step and slot order. A fast lane can have up to eight
+uncommitted decisions. Restarts share the existing match budget. After a
+retirement, surviving lanes keep any ahead-of-row decisions for the next
+rollout under the same weights. Every full rollout drains all lanes before
+the PPO update. Batch composition depends on timing and can change sampled
+actions even with identical seeds.
+
+Use `--b2ppo-stage 2` with `--passive-corner-reference` to also run the
+frozen teacher on a separate thread. The learner waits for all targets
+before optimization and for pending teacher work before lane retirement.
+Stage 0 (default) uses synchronous sampling. Keep the stage when resuming.
+`--profile-sampling` records worker and barrier timing for the synchronous
+baseline or batch counts and queue depths for b2PPO. Stage 2 also reports
+teacher work and waiting time. Overlapping times are included in sampling.
+
 ### Pressure trajectories
 
 Add `--pressure-chain-credit passive` to `train_target_card_bo3` for the

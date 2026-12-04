@@ -15,6 +15,27 @@ def _training_args(*options):
         "--round-limit", "7200", "--passive-profile", "responsive_keepaway", *options])
 
 
+def test_b2ppo_stage_is_part_of_resume_identity_and_profile_is_operational():
+    from train_target_card_bo3 import cpu_execution_plan
+    args = _training_args('--lane-count', '4', '--sampler-workers', '4', '--b2ppo-stage', '1')
+    run, identity = cpu_execution_plan(args)
+    assert run['algorithm'] == identity['algorithm'] == 'b2PPO'
+    assert run['b2ppo_stage'] == identity['b2ppo_stage'] == 1
+    assert len(identity['scheduler_sha256']) == 64
+    args.profile_sampling = True
+    assert cpu_execution_plan(args)[1] == identity
+    args.b2ppo_stage = 2
+    with pytest.raises(ValueError, match='frozen passive'):
+        cpu_execution_plan(args)
+    args.passive_corner_reference = 'teacher'
+    run, identity = cpu_execution_plan(args)
+    assert run['b2ppo_stage'] == identity['b2ppo_stage'] == 2
+    assert len(identity['teacher_scheduler_sha256']) == 64
+    args.sampler_workers = 2
+    with pytest.raises(ValueError, match='one sampler per lane'):
+        cpu_execution_plan(args)
+
+
 def test_reader_cli_keeps_default_resume_keys_and_records_opt_in(monkeypatch):
     from train_target_card_bo3 import cpu_execution_plan
     monkeypatch.delenv("SOKURL_COMPACT_OBSERVATION", raising=False)
@@ -103,6 +124,7 @@ def _parallel():
     obj.gates = {s: SimpleNamespace() for s in obj.raw.slots}
     obj.passive = {}
     obj.pending = False
+    obj.profile = False
     obj.control = SimpleNamespace(admit=Mock(return_value=1))
     obj.workers = []
     for slots in ([0, 1], [3, 4]):

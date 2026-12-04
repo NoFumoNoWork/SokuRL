@@ -43,6 +43,10 @@ class RolloutReference(BaseCallback):
         self.routes[:, position] = routes
         self.sampled.update(self.decision_phases)
         observations = self.teacher_view(observations)
+        self._record_targets(observations, starts, position, slots, routes)
+
+    @torch.no_grad()
+    def _record_targets(self, observations, starts, position, slots, routes):
         for phase, teacher in self.teachers.items():
             states = self.history[phase]
             initials = []

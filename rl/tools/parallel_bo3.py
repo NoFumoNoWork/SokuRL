@@ -1,4 +1,4 @@
-"""Synchronous BO3 samplers. One learner owns all policy and optimizer state."""
+"""BO3 samplers. One learner owns all policy and optimizer state."""
 import multiprocessing as mp
 import os
 import sys
@@ -85,13 +85,18 @@ def learner_info(info):
                                      for f in info["decision_frame_infos"]]}
 
 
-def serve(pipe, view, gates, launch_lock):
+def serve(pipe, view, gates, launch_lock, profile=False):
     from soku_rl.rl.bo3_training_env import retire_view
     raw = view.venv.venv
     world = raw.world
 
     def coordinate(ended, candidates):
-        pipe.send(("decision", (ended, candidates)))
+        if op == "advance" and not ended:
+            return 0
+        reply = (ended, candidates)
+        if profile and op == "step":
+            reply += (started, time.perf_counter())
+        pipe.send(("decision", reply))
         return _receive(pipe, "continue")
 
     raw.coordinate_decision = coordinate
@@ -115,7 +120,8 @@ def serve(pipe, view, gates, launch_lock):
         before = len(world.games)
         if op == "reset":
             result = (view.reset(), None, None, None)
-        elif op == "step":
+        elif op in ("step", "advance"):
+            started = time.perf_counter()
             try:
                 obs, rewards, dones, infos = view.step(data)
             except _Shutdown:
@@ -147,6 +153,8 @@ class ParallelBO3(VecEnvWrapper):
         self.control = control
         self.workers = []
         self.pending = False
+        self.profile = getattr(args, 'profile_sampling', False)
+        self.samples = []
         ctx = mp.get_context("spawn")
         self.launch_lock = ctx.Lock()
         groups = np.array_split(self.raw.slots, min(args.sampler_workers, self.num_envs))
@@ -184,6 +192,9 @@ class ParallelBO3(VecEnvWrapper):
         if not self.pending:
             raise RuntimeError("step_async required")
         replies = [_receive(w.pipe, "decision") for w in self.workers]
+        if self.profile:
+            self.samples.append([r[2:] for r in replies])
+            replies = [r[:2] for r in replies]
         ended, allowed = decision_plan(self.workers, len(self.raw.world.games),
                                        replies, self.control.admit)
         for w, (_, candidates) in zip(self.workers, replies, strict=True):
@@ -192,12 +203,14 @@ class ParallelBO3(VecEnvWrapper):
         return self._results(settlement=(ended, allowed))
 
     def _results(self, *, settlement=None):
+        return self.merge([_receive(w.pipe, "result", 360) for w in self.workers], settlement)
+
+    def merge(self, packets, settlement):
         world = self.raw.world
         reset = settlement is None
         if not reset:
             ended, allowed = settlement
             frames = self.venv.venv.frames
-        packets = [_receive(w.pipe, "result", 360) for w in self.workers]
         if [s for w in self.workers for s in w.slots] != self.raw.slots:
             raise RuntimeError("Sampler lane order diverged")
         for w, (result, sites, games, resets, retire) in zip(self.workers, packets, strict=True):
