@@ -216,10 +216,13 @@ class PrivilegedReader:
                  "weather_time": self.value(0x8971CC, "h"), "stage_number": self.value(0x8971CE, "b"),
                  "bgm_number": self.value(0x899D0D, "b")}
         battle = self.value(0x8985E4, "I")
-        players = tuple(self.fighter(self.value(battle + 0xC + seat * 4, "I"), seat, world["weather"])
-                        for seat in (0, 1))
+        players = self._players(battle, world)
         self.previous = players
         return (self.observation_type(world, players), self.observation_type(world, players[::-1]))
+
+    def _players(self, battle, world):
+        return tuple(self.fighter(self.value(battle + 0xC + seat * 4, "I"), seat, world["weather"])
+                     for seat in (0, 1))
 
     def close(self):
         self.memory.close()

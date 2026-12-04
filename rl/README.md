@@ -119,6 +119,15 @@ The sampler count can be 0 (the default in-process path), 2, 3, 4 or 6,
 up to the number of lanes.
 Each worker adds startup time and consumes memory.
 
+For four `MarisaGodToPassive` training lanes with `--sampler-workers 4`,
+add `--split-seat-readers` to have each sampler read one seat and start
+one extra process for the other seat. This plans eight readers across
+four matches. The learner still coordinates four samplers. The option
+defaults to off. When enabled, `report.json` records `split_seat_readers`,
+`seat_reader_processes` and `extra_reader_processes` in both `execution`
+and `inputs.cpu_execution`. These counts describe the planned configuration
+before any lanes retire. Use the same option when resuming.
+
 `--learner-threads` controls PyTorch intra-op parallelism during optimization
 and recurrent history refresh. Sampling uses one thread per process.
 Changing this value can change floating-point results. For a bounded trial,

@@ -48,6 +48,7 @@ def _receive(pipe, expected, timeout=180):
 
 def _worker(pipe, slots, args, report, phase, game, launch_lock):
     try:
+        os.environ["SOKURL_SPLIT_SEAT_READERS"] = "1" if getattr(args, "split_seat_readers", False) else "0"
         import train_target_card_bo3 as trainer
         from dataclasses import replace
         os.environ["SOKURL_GAME_DIR"] = str(game)

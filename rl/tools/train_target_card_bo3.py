@@ -911,7 +911,41 @@ def run(args):
         return run_owned(args, cohort)
 
 
+def cpu_execution_plan(args):
+    """Keep operational limits out of the checkpoint identity."""
+    lanes = getattr(args, 'lane_count', 4)
+    workers = getattr(args, 'sampler_workers', 0)
+    threads = getattr(args, 'learner_threads', 1)
+    max_cycles = getattr(args, 'max_cycles', 0)
+    split = getattr(args, 'split_seat_readers', False)
+    if split and (lanes != 4 or workers != 4 or getattr(args, 'single_role', None) != 'MarisaGodToPassive'):
+        raise ValueError('--split-seat-readers requires four lanes and four sampler workers with MarisaGodToPassive')
+    if split and os.environ.get('SOKURL_COMPACT_OBSERVATION', '0') != '0':
+        raise ValueError('--split-seat-readers requires SOKURL_COMPACT_OBSERVATION=0')
+    if workers not in (0, 2, 3, 4, 6) or workers > lanes or not 1 <= threads <= (os.cpu_count() or 1) or max_cycles < 0:
+        raise ValueError('Invalid sampler, learner or cycle budget')
+    if not (workers or threads != 1 or max_cycles):
+        return None, None
+    if (getattr(args, 'single_role', None) != 'MarisaGodToPassive' or lanes not in (4, 6)
+            or args.stop_at is not None or args.frozen or getattr(args, 'full_mix_arm', None) or args.fixed_weather
+            or mask_passive_corner_hp(args)):
+        raise ValueError('Parallel runs require four or six full-health God-to-passive training lanes with visible HP')
+    extra = workers if split else 0
+    readers = dict(split_seat_readers=split, seat_reader_processes=(workers or 1) + extra,
+                   extra_reader_processes=extra)
+    execution = dict(sampler_workers=workers, learner_threads=threads, max_cycles=max_cycles, **readers)
+    identity = None
+    if workers or threads != 1:
+        identity = dict(sampler_workers=workers, learner_threads=threads,
+                        sampler_sha256=sha256(ROOT / 'rl/tools/parallel_bo3.py') if workers else None,
+                        learner_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/learner_threads.py'))
+        if split:
+            identity.update(readers)
+    return execution, identity
+
+
 def run_owned(args, cohort):
+    execution, cpu_identity = cpu_execution_plan(args)
     out = args.output = args.output.resolve()
     corner_task = getattr(args, 'corner_break_task', False)
     from runtime_storage import STORAGE_ROOT
@@ -963,15 +997,6 @@ def run_owned(args, cohort):
     lane_count = getattr(args, "lane_count", 4)
     full_mix_arm = getattr(args, 'full_mix_arm', None)
     workers = getattr(args, 'sampler_workers', 0)
-    threads = getattr(args, 'learner_threads', 1)
-    max_cycles = getattr(args, 'max_cycles', 0)
-    if workers not in (0, 2, 3, 4, 6) or workers > lane_count or not 1 <= threads <= (os.cpu_count() or 1) or max_cycles < 0:
-        raise ValueError('Invalid sampler, learner or cycle budget')
-    if (workers or threads != 1 or max_cycles) and (
-            getattr(args, 'single_role', None) != 'MarisaGodToPassive' or lane_count not in (4, 6)
-            or args.stop_at is not None or args.frozen or full_mix_arm or args.fixed_weather
-            or mask_passive_corner_hp(args)):
-        raise ValueError('Parallel runs require four or six full-health God-to-passive training lanes with visible HP')
     passive_match_goal = getattr(args, 'passive_match_goal', None)
     if passive_match_goal is not None and (
             full_mix_arm != 'passive4' or args.matches is not None
@@ -1225,12 +1250,10 @@ def run_owned(args, cohort):
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
                   quota=total_matches, oge=artifact is not None,
                   card_credit_audit=getattr(args, 'card_credit_audit', False))
-    if workers or threads != 1 or max_cycles:
-        report['execution'] = dict(sampler_workers=workers, learner_threads=threads, max_cycles=max_cycles)
-    if workers or threads != 1:
-        hashes['cpu_execution'] = dict(sampler_workers=workers, learner_threads=threads,
-            sampler_sha256=sha256(ROOT / 'rl/tools/parallel_bo3.py') if workers else None,
-            learner_sha256=sha256(ROOT / 'rl/src/soku_rl/rl/learner_threads.py'))
+    if execution is not None:
+        report['execution'] = execution
+    if cpu_identity is not None:
+        hashes['cpu_execution'] = cpu_identity
     if cohort is not None:
         report['frozen_cohort'] = cohort.metadata()
     prefix_path = getattr(args, 'fixture_prefix_report', None)
@@ -1328,6 +1351,7 @@ def run_owned(args, cohort):
     atomic_json(out / "report.json", report)
     game = out / "game"
     os.environ.update(SOKURL_GAME_DIR=str(game), SOKURL_TRAINING_BO3="1", SOKURL_FRESH_RESET="1",
+                      SOKURL_SPLIT_SEAT_READERS="0",
                       SOKURL_HUMAN_MATCH="0", SOKURL_IDLE_WAIT="1", SOKURL_MUTE_AUDIO="1",
                       SOKURL_NATIVE_INPUT_COUNTERS="1", SOKURL_ANIMATION_PLAYERS_ONLY="1",
                       SOKURL_COMBAT_EVENTS="1", SOKURL_COMBAT_PROVENANCE_V10="1", SOKURL_WEATHER_HP_AUDIT="1")
@@ -1378,6 +1402,8 @@ def build_parser():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--sampler-workers", type=int, choices=(0, 2, 3, 4, 6), default=0,
                         help="Split God-to-passive lanes across synchronous sampler processes")
+    parser.add_argument("--split-seat-readers", action="store_true",
+                        help="Use one extra seat reader per sampler for four MarisaGodToPassive lanes with four workers")
     parser.add_argument("--learner-threads", type=int, default=1,
                         help="CPU threads during PPO updates and recurrent history refresh")
     parser.add_argument("--max-cycles", type=int, default=0,

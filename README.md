@@ -189,6 +189,16 @@ When reporting results, record the Platform commit, dirty state, Bridge ABI,
 game/resources and input/configuration. Do not equate a successful build or short
 PPO smoke test with gameplay coverage or policy improvement.
 
+### Parallel seat reads for paused games
+
+The four-lane mixed BO3 trainer can opt into `--split-seat-readers`.
+The existing sampler reads P1 and a dedicated process reads P2. Each seat
+includes its own objects and previous-frame state. The sampler checks the
+response sequence, segment and frame before merging the shared buffer.
+It owns game stepping and drains combat events once. The default reader
+remains single-process. This mode requires full shared observations and
+does not support branch restoration or compact transport.
+
 ### Opt-In Compact Observation
 
 The x86 Bridge can expose a separate Compact Observation ABI 2 mapping through

@@ -89,7 +89,20 @@ class ObservationReader:
             from game_runtime.privileged import SharedCurrentReader, ProcessMemory
             try:
                 self.compact = os.environ.get('SOKURL_COMPACT_OBSERVATION', '0') != '0'
-                if self.compact:
+                self.split_seats = os.environ.get('SOKURL_SPLIT_SEAT_READERS') == '1'
+                if self.split_seats:
+                    if self.compact:
+                        raise ValueError('Split seat readers require the full shared reader')
+                    from sokurl_platform.split_seat_reader import SplitSeatReader
+                    from soku_rl.env.observation.privileged import PrivilegedObservation
+                    self.shared_reader = SplitSeatReader(pid, PrivilegedObservation)
+                    self.resources.append(self.shared_reader)
+                    print(f"Split reader game={pid} P1={os.getpid()} P2={self.shared_reader.process.pid}", flush=True)
+                    if os.environ.get('SOKURL_VERIFY_SEAT_READERS'):
+                        self.reference_reader = SharedCurrentReader(ProcessMemory(pid))
+                        self.resources.append(self.reference_reader)
+                        self.verified_frames = 0
+                elif self.compact:
                     from sokurl_platform.compact_observation import CompactClient
                     from soku_rl.env.observation.privileged import PrivilegedObservation
                     self.shared_reader = CompactClient(pid, PrivilegedObservation)
@@ -98,7 +111,8 @@ class ObservationReader:
                         self.resources.append(self.reference_reader)
                 else:
                     self.shared_reader = SharedCurrentReader(ProcessMemory(pid))
-                self.resources.append(self.shared_reader)
+                if not self.split_seats:
+                    self.resources.append(self.shared_reader)
             except BaseException:
                 self.close()
                 raise
@@ -130,7 +144,9 @@ class ObservationReader:
             if hasattr(self, 'reference_reader'):
                 reference = self.reference_reader.observe(raw, bridge)
                 if any(a.world != b.world or a.players != b.players for a,b in zip(native,reference)):
-                    raise RuntimeError('compact/reference native observation mismatch')
+                    raise RuntimeError(f'Native observation differs from reference at {raw.segmentId}/{raw.frameId}')
+                if self.split_seats:
+                    self.verified_frames += 1
             if self.compact_transport_only:
                 native = tuple(replace(row, coverage=None) for row in native)
             after = bridge.snapshot()
@@ -171,7 +187,7 @@ class ObservationReader:
 
     def save_branch_state(self):
         if (self.mode!='animation' or not self.shared_teacher_context or
-                getattr(self,'compact',False) or self.native_combat is None):
+                getattr(self,'compact',False) or getattr(self,'split_seats',False) or self.native_combat is None):
             raise RuntimeError('branch continuation requires full shared animation and combat events')
         if not hasattr(self,'last_time_step') or self.last_time_step.frame<1:
             raise RuntimeError('branch requires an observed native frame >=1')
@@ -201,6 +217,8 @@ class ObservationReader:
 
     def close(self):
         errors = []
+        if self.resources and hasattr(self, 'verified_frames'):
+            print(f"Verified split reader game={self.pid} frames={self.verified_frames}", flush=True)
         while self.resources:
             try:
                 self.resources.pop().close()

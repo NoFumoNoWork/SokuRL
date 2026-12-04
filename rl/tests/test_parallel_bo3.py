@@ -8,6 +8,65 @@ import pytest
 from parallel_bo3 import ParallelBO3, Shard, decision_plan, learner_info, serve
 
 
+def _training_args(*options):
+    from train_target_card_bo3 import build_parser
+    return build_parser().parse_args([
+        "model", "bridge", "out", "--bridge-sha", "test", "--single-role", "MarisaGodToPassive",
+        "--round-limit", "7200", "--passive-profile", "responsive_keepaway", *options])
+
+
+def test_reader_cli_keeps_default_resume_keys_and_records_opt_in(monkeypatch):
+    from train_target_card_bo3 import cpu_execution_plan
+    monkeypatch.delenv("SOKURL_COMPACT_OBSERVATION", raising=False)
+    assert cpu_execution_plan(_training_args()) == (None, None)
+    options = ("--lane-count", "4", "--sampler-workers", "4")
+    normal, identity = cpu_execution_plan(_training_args(*options))
+    assert set(identity) == {"sampler_workers", "learner_threads", "sampler_sha256", "learner_sha256"}
+    assert not normal["split_seat_readers"] and normal["seat_reader_processes"] == 4
+    assert normal["extra_reader_processes"] == 0
+    run, inputs = cpu_execution_plan(_training_args(*options, "--split-seat-readers", "--max-cycles", "3"))
+    for plan in (run, inputs):
+        assert plan["sampler_workers"] == 4 and plan["split_seat_readers"] is True
+        assert plan["seat_reader_processes"] == 8 and plan["extra_reader_processes"] == 4
+    assert run["max_cycles"] == 3 and "max_cycles" not in inputs
+
+
+def test_split_reader_rejects_compact_observations_before_launch(monkeypatch):
+    from train_target_card_bo3 import run_owned
+    monkeypatch.setenv("SOKURL_COMPACT_OBSERVATION", "64")
+    with pytest.raises(ValueError, match="SOKURL_COMPACT_OBSERVATION=0"):
+        run_owned(_training_args("--sampler-workers", "4", "--split-seat-readers"), None)
+
+
+@pytest.mark.parametrize("options", [
+    (), ("--sampler-workers", "2"), ("--lane-count", "6", "--sampler-workers", "4"),
+    ("--sampler-workers", "4", "--single-role", "MarisaPassive"),
+    ("--sampler-workers", "4", "--frozen"), ("--sampler-workers", "4", "--mask-passive-corner-hp"),
+])
+def test_split_reader_cli_rejects_unsupported_training_before_launch(options):
+    from train_target_card_bo3 import run_owned
+    with pytest.raises(ValueError, match="split-seat-readers|Parallel runs require"):
+        run_owned(_training_args("--split-seat-readers", *options), None)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_worker_overrides_inherited_reader_switch_before_game_setup(monkeypatch, tmp_path, enabled):
+    import os
+    import train_target_card_bo3 as trainer
+    from parallel_bo3 import _worker
+    monkeypatch.setenv("SOKURL_SPLIT_SEAT_READERS", "0" if enabled else "1")
+    monkeypatch.setenv("SOKURL_GAME_DIR", str(tmp_path))
+
+    def stop_at_setup(game):
+        assert os.environ["SOKURL_SPLIT_SEAT_READERS"] == ("1" if enabled else "0")
+        raise RuntimeError("stopped before game setup")
+
+    monkeypatch.setattr(trainer, "configure_game", stop_at_setup)
+    args = _training_args("--sampler-workers", "4", *(["--split-seat-readers"] if enabled else []))
+    with pytest.raises(RuntimeError, match="stopped before game setup"):
+        _worker(Mock(), [0], args, {}, 0, tmp_path, None)
+
+
 def test_restart_budget_is_global_and_preserves_slot_order():
     admit = Mock(return_value=1)
     workers = [Shard([0, 2], None, None), Shard([3, 5], None, None)]
