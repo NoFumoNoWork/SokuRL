@@ -15,9 +15,10 @@ def _training_args(*options):
         "--round-limit", "7200", "--passive-profile", "responsive_keepaway", *options])
 
 
-def test_b2ppo_stage_is_part_of_resume_identity_and_profile_is_operational():
+@pytest.mark.parametrize("lanes", ["4", "6"])
+def test_b2ppo_stage_is_part_of_resume_identity_and_profile_is_operational(lanes):
     from train_target_card_bo3 import cpu_execution_plan
-    args = _training_args('--lane-count', '4', '--sampler-workers', '4', '--b2ppo-stage', '1')
+    args = _training_args('--lane-count', lanes, '--sampler-workers', lanes, '--b2ppo-stage', '1')
     run, identity = cpu_execution_plan(args)
     assert run['algorithm'] == identity['algorithm'] == 'b2PPO'
     assert run['b2ppo_stage'] == identity['b2ppo_stage'] == 1
@@ -31,7 +32,7 @@ def test_b2ppo_stage_is_part_of_resume_identity_and_profile_is_operational():
     run, identity = cpu_execution_plan(args)
     assert run['b2ppo_stage'] == identity['b2ppo_stage'] == 2
     assert len(identity['teacher_scheduler_sha256']) == 64
-    args.sampler_workers = 2
+    args.sampler_workers = int(lanes) - 2
     with pytest.raises(ValueError, match='one sampler per lane'):
         cpu_execution_plan(args)
 

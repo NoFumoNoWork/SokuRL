@@ -144,7 +144,8 @@ from bBC. b2PPO keeps the bPPO policy and loss and changes scheduling.
 
 For four full-health `MarisaGodToPassive` lanes with visible opponent HP, use
 `--lane-count 4 --sampler-workers 4 --b2ppo-stage 1` to batch whichever lanes
-are ready. Each lane runs its own four-frame decisions. The learner commits
+are ready. For six lanes, use `--lane-count 6 --sampler-workers 6` with
+the same stage options. Each lane runs its own four-frame decisions. The learner commits
 results in logical step and slot order. A fast lane can have up to eight
 uncommitted decisions. Restarts share the existing match budget. After a
 retirement, surviving lanes keep any ahead-of-row decisions for the next

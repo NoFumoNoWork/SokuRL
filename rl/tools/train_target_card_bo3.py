@@ -970,8 +970,8 @@ def cpu_execution_plan(args):
     max_cycles = getattr(args, 'max_cycles', 0)
     split = getattr(args, 'split_seat_readers', False)
     b2ppo = getattr(args, 'b2ppo_stage', 0)
-    if b2ppo and (lanes != 4 or workers != 4 or b2ppo not in (1, 2)):
-        raise ValueError('b2PPO requires four lanes with one sampler per lane')
+    if b2ppo and (lanes not in (4, 6) or workers != lanes or b2ppo not in (1, 2)):
+        raise ValueError('b2PPO requires four or six lanes with one sampler per lane')
     if b2ppo == 2 and not getattr(args, 'passive_corner_reference', None):
         raise ValueError('b2PPO stage 2 requires a frozen passive corner reference')
     if getattr(args, 'profile_sampling', False) and not workers:
