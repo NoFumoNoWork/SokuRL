@@ -15,6 +15,9 @@ def test_parallel_terminals_reserve_active_bo3s_before_reset(tmp_path, target, r
     control = StopControl(tmp_path, report)
     control.path.write_text(f'{{"stop_at": {target}}}', encoding="utf-8")
     vec = BO3Vec.__new__(BO3Vec)
+    vec.num_envs = 4
+    vec._finished = set()
+    vec.coordinate_decision = None
     vec.restart_budget = control.admit
     vec.role_goal = None
     vec.retire, vec.slots, vec.pending = set(), list(range(4)), np.zeros(4)
@@ -55,6 +58,9 @@ def test_passive_match_goal_preserves_both_god_lanes_and_caps_only_passive():
 @pytest.mark.parametrize("final", (False, True))
 def test_passive_stop_reserves_inflight_without_capping_god_restarts(final):
     vec = BO3Vec.__new__(BO3Vec)
+    vec.num_envs = 4
+    vec._finished = set()
+    vec.coordinate_decision = None
     vec.restart_budget = None
     lanes = [("MarisaPassive", 0)] * 4 + [("MarisaGod", 0)] * 2
     vec.role_goal = RoleMatchGoal(lanes, "MarisaPassive", 120)

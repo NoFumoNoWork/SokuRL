@@ -278,7 +278,3 @@ class ShadowDangerView(DelayedDangerView):
     def _native_actions(self,actions):
         self.subframe+=1
         return super()._native_actions(actions)
-
-    def _observe_native(self,observations,rewards,dones,infos):
-        self.supervision_boundary=self.subframe>=self.frames or bool(np.any(dones))
-        super()._observe_native(observations,rewards,dones,infos)

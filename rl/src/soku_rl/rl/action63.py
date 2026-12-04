@@ -158,12 +158,12 @@ class Action63View(DangerCommandView):
         self.subframe+=1;return super()._native_actions(actions)
 
     def _observe_native(self,observations,rewards,dones,infos):
-        self.supervision_boundary=self.subframe>=self.frames or bool(np.any(dones))
-        for lane,info in enumerate(infos):info['forced_input_continuation']=self.forced[lane]
+        for lane in self.active_lanes:infos[lane]['forced_input_continuation']=self.forced[lane]
         # Keep references across the base class's automatic episode reset.
         attempts=[controller.attempts for controller in self.controllers] if self.audit_feedback else []
         result=super()._observe_native(observations,rewards,dones,infos)
-        for lane,ledger in enumerate(self.attack_entry_ledgers):
+        for lane in self.active_lanes if self.attack_entry_ledgers else ():
+            ledger=self.attack_entry_ledgers[lane]
             info=infos[lane]
             part=ledger.step(info['native_combat_events'],info['learner_seat'],
                 info['frame'],info['segment'])
@@ -178,7 +178,8 @@ class Action63View(DangerCommandView):
                     attack_entry_bonus=summary['entry_reward_hp'],
                     attack_attempts=summary['attempts'],attack_animation_entries=summary['entries'])
                 ledger.reset()
-        for lane,rows in enumerate(attempts):
+        for lane in self.active_lanes if attempts else ():
+            rows=attempts[lane]
             updates=[]
             if self.subframe==1 and self.previous_feedback[lane] is not None:
                 updates.append(self.previous_feedback[lane])

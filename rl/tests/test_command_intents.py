@@ -125,6 +125,49 @@ def test_unadopted_helper_replans_at_current_command_boundary():
     assert actor.memory[b'old_bt']==4
 
 
+def test_other_lane_terminal_does_not_move_command_or_observer_ticks():
+    import gymnasium as gym
+    from soku_rl.env.observation.shared_native import SHARED_FEATURES, SCHEMA, decode_shared
+
+    class Toy(gym.Env):
+        observation_space = gym.spaces.Box(-np.inf, np.inf, (SHARED_FEATURES,), np.float32)
+        action_space = gym.spaces.Discrete(90)
+
+        def __init__(self, limit):
+            self.limit = limit
+            self.inputs = []
+
+        def reset(self, seed=None, options=None):
+            self.frame = 0
+            return packet(0), {}
+
+        def step(self, action):
+            self.inputs.append(int(action))
+            self.frame += 1
+            return packet(self.frame), 1., self.frame == self.limit, False, {}
+
+    actor = adapted()
+    def run(limit):
+        env = DummyVecEnv([lambda: Toy(limit), lambda: Toy(100)])
+        view = CommandDecisionView(env, actor.interface, actor.package)
+        ticks = [[], []]
+        def observe(lane, previous, following, done, info):
+            ticks[lane].append(int(decode_shared(following, schema=SCHEMA).world['frame']))
+        view.frame_observer = observe
+        try:
+            view.reset()
+            for action in ('236B', 'RELEASE'):
+                view.step([actor.by_name[action]] * 2)
+            return ticks, [e.inputs for e in env.envs]
+        finally:
+            view.close()
+
+    ticks, inputs = run(3)
+    assert ticks == [[1, 2, 3, 1, 2, 3], list(range(1, 9))]
+    assert len(inputs[0]) == 6
+    assert inputs[1] == run(100)[1][1]
+
+
 @pytest.mark.parametrize('lanes',[1,2])
 def test_explicit_new_head_ppo_bc_save_restore(tmp_path,lanes):
     import gymnasium as gym

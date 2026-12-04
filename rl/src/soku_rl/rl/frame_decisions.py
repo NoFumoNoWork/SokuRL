@@ -1,4 +1,4 @@
-"""Student-only decision repeat over an unchanged one-frame VecEnv.
+"""Student-only decision repeat with independent native frame counts per lane.
 
 Teachers must stay below/outside this wrapper and reconcile EVERY native frame.
 Do not attach a teacher querying once per repeat interval to this view.
@@ -57,31 +57,62 @@ class FrameDecisionView(VecEnvWrapper):
         self.pending_actions = None
         self._start_decision(actions)
         total = np.zeros(self.num_envs, np.float64)
-        per_frame = []
-        per_frame_rewards = []
-        for duration in range(1, self.frames+1):
-            obs, reward, done, infos = self.venv.step(self._native_actions(actions))
-            self._observe_native(obs, reward, done, infos)
-            total += reward
-            per_frame.append(infos)
-            per_frame_rewards.append(np.array(reward, copy=True))
-            # All lanes return early at the first terminal. Never repeat the
-            # previous episode's action into its auto-reset successor.
-            if np.any(done) or getattr(self.venv, 'global_done', False):
-                break
-        self.last_durations[:] = duration
-        self.native_frames += duration
+        per_frame = [[] for _ in range(self.num_envs)]
+        per_frame_rewards = [[] for _ in range(self.num_envs)]
+        done = np.zeros(self.num_envs, bool)
+        self.active_lanes = tuple(range(self.num_envs))
+        step_active = getattr(self.venv, 'step_active', None)
+        for duration in range(1, self.frames + 1):
+            primitive = self._native_actions(actions)
+            if step_active is not None:
+                obs, reward, ended, infos = step_active(
+                    primitive, self.active_lanes, last=duration == self.frames)
+            elif len(self.active_lanes) == self.num_envs:
+                obs, reward, ended, infos = self.venv.step(primitive)
+            else:
+                obs, reward, ended, infos = self._step_remaining(primitive, obs)
+            self._observe_native(obs, reward, ended, infos)
+            for lane in self.active_lanes:
+                total[lane] += reward[lane]
+                per_frame[lane].append(infos[lane])
+                per_frame_rewards[lane].append(float(reward[lane]))
+            if ended.any():
+                done |= ended
+                self.active_lanes = tuple(i for i in self.active_lanes if not done[i])
+                if not self.active_lanes:
+                    break
+        self.last_durations[:] = [len(rows) for rows in per_frame]
+        self.native_frames += self.last_durations
         output = []
-        for lane, info in enumerate(infos):
-            info = dict(info)
+        for lane, rows in enumerate(per_frame):
+            info = dict(rows[-1])
             if self.layout and 'terminal_observation' in info:
                 info['terminal_observation'] = self._terminal_observation(info['terminal_observation'], lane)
-            info.update(decision_native_frames=duration,
-                decision_frame_infos=[row[lane] for row in per_frame],
-                decision_frame_rewards=[float(row[lane]) for row in per_frame_rewards],
+            info.update(decision_native_frames=len(rows),
+                decision_frame_infos=rows, decision_frame_rewards=per_frame_rewards[lane],
                 actor_source='student', decision_action=int(actions[lane]))
             output.append(info)
         return self._encode(obs), total.astype(np.float32), done, output
+
+    def _step_remaining(self, actions, previous):
+        """Gym's in-process vector adapter exposes individual environments."""
+        from stable_baselines3.common.vec_env import DummyVecEnv
+        if not isinstance(self.venv, DummyVecEnv):
+            raise TypeError('Independent decision repeats require step_active for this vector environment')
+        obs = previous.copy()
+        rewards = np.zeros(self.num_envs, np.float32)
+        dones = np.zeros(self.num_envs, bool)
+        infos = [{} for _ in range(self.num_envs)]
+        for i in self.active_lanes:
+            env = self.venv.envs[i]
+            row, rewards[i], term, trunc, info = env.step(actions[i])
+            dones[i] = term or trunc
+            infos[i] = dict(info, **{'TimeLimit.truncated': trunc and not term})
+            if dones[i]:
+                infos[i]['terminal_observation'] = row.copy()
+                row, self.venv.reset_infos[i] = env.reset()
+            obs[i] = row
+        return obs, rewards, dones, infos
 
 
 def duration_advantages(rewards, values, episode_starts, durations, last_values,

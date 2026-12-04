@@ -1221,6 +1221,7 @@ def run_owned(args, cohort):
             'optimizer_hook': sha256(ROOT / 'rl/src/soku_rl/rl/response_window_ppo.py')}
     if getattr(args, 'fixed_weather', None) is not None:
         hashes['fixed_weather'] = args.fixed_weather
+    hashes['decision_timing'] = 'independent_4f_per_match_v1'
     report = dict(status="PREPARING", games=[], cycles=[], reset_receipts=[], inputs=hashes,
                   quota=total_matches, oge=artifact is not None,
                   card_credit_audit=getattr(args, 'card_credit_audit', False))

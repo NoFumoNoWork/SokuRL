@@ -772,12 +772,12 @@ class RoleMatchGoal:
 class BO3Vec(VecEnv):
     """Primitive1F learner view. Student macro decisions remain above this view."""
     def __init__(self, world, slots=(0, 1, 2, 3), *, restart_budget=None, role_goal=None,
-                 coordinate_frame=None):
+                 coordinate_decision=None):
         self.world, self.slots = world, list(slots)
         self.restart_budget = restart_budget
         self.role_goal = role_goal
-        self.coordinate_frame = coordinate_frame
-        self.global_done = False
+        self.coordinate_decision = coordinate_decision
+        self._finished = set()
         self.render_mode = None
         self.pending = None
         self.retire = set()
@@ -806,13 +806,23 @@ class BO3Vec(VecEnv):
     def step_wait(self):
         if self.pending is None:
             raise RuntimeError('step_async required')
-        coordinator = getattr(self, 'coordinate_frame', None)
-        if coordinator is not None and (self.role_goal is not None or self.restart_budget is not None):
-            raise ValueError('Frame coordinator owns restart decisions exclusively')
         actions, self.pending = self.pending, None
-        rows = self.world.step(self.slots, actions)
-        rewards, dones, infos, reset = [], [], [], []
-        for slot in self.slots:
+        return self.step_active(actions, tuple(range(self.num_envs)), last=True)
+
+    def step_active(self, actions, active, *, last):
+        """Advance only unfinished slots. Restart once the decision batch is ready."""
+        coordinator = self.coordinate_decision
+        if coordinator is not None and (self.role_goal is not None or self.restart_budget is not None):
+            raise ValueError('Decision coordinator owns restart decisions exclusively')
+        if self.pending is not None or self.retire or not active or active != tuple(
+                i for i, slot in enumerate(self.slots) if slot not in self._finished):
+            raise RuntimeError('Expected all unfinished lanes in slot order')
+        slots = [self.slots[i] for i in active]
+        rows = self.world.step(slots, [actions[i] for i in active])
+        rewards = np.zeros(self.num_envs, np.float32)
+        dones = np.zeros(self.num_envs, bool)
+        infos = [{} for _ in self.slots]
+        for lane, slot in zip(active, slots, strict=True):
             obs, reward, term, trunc, details = rows[slot]
             seat = self.world.lanes[slot][1]
             info = dict(details[AGENTS[seat]], learner_seat=seat,
@@ -853,18 +863,22 @@ class BO3Vec(VecEnv):
                     record['card_use_status'] = 'confirmed_lower_bound'
                 self.world.games.append(record)
                 self.world.counts[slot] += 1
-                if self.world.counts[slot] == self.world.quotas[slot]:
-                    self.retire.add(slot)
-                else:
-                    reset.append(slot)
-            rewards.append(reward[AGENTS[seat]])
-            dones.append(done)
-            infos.append(info)
-        self.global_done = False
+                self._finished.add(slot)
+            rewards[lane] = reward[AGENTS[seat]]
+            dones[lane] = done
+            infos[lane] = info
+        if last or len(self._finished) == self.num_envs:
+            self._finish_decision(coordinator)
+        self.update_reset_infos()
+        return self.stack(), rewards, dones, infos
+
+    def _finish_decision(self, coordinator):
+        finished = tuple(slot for slot in self.slots if slot in self._finished)
+        self._finished.clear()
+        reset = [s for s in finished if self.world.counts[s] != self.world.quotas[s]]
+        self.retire.update(set(finished) - set(reset))
         if coordinator is not None:
-            # All groups rendezvous even when only a remote slot has finished.
-            finished = tuple(slot for slot, done in zip(self.slots, dones, strict=True) if done)
-            self.global_done, allowed = coordinator(finished, tuple(reset))
+            allowed = coordinator(finished, tuple(reset))
             if type(allowed) is not int or not 0 <= allowed <= len(reset):
                 raise ValueError('Invalid coordinated restart count')
             self.retire.update(reset[allowed:])
@@ -875,20 +889,18 @@ class BO3Vec(VecEnv):
                 self.retire.update(self.slots)
                 reset = []
             else:
-                in_flight = [slot for slot, done in zip(self.slots, dones, strict=True) if not done]
+                in_flight = [slot for slot in self.slots if slot not in finished]
                 allowed = self.role_goal.admit(self.world.counts, in_flight, reset)
                 self.retire.update(set(reset) - set(allowed))
                 reset = allowed
         if reset and self.restart_budget is not None:
             completed = self.world.game_offset + len(self.world.games)
-            in_flight = len(self.slots) - sum(dones)
+            in_flight = len(self.slots) - len(finished)
             allowed = self.restart_budget(completed, in_flight, len(reset))
             self.retire.update(reset[allowed:])
             reset = reset[:allowed]
         if reset:
             self.world.reset_slots(reset)
-        self.update_reset_infos()
-        return self.stack(), np.asarray(rewards, np.float32), np.asarray(dones, bool), infos
 
     def close(self):
         pass  # Runner owns batch lifetime, including retirement/failure cleanup.

@@ -1,60 +1,149 @@
 """Contract of the centralized BO3 restart and decision coordinator."""
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
 
-from parallel_bo3 import ParallelBO3, Shard, frame_plan, learner_info
+from parallel_bo3 import ParallelBO3, Shard, decision_plan, learner_info, serve
 
 
 def test_restart_budget_is_global_and_preserves_slot_order():
     admit = Mock(return_value=1)
-    assert frame_plan([0, 2, 3, 5], 25, [((0, 2), (2,)), ((5,), (5,))], admit) == (True, {2})
+    workers = [Shard([0, 2], None, None), Shard([3, 5], None, None)]
+    assert decision_plan(workers, 25, [((0, 2), (2,)), ((5,), (5,))], admit) == ({0, 2, 5}, {2})
     admit.assert_called_once_with(28, 1, 2)
 
 
-def test_quota_terminal_still_interrupts_remote_actions():
+def test_quota_terminal_needs_no_restart_budget():
     admit = Mock()
-    assert frame_plan([2, 5], 0, [((), ()), ((5,), ())], admit) == (True, set())
-    assert frame_plan([2, 5], 0, [((), ()), ((), ())], admit) == (False, set())
+    workers = [Shard([2], None, None), Shard([5], None, None)]
+    assert decision_plan(workers, 0, [((), ()), ((5,), ())], admit) == ({5}, set())
+    assert decision_plan(workers, 0, [((), ()), ((), ())], admit) == (set(), set())
     admit.assert_not_called()
 
 
-@pytest.mark.parametrize('replies', [[((0,), ()), ((0,), ())], [((1,), ())], [((), (0,))]])
+@pytest.mark.parametrize('replies', [[((0, 0), ())], [((1,), ())], [((), (0,))],
+                                     [((0, 2), (2, 0))], [((0,), (0, 0))]])
 def test_restart_rejects_unknown_duplicate_or_unfinished_slots(replies):
     with pytest.raises(ValueError):
-        frame_plan([0], 0, replies, Mock())
+        decision_plan([Shard([0, 2], None, None)], 0, replies, Mock())
 
 
-def test_decisions_preserve_order_gates_and_terminal_records():
+def _info(duration):
+    return dict(decision_native_frames=duration, decision_frame_infos=[{} for _ in range(duration)],
+                decision_frame_rewards=[1.] * duration)
+
+
+def _parallel():
     world = SimpleNamespace(games=[{}], counts=[0] * 6, resets=[])
     obj = object.__new__(ParallelBO3)
-    obj.num_envs = 2
-    obj.raw = SimpleNamespace(world=world, retire=set())
-    obj.gates = {s: SimpleNamespace() for s in (1, 4)}
+    obj.num_envs = 4
+    obj.venv = SimpleNamespace(venv=SimpleNamespace(frames=4))
+    obj.raw = SimpleNamespace(world=world, retire=set(), slots=[0, 1, 3, 4])
+    obj.gates = {s: SimpleNamespace() for s in obj.raw.slots}
     obj.passive = {}
+    obj.pending = False
+    obj.control = SimpleNamespace(admit=Mock(return_value=1))
     obj.workers = []
-    for slot in (1, 4):
+    for slots in ([0, 1], [3, 4]):
         pipe = Mock()
-        result = (np.array([[slot]]), np.array([1.]), np.array([True]), [dict(decision_native_frames=3)])
-        pipe.recv.return_value = ("result", (result, {slot: (55, "left", slot == 1)},
-                                              [dict(index=1, lane_id=slot)], [], {slot}))
-        obj.workers.append(Shard([slot], None, pipe))
-    with pytest.raises(RuntimeError, match="durations diverged"):
-        obj._results(duration=4)
-    assert world.games == [{}] and not obj.raw.retire and not obj.passive
-    obs, rewards, dones, infos = obj._results(duration=3)
-    assert obs[:, 0].tolist() == [1, 4]
-    assert [r["index"] for r in world.games[1:]] == [2, 3]
-    assert obj.passive == {1: True, 4: False}
+        obj.workers.append(Shard(slots, None, pipe))
+    return obj
+
+
+def _packet(slots, durations, games, resets, retired):
+    result = (np.array(slots)[:, None], np.array(durations, float),
+              np.array([s in games for s in slots]), [_info(n) for n in durations])
+    return (result, {s: (55, "left", s == 1) for s in slots}, [dict(index=1, lane_id=s) for s in games],
+            [dict(slot=s) for s in resets], set(retired))
+
+
+def test_one_barrier_preserves_independent_durations_order_gates_and_terminal_records():
+    obj = _parallel()
+    a, b = obj.workers
+    a.pipe.recv.side_effect = [("decision", ((0, 1), (0, 1))),
+                               ("result", _packet(a.slots, [3, 1], [1, 0], [0], [1]))]
+    b.pipe.recv.side_effect = [("decision", ((4,), (4,))),
+                               ("result", _packet(b.slots, [4, 2], [4], [], [4]))]
+    obs, rewards, dones, infos = obj.step(np.arange(4))
+    obj.control.admit.assert_called_once_with(4, 1, 3)
+    for w, count in [(a, 1), (b, 0)]:
+        assert w.pipe.recv.call_count == w.pipe.send.call_count == 2
+        assert w.pipe.send.call_args == call(("continue", count))
+    assert obs[:, 0].tolist() == [0, 1, 3, 4]
+    assert rewards.tolist() == [3, 1, 4, 2]
+    assert dones.tolist() == [True, True, False, True]
+    assert [i["decision_native_frames"] for i in infos] == [3, 1, 4, 2]
+    world = obj.raw.world
+    assert [r["index"] for r in world.games[1:]] == [2, 3, 4]
+    assert obj.passive == {0: False, 1: True, 3: False, 4: False}
     assert obj.gates[1].frame == 55 and obj.raw.retire == {1, 4}
-    assert world.counts == [0, 1, 0, 0, 1, 0]
+    assert world.counts == [1, 1, 0, 0, 1, 0]
+    assert world.resets == [dict(slot=0)]
+
+
+def test_reset_then_uninterrupted_decision_preserves_all_lanes():
+    obj = _parallel()
+    for w in obj.workers:
+        packet = _packet(w.slots, [4, 4], [], [], [])
+        initial = ((packet[0][0], None, None, None), packet[1], [], [dict(slot=s) for s in w.slots], set())
+        w.pipe.recv.side_effect = [("result", initial), ("decision", ((), ())), ("result", packet)]
+    assert obj.reset()[:, 0].tolist() == obj.raw.slots
+    _, rewards, dones, _ = obj.step(np.arange(4))
+    assert not dones.any() and rewards.tolist() == [4.] * 4
+    assert [row["slot"] for row in obj.raw.world.resets] == obj.raw.slots
+    obj.control.admit.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", ["zero", "overrun", "short_live", "infos", "rewards", "games",
+                                 "retire", "reset", "done"])
+def test_bad_second_packet_does_not_apply_first_packet(bad):
+    obj = _parallel()
+    a, b = obj.workers
+    a.pipe.recv.return_value = ("result", _packet(a.slots, [3, 1], [1, 0], [0], [1]))
+    packet = _packet(b.slots, [4, 2], [4], [], [4])
+    info = packet[0][3][1]
+    if bad == "zero":
+        info.update(_info(0))
+    elif bad == "overrun":
+        info.update(_info(5))
+    elif bad == "short_live":
+        packet[0][3][0].update(_info(2))
+    elif bad in ("infos", "rewards"):
+        info["decision_frame_" + bad].pop()
+    elif bad == "games":
+        packet[2].append(dict(lane_id=4))
+    elif bad == "retire":
+        packet[4].clear()
+    elif bad == "reset":
+        packet[3].append(dict(slot=4))
+    elif bad == "done":
+        packet[0][2][1] = False
+    b.pipe.recv.return_value = ("result", packet)
+    with pytest.raises(RuntimeError, match="[Ss]ampler"):
+        obj._results(settlement=({0, 1, 4}, {0}))
+    assert obj.raw.world.games == [{}] and not obj.raw.retire and not obj.passive
+
+
+def test_worker_coordinates_only_at_decision_end():
+    pipe = Mock()
+    pipe.recv.side_effect = [("step", [7]), ("continue", 0), ("close", None)]
+    raw = SimpleNamespace(slots=[2], world=SimpleNamespace(games=[], resets=[], reset_slots=Mock()),
+                          retire=set())
+
+    def step(actions):
+        assert actions == [7]
+        assert raw.coordinate_decision((), ()) == 0
+        return [[2]], [4.], [False], [_info(4)]
+
+    serve(pipe, SimpleNamespace(venv=SimpleNamespace(venv=raw), step=step), {}, None)
+    assert [c.args[0][0] for c in pipe.send.call_args_list] == ["ready", "decision", "result"]
 
 
 def test_shutdown_drains_pending_replies_before_close():
     pipe, process = Mock(), Mock()
-    pipe.recv.side_effect = [("frame", ((), ())), ("result", None), ("closed", None)]
+    pipe.recv.side_effect = [("decision", ((), ())), ("result", None), ("closed", None)]
     process.is_alive.return_value = False
     process.exitcode = 0
     ParallelBO3._shutdown([Shard([3, 5], process, pipe)])

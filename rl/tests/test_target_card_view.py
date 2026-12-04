@@ -61,6 +61,7 @@ def test_cast_rejections(slot, hand, expected):
 
 def test_view_keeps_executor_first_and_charges_cost_once(monkeypatch):
     view = object.__new__(TargetCardView)
+    view.active_lanes = (0,)
     view.action_space = spaces.Discrete(target.PRIMARY_CHOICES * target.PREPARE_CHOICES)
     view.current = [object()]
     view.controllers = [SimpleNamespace(attack_busy=False, execution=None, active=None)]
@@ -85,7 +86,7 @@ def test_view_keeps_executor_first_and_charges_cost_once(monkeypatch):
     view._start_decision(np.array([target.ORDINARY_ACTIONS * target.PREPARE_CHOICES + 2]))
     assert view.started == [INDEX["5move"]]
     first = view._native_actions(None)
-    assert first.tolist() == [NEUTRAL]  # 4F decision starts off the global grid after another lane ended.
+    assert first.tolist() == [NEUTRAL]  # The first frame is reserved for the selected command.
     rewards, infos = np.zeros(1), [{}]
     view._observe_native([object()], rewards, [False], infos)
     assert rewards[0] == pytest.approx(-.03)

@@ -34,7 +34,7 @@ class OpponentMixtureVecEnv(VecEnv):
         self.pending = None
         self.closed = False
         self.auto_reset = True
-        self.terminal_pending = False
+        self._terminal_slots = set()
         self.curriculum = FixedOpponentSchedule()
         self.returns = np.zeros(env.num_envs)
         self.base_returns = np.zeros(env.num_envs)
@@ -75,7 +75,7 @@ class OpponentMixtureVecEnv(VecEnv):
         seeds = {i: int(self._seeds[i]) if self._seeds[i] is not None else
                  int(self.rng.integers(0, 0xFFFFFFFF)) for i in range(self.num_envs)}
         self._reset_slots(seeds)
-        self.terminal_pending = False
+        self._terminal_slots.clear()
         self._reset_seeds()
         self._reset_options()
         return self._stack()
@@ -91,34 +91,55 @@ class OpponentMixtureVecEnv(VecEnv):
             return {key: np.stack([value[key] for value in values]) for key in self.observation_space.spaces}
         return np.stack(values)
 
-    def step_async(self, actions):
-        if self.terminal_pending:
-            raise RuntimeError("terminal episode requires explicit reset")
+    @property
+    def terminal_pending(self):
+        return bool(self._terminal_slots)
+
+    def _check_step(self, actions, active):
         if self.closed or self.pending is not None or not self.observations:
             raise RuntimeError("PPO view is not ready for step_async")
         if np.asarray(actions).shape != (self.num_envs,):
             raise ValueError("one learner action per environment is required")
+        if not active or len(set(active)) != len(active) or any(
+                type(i) is not int or not 0 <= i < self.num_envs for i in active):
+            raise ValueError("expected distinct active environment IDs")
+        if not self._terminal_slots.isdisjoint(active):
+            raise RuntimeError("terminal episode requires explicit reset")
+
+    def step_async(self, actions):
+        self._check_step(actions, range(self.num_envs))
         self.pending = np.asarray(actions).copy()
 
     def step_wait(self):
         if self.pending is None:
             raise RuntimeError("step_async must precede step_wait")
-        actions = {i: {
-            AGENTS[self.players[i]]: self.pending[i],
+        actions, self.pending = self.pending, None
+        return self._advance(actions, range(self.num_envs))
+
+    def step_active(self, actions, active, *, last):
+        """Advance selected lanes. Each terminal resets immediately if enabled."""
+        self._check_step(actions, active)
+        return self._advance(actions, active)
+
+    def _advance(self, actions, active):
+        joint = {i: {
+            AGENTS[self.players[i]]: actions[i],
             AGENTS[1 - self.players[i]]: self.actors[i].act(self.observations[i][AGENTS[1 - self.players[i]]])
-        } for i in range(self.num_envs)}
-        self.pending = None
-        obs, rewards, terms, truncs, infos = self.env.step(actions)
-        values = np.asarray([rewards[i][AGENTS[self.players[i]]] for i in range(self.num_envs)], dtype=np.float32)
-        dones = np.asarray([terms[i][AGENTS[self.players[i]]] or truncs[i][AGENTS[self.players[i]]]
-                            for i in range(self.num_envs)])
-        self.returns += values
-        self.base_returns += [infos[i][AGENTS[self.players[i]]]["base_reward"] for i in range(self.num_envs)]
-        self.lengths += 1
-        output_infos, seeds = [], {}
-        for i in range(self.num_envs):
+        } for i in active}
+        obs, rewards, terms, truncs, infos = self.env.step(joint)
+        values = np.zeros(self.num_envs, dtype=np.float32)
+        dones = np.zeros(self.num_envs, dtype=bool)
+        output_infos, seeds = [{} for _ in range(self.num_envs)], {}
+        for i in active:
             player = self.players[i]
-            info = dict(infos[i][AGENTS[player]])
+            agent = AGENTS[player]
+            self.observations[i] = obs[i]
+            values[i] = rewards[i][agent]
+            dones[i] = terms[i][agent] or truncs[i][agent]
+            info = dict(infos[i][agent])
+            self.returns[i] += values[i]
+            self.base_returns[i] += info["base_reward"]
+            self.lengths[i] += 1
             info['learner_seat']=player
             info["episode_id"] = info.pop("episode")
             info["source_truncated"] = bool(truncs[i][AGENTS[player]])
@@ -135,12 +156,11 @@ class OpponentMixtureVecEnv(VecEnv):
                 if event:
                     info["curriculum_event"] = event
                 seeds[i] = int(self.rng.integers(0, 0xFFFFFFFF))
-            output_infos.append(info)
-        self.observations = obs
+            output_infos[i] = info
         if seeds and self.auto_reset:
             self._reset_slots(seeds)
         elif seeds:
-            self.terminal_pending = True
+            self._terminal_slots.update(seeds)
         return self._stack(), values, dones, output_infos
 
     def close(self):

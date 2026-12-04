@@ -11,21 +11,26 @@ import psutil
 from stable_baselines3.common.vec_env import VecEnvWrapper
 
 
-def frame_plan(slots, completed, replies, admit):
-    """Reproduce the serial restart order when several games end together."""
-    done = [s for ended, _ in replies for s in ended]
-    reset = [s for _, candidates in replies for s in candidates]
-    if (len(set(done)) != len(done) or not set(done) <= set(slots)
-            or len(set(reset)) != len(reset) or not set(reset) <= set(done)):
-        raise ValueError("Invalid sampler terminal or reset slots")
+def decision_plan(workers, completed, replies, admit):
+    """Allocate the global restart budget once, in live lane order."""
+    done, reset = set(), []
+    for worker, (ended, candidates) in zip(workers, replies, strict=True):
+        if (list(ended) != [s for s in worker.slots if s in ended]
+                or list(candidates) != [s for s in ended if s in candidates]):
+            raise ValueError("Invalid sampler terminal or reset slots")
+        done.update(ended)
+        reset.extend(candidates)
     if not reset:
-        return bool(done), set()
-    count = admit(completed + len(done), len(slots) - len(done), len(reset))
-    return True, set(sorted(reset, key=slots.index)[:count])
+        return done, set()
+    active = sum(len(w.slots) for w in workers)
+    count = admit(completed + len(done), active - len(done), len(reset))
+    if type(count) is not int or not 0 <= count <= len(reset):
+        raise ValueError("Invalid restart budget")
+    return done, set(reset[:count])
 
 
 class _Shutdown(Exception):
-    """The learner cancelled an in-flight frame."""
+    """The learner cancelled an in-flight decision."""
 
 
 def _receive(pipe, expected, timeout=180):
@@ -85,10 +90,10 @@ def serve(pipe, view, gates, launch_lock):
     world = raw.world
 
     def coordinate(ended, candidates):
-        pipe.send(("frame", (ended, candidates)))
+        pipe.send(("decision", (ended, candidates)))
         return _receive(pipe, "continue")
 
-    raw.coordinate_frame = coordinate
+    raw.coordinate_decision = coordinate
     # Launch and reset may both write the same private SkipIntro preset.
     reset_slots = world.reset_slots
 
@@ -131,7 +136,7 @@ class Shard:
 
 
 class ParallelBO3(VecEnvWrapper):
-    """Coordinate one frame barrier per native step and return decisions in lane order."""
+    """Let each shard finish its decision before coordinating restarts."""
 
     def __init__(self, view, gates, args, report, phase, game, control):
         super().__init__(view)
@@ -163,7 +168,7 @@ class ParallelBO3(VecEnvWrapper):
     def reset(self):
         for w in self.workers:
             w.pipe.send(("reset", None))
-        return self._results(reset=True)
+        return self._results()
 
     def step_async(self, actions):
         if self.pending or np.shape(actions) != (self.num_envs,):
@@ -177,35 +182,50 @@ class ParallelBO3(VecEnvWrapper):
     def step_wait(self):
         if not self.pending:
             raise RuntimeError("step_async required")
-        for duration in range(1, self.venv.venv.frames + 1):
-            replies = [_receive(w.pipe, "frame") for w in self.workers]
-            ended, allowed = frame_plan(self.raw.slots, len(self.raw.world.games),
-                                        replies, self.control.admit)
-            for w, (_, candidates) in zip(self.workers, replies, strict=True):
-                w.pipe.send(("continue", (ended, len(allowed.intersection(candidates)))))
-            if ended:
-                break
+        replies = [_receive(w.pipe, "decision") for w in self.workers]
+        ended, allowed = decision_plan(self.workers, len(self.raw.world.games),
+                                       replies, self.control.admit)
+        for w, (_, candidates) in zip(self.workers, replies, strict=True):
+            w.pipe.send(("continue", len(allowed.intersection(candidates))))
         self.pending = False
-        return self._results(duration=duration)
+        return self._results(settlement=(ended, allowed))
 
-    def _results(self, reset=False, duration=None):
+    def _results(self, *, settlement=None):
         world = self.raw.world
+        reset = settlement is None
+        if not reset:
+            ended, allowed = settlement
+            frames = self.venv.venv.frames
         packets = [_receive(w.pipe, "result", 360) for w in self.workers]
+        if [s for w in self.workers for s in w.slots] != self.raw.slots:
+            raise RuntimeError("Sampler lane order diverged")
         for w, (result, sites, games, resets, retire) in zip(self.workers, packets, strict=True):
-            if (len(result[0]) != len(w.slots) or not set(retire) <= set(w.slots)
-                    or set(sites) != set(w.slots).intersection(self.gates)
-                    or any(row["slot"] not in w.slots for row in resets)):
+            expected_resets = set(w.slots) if reset else allowed.intersection(w.slots)
+            if (len(result[0]) != len(w.slots) or set(sites) != set(w.slots).intersection(self.gates)
+                    or len(resets) != len(expected_resets)
+                    or {row["slot"] for row in resets} != expected_resets):
                 raise RuntimeError("Sampler result does not match live slots")
-            if not reset:
-                done = [s for s, d in zip(w.slots, result[2], strict=True) if d]
-                if [g["lane_id"] for g in games] != done or not set(retire) <= set(done):
-                    raise RuntimeError("Unexpected sampler game settlement")
+            if reset:
+                if games or retire:
+                    raise RuntimeError("Unexpected settlement on sampler reset")
+                continue
+            if any(len(column) != len(w.slots) for column in result[1:]):
+                raise RuntimeError("Sampler decision columns differ in length")
+            done = {s for s, d in zip(w.slots, result[2], strict=True) if d}
+            if (done != ended.intersection(w.slots) or set(retire) != done - expected_resets
+                    or len(games) != len(done) or {g["lane_id"] for g in games} != done):
+                raise RuntimeError("Unexpected sampler game settlement")
+            for terminal, info in zip(result[2], result[3], strict=True):
+                duration = info["decision_native_frames"]
+                if (not isinstance(duration, (int, np.integer)) or isinstance(duration, bool)
+                        or not 1 <= duration <= frames or (not terminal and duration != frames)
+                        or len(info["decision_frame_infos"]) != duration
+                        or len(info["decision_frame_rewards"]) != duration):
+                    raise RuntimeError("Invalid sampler decision duration or frame data")
         results = [packet[0] for packet in packets]
         obs = np.concatenate([r[0] for r in results])
         if not reset:
             infos = [info for r in results for info in r[3]]
-            if len(infos) != self.num_envs or any(info["decision_native_frames"] != duration for info in infos):
-                raise RuntimeError("Sampler decision durations diverged")
             rewards, dones = (np.concatenate([r[i] for r in results]) for i in (1, 2))
         for result, sites, games, resets, retire in packets:
             for s, (frame, site, passive) in sites.items():

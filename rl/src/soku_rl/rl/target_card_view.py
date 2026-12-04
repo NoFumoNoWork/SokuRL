@@ -155,7 +155,8 @@ class TargetCardView(Action65View):
 
     def _native_actions(self, actions):
         ordinary = super()._native_actions(actions)
-        for lane, preparation in enumerate(self.preparations):
+        for lane in self.active_lanes:
+            preparation = self.preparations[lane]
             controller = self.controllers[lane]
             protected = controller.execution is not None and controller.active != INDEX["5move"]
             if not preparation.remaining or protected:
@@ -171,7 +172,8 @@ class TargetCardView(Action65View):
 
     def _observe_native(self, observations, rewards, dones, infos):
         super()._observe_native(observations, rewards, dones, infos)
-        for lane, info in enumerate(infos):
+        for lane in self.active_lanes:
+            info = infos[lane]
             attempt = self.cast_attempts[lane]
             cost = (self.cast_penalties.get(attempt["rejection"], 0.)
                     if attempt is not None and self.subframe == 1 else 0.)

@@ -160,10 +160,10 @@ def test_async_episode_end_keeps_other_lane_actual_decision_boundary():
         old.interface,seed=17,query_schedule='student_boundary',attack_requests=True)
     try:
         view.reset();obs,_,done,infos=view.step(np.array([0,0]))
-        assert done.tolist()==[True,False] and obs[1,0]==2
-        assert infos[1]['decision_native_frames']==2
-        native=decode_shared(packet(2),schema=SCHEMA)
-        receipt=ExecutionReceipt(1,0,1,1,True,proof_version=2,sample_verified=True,sample_index=2)
+        assert done.tolist()==[True,False] and obs[:,0].tolist()==[0,4]
+        assert [i['decision_native_frames'] for i in infos]==[2,4]
+        native=decode_shared(packet(4),schema=SCHEMA)
+        receipt=ExecutionReceipt(1,0,1,1,True,proof_version=2,sample_verified=True,sample_index=4)
         context=SimpleNamespace(supervision_boundary=True)
         assert guide.query_boundary_in_view(context,receipt,True,native)
         context.supervision_boundary=False

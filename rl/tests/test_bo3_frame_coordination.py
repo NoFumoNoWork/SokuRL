@@ -1,4 +1,4 @@
-"""Offline checks for synchronized decision boundaries and physical lane order."""
+"""Offline checks for independent decision boundaries and physical lane order."""
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -28,34 +28,61 @@ def make_world(slots, finished=()):
                            quotas=[2] * 6)
 
 
-def test_remote_terminal_shortens_only_the_current_decision():
+@pytest.mark.parametrize('terminal', [1, 2, 3, 4])
+def test_only_terminal_lane_stops_and_next_match_waits_for_fresh_action(terminal):
     world = make_world((2, 3))
-    sync = Mock(side_effect=[(False, 0), (True, 0)] + [(False, 0)] * 4)
-    raw = BO3Vec(world, slots=(2, 3), coordinate_frame=sync)
+    rows = world.step.return_value
+    calls = []
+    def advance(slots, actions):
+        calls.append((slots, actions))
+        rows[2][2][AGENTS[0]] = len(calls) == terminal
+        return rows
+
+    world.step.side_effect = advance
+    sync = Mock(return_value=1)
+    raw = BO3Vec(world, slots=(2, 3), coordinate_decision=sync)
     view = FrameDecisionView(raw)
-    for duration in (2, 4):
-        _, rewards, dones, infos = view.step([1, 2])
-        assert not dones.any() and rewards.tolist() == [duration, duration]
-        assert all(info['decision_native_frames'] == len(info['decision_frame_infos']) == duration
-                   for info in infos)
-    assert sync.call_args_list == [call((), ())] * 6
-    world.reset_slots.assert_not_called()
+    _, rewards, dones, infos = view.step([1, 2])
+    assert dones.tolist() == [True, False]
+    assert rewards.tolist() == view.last_durations.tolist() == [terminal, 4]
+    assert calls == [([2, 3], [1, 2])] * terminal + [([3], [2])] * (4 - terminal)
+    assert [len(i['decision_frame_infos']) for i in infos] == [terminal, 4]
+    assert [i['decision_frame_rewards'] for i in infos] == [[1.] * terminal, [1.] * 4]
+    assert infos[0]['episode']['l'] == 17 and 'episode' not in infos[1]
+    sync.assert_called_once_with((2,), (2,))
+    world.reset_slots.assert_called_once_with([2])
+    sync.return_value = 0
+    _, _, dones, _ = view.step([0, 1])
+    assert not dones.any() and calls[4:] == [([2, 3], [0, 1])] * 4
+    assert view.native_frames.tolist() == [terminal + 4, 8]
+    assert sync.call_args_list[-1] == call((), ())
 
 
-def test_decision_repeat_accepts_an_environment_without_global_done():
-    raw = BO3Vec(make_world((0,)), slots=(0,))
-    del raw.global_done
-    raw.step = Mock(return_value=(np.zeros((1, 1)), np.ones(1), np.zeros(1, bool), [{}]))
-    _, rewards, _, infos = FrameDecisionView(raw).step([1])
-    assert rewards.tolist() == [4] and infos[0]['decision_native_frames'] == 4
+def test_staggered_terminals_share_one_budget_even_when_every_lane_finishes_early():
+    world = make_world((1, 3, 5))
+    rows = world.step.return_value
+    def advance(slots, actions):
+        for slot in slots:
+            rows[slot][2][AGENTS[0]] = world.step.call_count == {1: 3, 3: 1, 5: 2}[slot]
+        return rows
+
+    world.step.side_effect = advance
+    budget = Mock(return_value=1)
+    raw = BO3Vec(world, slots=(1, 3, 5), restart_budget=budget)
+    _, rewards, dones, _ = FrameDecisionView(raw).step([1, 0, 2])
+    assert rewards.tolist() == [3, 1, 2] and dones.all()
+    assert world.step.call_count == 3
+    budget.assert_called_once_with(3, 0, 3)
+    world.reset_slots.assert_called_once_with([1])
+    assert raw.retire == {3, 5}
 
 
 def test_coordinate_finished_includes_quota_but_restart_candidates_exclude_it():
     slots = (1, 3, 5)
     world = make_world(slots, finished=slots)
     world.quotas[1] = 1
-    sync = Mock(return_value=(True, 1))
-    raw = BO3Vec(world, slots=slots, coordinate_frame=sync)
+    sync = Mock(return_value=1)
+    raw = BO3Vec(world, slots=slots, coordinate_decision=sync)
     _, _, done, _ = raw.step([0, 1, 2])
     sync.assert_called_once_with(slots, (3, 5))
     assert done.all() and raw.retire == {1, 5}
@@ -66,7 +93,7 @@ def test_coordinate_finished_includes_quota_but_restart_candidates_exclude_it():
 def test_coordinator_conflict_is_rejected_before_advancing(owner):
     world = make_world((4,))
     raw = BO3Vec(world, slots=(4,), **{owner: Mock()})
-    raw.coordinate_frame = Mock()
+    raw.coordinate_decision = Mock()
     with pytest.raises(ValueError, match='exclusively'):
         raw.step([1])
     world.step.assert_not_called()
@@ -75,7 +102,7 @@ def test_coordinator_conflict_is_rejected_before_advancing(owner):
 @pytest.mark.parametrize('allowed', [-1, 2])
 def test_invalid_restart_grant_never_resets(allowed):
     world = make_world((5,), finished=(5,))
-    raw = BO3Vec(world, slots=(5,), coordinate_frame=Mock(return_value=(True, allowed)))
+    raw = BO3Vec(world, slots=(5,), coordinate_decision=Mock(return_value=allowed))
     with pytest.raises(ValueError, match='restart count'):
         raw.step([1])
     world.reset_slots.assert_not_called()

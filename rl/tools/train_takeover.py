@@ -57,22 +57,21 @@ class FrameEpisodeRecords(EpisodeRecords):
         super()._on_rollout_end()
 
     def _on_step(self):
-        original=self.locals
-        decisions=original['infos']
+        lanes=list(zip(self.locals['infos'],self.locals['dones'],strict=True))
+        for lane,(row,_) in enumerate(lanes):
+            duration=row['decision_native_frames']
+            if (duration<1 or len(row['decision_frame_infos'])!=duration
+                    or len(row['decision_frame_rewards'])!=duration):
+                raise ValueError(f'Inconsistent native frame records for lane {lane}')
         result=True
-        try:
-            for frame in range(decisions[0]['decision_native_frames']):
-                self.native_steps+=len(decisions)
-                self.num_timesteps=self.native_steps
-                last=frame==decisions[0]['decision_native_frames']-1
-                self.locals=original|dict(
-                    infos=[row['decision_frame_infos'][frame] for row in decisions],
-                    rewards=np.asarray([row['decision_frame_rewards'][frame] for row in decisions]),
-                    dones=original['dones'] if last else np.zeros_like(original['dones']))
-                result=super()._on_step() and result
-            return result
-        finally:
-            self.locals=original
+        for frame in range(max(row['decision_native_frames'] for row,_ in lanes)):
+            frames=[(lane,done and frame+1==row['decision_native_frames'],
+                     row['decision_frame_infos'][frame],row['decision_frame_rewards'][frame])
+                    for lane,(row,done) in enumerate(lanes) if frame<row['decision_native_frames']]
+            self.native_steps+=len(frames)
+            self.num_timesteps=self.native_steps
+            result=self._record_frames(frames) and result
+        return result
 
 
 @contextmanager

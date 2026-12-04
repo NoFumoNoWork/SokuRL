@@ -109,8 +109,10 @@ Evaluate both pure opponents with the ordinary full-health frozen settings.
 
 For six full-health `MarisaGodToPassive` training lanes with visible opponent
 HP, add `--sampler-workers 6 --learner-threads 4` to `train_target_card_bo3`.
-Each worker handles one lane. The workers synchronize after every native frame
-so any terminal shortens the current decision for all lanes. One learner
+Each worker handles one lane in this configuration. Each lane advances four
+native frames per decision unless its own match ends earlier. Finished lanes
+wait for a fresh action before the next match advances. Workers coordinate
+restart quotas once per decision. One learner
 runs batched inference, recurrent teacher targets and PPO updates in slot
 order. For four lanes use `--lane-count 4 --sampler-workers 4`.
 The sampler count can be 0 (the default in-process path), 2, 3, 4 or 6,

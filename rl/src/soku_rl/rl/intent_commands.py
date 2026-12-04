@@ -144,18 +144,23 @@ class CommandDecisionView(FrameDecisionView):
             self.controllers[lane].select(int(action), control_state(self.current[lane], segment))
 
     def _native_actions(self, actions):
-        self.last_primitive_actions=np.asarray([self.interface.action(controller.tick(control_state(self.current[lane],
-            self.venv.reset_infos[lane].get('segment',0)))) for lane,controller in enumerate(self.controllers)])
+        self.last_primitive_actions = np.zeros(self.num_envs, dtype=np.int64)
+        for lane in self.active_lanes:
+            state = control_state(self.current[lane], self.venv.reset_infos[lane].get('segment', 0))
+            self.last_primitive_actions[lane] = self.interface.action(self.controllers[lane].tick(state))
         return self.last_primitive_actions
 
     def _observe_native(self, observations, rewards, dones, infos):
         previous = self.current
-        for lane, controller in enumerate(self.controllers):
+        for lane in self.active_lanes:
+            controller = self.controllers[lane]
             following = infos[lane]['terminal_observation'] if dones[lane] else observations[lane]
             state = control_state(following, infos[lane].get('segment',0))
             events = infos[lane].get('native_combat_events', ())
             controller.observe(events, infos[lane].get('learner_seat',0), state)
             if self.frame_observer:
+                if hasattr(self, 'subframe'):
+                    self.supervision_boundary = self.subframe >= self.frames or bool(dones[lane])
                 self.frame_observer(lane, previous[lane], following, bool(dones[lane]), infos[lane])
             if dones[lane]:
                 self.terminal_context[lane] = np.asarray(controller.context(), np.float32)

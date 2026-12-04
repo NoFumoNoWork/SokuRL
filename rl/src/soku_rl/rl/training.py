@@ -55,7 +55,12 @@ class EpisodeRecords(BaseCallback):
             self.combo_telemetry.reset_batch()
 
     def _on_step(self):
-        for index,(done, info) in enumerate(zip(self.locals["dones"], self.locals["infos"], strict=True)):
+        infos = self.locals["infos"]
+        rewards = self.locals["rewards"] if self.reward_batch is not None else [None] * len(infos)
+        return self._record_frames(zip(range(len(infos)), self.locals["dones"], infos, rewards, strict=True))
+
+    def _record_frames(self, frames):
+        for lane, done, info, reward in frames:
             if self.reward_batch is not None:
                 end=None
                 if done:
@@ -65,8 +70,8 @@ class EpisodeRecords(BaseCallback):
                         player=info['training_context']['player']
                         end='win' if info['outcome']==f'p{player+1}_win' else 'loss'
                     else:raise ValueError('unknown terminal reward outcome')
-                self.reward_batch.add(info['combat_reward_parts'],self.locals['rewards'][index],end)
-                self.combo_telemetry.observe(index,info,bool(done),self.num_timesteps)
+                self.reward_batch.add(info['combat_reward_parts'],reward,end)
+                self.combo_telemetry.observe(lane,info,bool(done),self.num_timesteps)
             if done:
                 self.records.append({key: info[key] for key in (
                     "episode", "frame", "outcome", "decision_frames", "latency_frames", "training_context")})

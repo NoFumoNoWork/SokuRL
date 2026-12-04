@@ -12,6 +12,40 @@ from soku_rl.rl.takeover_training import (TakeoverSchedule,Demonstrations,ActorB
     save_bundle,restore_bundle,load_student)
 
 
+def test_frame_records_keep_lane_and_native_end_steps_for_short_terminals(tmp_path):
+    from unittest.mock import Mock
+    from train_takeover import FrameEpisodeRecords
+    callback=FrameEpisodeRecords(tmp_path,100,None,max_episodes=1)
+    callback.reward_batch=Mock()
+    callback.combo_telemetry=Mock()
+    decisions=[]
+    for lane,duration in enumerate((1,4,2)):
+        frames=[dict(episode=lane,frame=i+1,combat_reward_parts={}) for i in range(duration)]
+        if lane!=1:
+            frames[-1].update(source_truncated=False,outcome='p1_win',training_context={'player':0},
+                              decision_frames=1,latency_frames=0)
+        decisions.append(dict(decision_native_frames=duration,decision_frame_infos=frames,
+                              decision_frame_rewards=[10*lane+i for i in range(duration)]))
+    callback.locals=dict(infos=decisions,dones=np.array([True,False,True]))
+    assert not callback._on_step()
+    assert callback.native_steps==callback.num_timesteps==7
+    assert [(r['episode'],r['end_steps']) for r in callback.records]==[(0,3),(2,5)]
+    assert [(c.args[0],c.args[2],c.args[3]) for c in callback.combo_telemetry.observe.call_args_list]==[
+        (0,True,3),(1,False,3),(2,False,3),(1,False,5),(2,True,5),(1,False,6),(1,False,7)]
+    assert [c.args[1:] for c in callback.reward_batch.add.call_args_list]==[
+        (0,'win'),(10,None),(20,None),(11,None),(21,'win'),(12,None),(13,None)]
+
+
+def test_frame_records_reject_missing_lane_rewards_before_counting(tmp_path):
+    from train_takeover import FrameEpisodeRecords
+    callback=FrameEpisodeRecords(tmp_path,100,None)
+    row=dict(decision_native_frames=1,decision_frame_infos=[{}],decision_frame_rewards=[0.])
+    callback.locals=dict(infos=[row,row|dict(decision_frame_rewards=[])],dones=[False,False])
+    with pytest.raises(ValueError,match='lane 1'):
+        callback._on_step()
+    assert callback.native_steps==0
+
+
 class Toy(gym.Env):
     observation_space=gym.spaces.Box(-10,10,(4,),np.float32)
     action_space=gym.spaces.Discrete(90)
